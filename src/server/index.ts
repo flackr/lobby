@@ -42,11 +42,19 @@ async function run() {
     db: pool,
     transport: transport,
     safeNames: process.env.SAFE_NAMES == 'yes',
+    allowedOrigins: process.env.ALLOWED_ORIGINS
+      ? process.env.ALLOWED_ORIGINS.split(',')
+          .map((origin) => origin.trim())
+          .filter(Boolean)
+      : undefined,
     limits: {
       verificationCodeMinutes: parseInt(process.env.VERIFICATION_CODE_MINUTES, 10) || undefined,
+      verificationEmailCooldownSeconds: parseInt(process.env.VERIFICATION_EMAIL_COOLDOWN_SECONDS, 10) || undefined,
       maxVerificationEmailsPerHour: parseInt(process.env.MAX_VERIFICATION_EMAILS_PER_HOUR, 10) || undefined,
       maxVerificationEmailsPerIPPerHour: parseInt(process.env.MAX_VERIFICATION_EMAILS_PER_IP_PER_HOUR, 10) || undefined,
       maxCreatedUsersPerIPPerHour: parseInt(process.env.MAX_CREATED_USERS_PER_IP_PER_HOUR, 10) || undefined,
+      maxFailedLoginsPerIPPerHour: parseInt(process.env.MAX_FAILED_LOGINS_PER_IP_PER_HOUR, 10) || undefined,
+      maxFailedLoginsPerUserPerHour: parseInt(process.env.MAX_FAILED_LOGINS_PER_USER_PER_HOUR, 10) || undefined,
     },
     cleanupDelays: {
       unverifiedUserDays: parseInt(process.env.CLEANUP_UNVERIFIED_USERS_DAYS, 10) || undefined,

@@ -1,7 +1,11 @@
 import { describe, expect, test } from '@jest/globals';
 import { PGlite } from '@electric-sql/pglite';
 
-import { cleanupDatabase, initializeDatabase } from '../../src/server/db';
+import {
+  cleanupDatabase,
+  initializeDatabase,
+  runMigrations,
+} from '../../src/server/db.ts';
 import { MockDB } from './db.ts';
 import { MockClock } from './clock.ts';
 
@@ -55,7 +59,7 @@ describe('database', () => {
     let tables = (await db.query<IName>(tableQuery)).rows.map(
       (row) => row.name
     );
-    let originalTypes = new Set(
+    const originalTypes = new Set(
       (await db.query<IName>(typeQuery, [oid])).rows.map((row) => row.name)
     );
     // No tables or types initially
@@ -71,10 +75,56 @@ describe('database', () => {
     tables = (await db.query<IName>(tableQuery)).rows.map((row) => row.name);
     // Initializing the data should have created some tables.
     expect(tables).toEqual([]);
-    let newTypes = (await db.query<IName>(typeQuery, [oid])).rows
+    const newTypes = (await db.query<IName>(typeQuery, [oid])).rows
       .map((row) => row.name)
       .filter((name) => !originalTypes.has(name));
     expect(newTypes).toEqual([]);
+    await db.close();
+  });
+
+  test('Runs migrations idempotently and applies incremental versions in order', async () => {
+    const clock = new MockClock();
+    const db = new MockDB({ clock });
+
+    const firstRun = await initializeDatabase(db);
+    expect(firstRun).toEqual([1]);
+
+    // Running initializeDatabase again should be a no-op.
+    const secondRun = await initializeDatabase(db);
+    expect(secondRun).toEqual([]);
+
+    // Incremental migration applies only pending versions in ascending order.
+    const appliedOrder: number[] = [];
+    const customMigrations = [
+      {
+        version: 3,
+        description: 'Add second test table',
+        up: async (client) => {
+          appliedOrder.push(3);
+          await client.query(`CREATE TABLE migration_test_3 (id INTEGER);`);
+        },
+      },
+      {
+        version: 2,
+        description: 'Add first test table',
+        up: async (client) => {
+          appliedOrder.push(2);
+          await client.query(`CREATE TABLE migration_test_2 (id INTEGER);`);
+        },
+      },
+    ];
+    const incrementalRun = await runMigrations(db, customMigrations);
+    expect(incrementalRun).toEqual([2, 3]);
+    expect(appliedOrder).toEqual([2, 3]);
+
+    // Re-running custom migrations is also idempotent.
+    expect(await runMigrations(db, customMigrations)).toEqual([]);
+
+    const rows = await db.query<{ version_number: number }>(
+      `SELECT version_number FROM database_migrations ORDER BY version_number ASC;`
+    );
+    expect(rows.rows.map((r) => r.version_number)).toEqual([1, 2, 3]);
+
     await db.close();
   });
 });

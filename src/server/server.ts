@@ -1,5 +1,5 @@
 import http from 'node:http';
-import ws from 'ws';
+import type ws from 'ws';
 import serveStatic from 'serve-static';
 import finalhandler from 'finalhandler';
 import formidable from 'formidable';
@@ -61,6 +61,7 @@ interface ServerConfig {
   safeNames: boolean;
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
+  allowedOrigins?: string[];
   hostname?: string;
   basePath?: string;
   createServer?: createServerInterface;
@@ -73,23 +74,29 @@ const defaultConfig: Partial<ServerConfig> = {
   safeNames: false,
   limits: {
     verificationCodeMinutes: 30,
+    verificationEmailCooldownSeconds: 60,
     maxVerificationEmailsPerHour: 100,
     maxVerificationEmailsPerIPPerHour: 40,
     maxCreatedUsersPerIPPerHour: 20,
+    maxFailedLoginsPerIPPerHour: 20,
+    maxFailedLoginsPerUserPerHour: 10,
   },
   cleanupDelays: {
     unverifiedUserDays: 7,
     inactiveSessionDays: 30,
     inactiveUserDays: 365,
     inactiveRoomDays: 60,
-  }
+  },
 };
 
 export interface LimitsConfig {
   verificationCodeMinutes: number;
+  verificationEmailCooldownSeconds: number;
   maxVerificationEmailsPerHour: number;
   maxVerificationEmailsPerIPPerHour: number;
   maxCreatedUsersPerIPPerHour: number;
+  maxFailedLoginsPerIPPerHour: number;
+  maxFailedLoginsPerUserPerHour: number;
 }
 
 interface CleanupConfig {
@@ -155,84 +162,122 @@ export class Server {
     });
   }
 
-  #onRequest = async (req: http.IncomingMessage, res: ServerResponseInterface | http.ServerResponse) => {
-    const headers: {[key: string]: number | string} = {
-      'Access-Control-Allow-Origin': '*',
+  #corsHeaders(req: http.IncomingMessage): { [key: string]: number | string } {
+    const headers: { [key: string]: number | string } = {
       'Access-Control-Allow-Methods': 'OPTIONS, POST, GET',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
       'Access-Control-Max-Age': 2592000, // 30 days
     };
+    const origin = req.headers.origin;
+    if (
+      origin &&
+      this.#config.allowedOrigins &&
+      this.#config.allowedOrigins.includes(origin)
+    ) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Access-Control-Allow-Credentials'] = 'true';
+      headers['Vary'] = 'Origin';
+    }
+    return headers;
+  }
+
+  #onRequest = async (req: http.IncomingMessage, res: ServerResponseInterface | http.ServerResponse) => {
+    const headers = this.#corsHeaders(req);
     if (req.method === 'OPTIONS') {
       res.writeHead(204, headers);
       res.end();
       return;
     }
     if (!['POST', 'GET'].includes(req.method)) {
-      res.writeHead(405, {...headers, 'Content-Type': 'text/plain'});
+      res.writeHead(405, { ...headers, 'Content-Type': 'text/plain' });
       res.end(`${req.method} is not allowed for the request.`);
       return;
     }
     if (req.url == '/api/register' && req.method == 'POST') {
       const form = formidable({});
-      let data : RegistrationData = {
+      let data: RegistrationData = {
         alias: '',
         username: '',
         email: '',
         password: '',
-      }
+      };
       try {
         const fields = (await form.parse(req))[0];
-        let optfield = (name: string) => {
-          if (!fields[name])
-            return null;
+        const optfield = (name: string) => {
+          if (!fields[name]) return null;
           return fields[name][0];
-        }
-        data = {username: optfield('username'), password: optfield('password'), email: optfield('email'), alias: fields.alias[0]};
+        };
+        data = {
+          username: optfield('username'),
+          password: optfield('password'),
+          email: optfield('email'),
+          alias: fields.alias ? fields.alias[0] : '',
+        };
       } catch (err) {
         console.error(err);
-        res.writeHead(err.httpCode || 400, { ...headers, 'Content-Type': 'text/plain' });
+        res.writeHead(err.httpCode || 400, {
+          ...headers,
+          'Content-Type': 'text/plain',
+        });
         res.end(String(err));
         return;
       }
       const result = await this.#authHandler.registerUser(requestIp(req), data);
       if (result.sessionId) {
-        headers['Set-Cookie'] = `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Strict`;
+        headers['Set-Cookie'] =
+          `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Strict`;
       }
-      res.writeHead(result.resultCode, { ...headers, 'Content-Type': 'application/json' });
+      res.writeHead(result.resultCode, {
+        ...headers,
+        'Content-Type': 'application/json',
+      });
       res.end(JSON.stringify({ message: result.message }));
-      res.end();
-    } if (req.url == '/api/login' && req.method == 'POST') {
+      return;
+    } else if (req.url == '/api/login' && req.method == 'POST') {
       const form = formidable({});
-      let data : {username: string; password: string;} = {
+      let data: { username: string; password: string } = {
         username: '',
         password: '',
-      }
+      };
       try {
         const fields = (await form.parse(req))[0];
-        data = {username: fields.username[0], password: fields.password[0]};
+        data = {
+          username: fields.username ? fields.username[0] : '',
+          password: fields.password ? fields.password[0] : '',
+        };
       } catch (err) {
         console.error(err);
-        res.writeHead(err.httpCode || 400, { ...headers, 'Content-Type': 'text/plain' });
+        res.writeHead(err.httpCode || 400, {
+          ...headers,
+          'Content-Type': 'text/plain',
+        });
         res.end(String(err));
         return;
       }
       const result = await this.#authHandler.loginUser(requestIp(req), data);
       if (result.sessionId) {
-        headers['Set-Cookie'] = `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Strict`;
+        headers['Set-Cookie'] =
+          `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Strict`;
       }
-      res.writeHead(result.resultCode, { ...headers, 'Content-Type': 'application/json' });
+      res.writeHead(result.resultCode, {
+        ...headers,
+        'Content-Type': 'application/json',
+      });
       res.end(JSON.stringify({ message: result.message }));
-      res.end();
+      return;
     } else if (req.url.startsWith('/api/')) {
       // These remaining API endpoints require that the user is logged in.
-      const rawCookie = req.headers.cookie || "";
+      const rawCookie = req.headers.cookie || '';
       const cookies = Object.fromEntries(
-          rawCookie
-            .split(";")
-            .map(c => c.trim().split("="))
+        rawCookie.split(';').map((c) => c.trim().split('='))
       );
-      const session = await this.#authHandler.getSession(requestIp(req), cookies.sessionid);
+      const session = await this.#authHandler.getSession(
+        requestIp(req),
+        cookies.sessionid
+      );
       if (!session) {
-        res.writeHead(401, { ...headers,
+        res.writeHead(401, {
+          ...headers,
           'Content-Type': 'text/plain',
         });
         res.end('Unauthorized: No valid session');
@@ -240,30 +285,51 @@ export class Server {
       }
       if (req.url == '/api/verify' && req.method == 'POST') {
         const form = formidable({});
-        let data : VerificationData = {
+        let data: VerificationData = {
           code: '',
           email: '',
-        }
+        };
         try {
           const fields = (await form.parse(req))[0];
-          data = {code: fields.code[0], email: fields.email[0]};
+          data = {
+            code: fields.code ? fields.code[0] : '',
+            email: fields.email ? fields.email[0] : '',
+          };
         } catch (err) {
           console.error(err);
-          res.writeHead(err.httpCode || 400, { ...headers, 'Content-Type': 'text/plain' });
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
           res.end(String(err));
           return;
         }
         const success = await this.#authHandler.verifyEmail(session, data);
-        res.writeHead(200, { ...headers,
+        res.writeHead(200, {
+          ...headers,
           'Content-Type': 'application/json',
         });
-        res.end(JSON.stringify({
-          result: success ? 'ok' : 'failed'
-        }));
+        res.end(
+          JSON.stringify({
+            result: success ? 'ok' : 'failed',
+          })
+        );
+        return;
+      } else if (req.url == '/api/verify/resend' && req.method == 'POST') {
+        const result = await this.#authHandler.resendVerificationEmail(
+          requestIp(req),
+          session
+        );
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ message: result.message }));
         return;
       } else if (req.url == '/api/userinfo') {
         const userInfo = await this.#authHandler.getUserInfo(session);
-        res.writeHead(200, { ...headers,
+        res.writeHead(200, {
+          ...headers,
           'Content-Type': 'application/json',
         });
         res.end(JSON.stringify(userInfo));
@@ -279,12 +345,16 @@ export class Server {
           }
         } catch (err) {
           console.error(err);
-          res.writeHead(err.httpCode || 400, { ...headers, 'Content-Type': 'text/plain' });
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
           res.end(String(err));
           return;
         }
         await this.#authHandler.logoutSession(session, logoutSessionId);
-        res.writeHead(200, { ...headers,
+        res.writeHead(200, {
+          ...headers,
           'Content-Type': 'application/json',
         });
         res.end(JSON.stringify({ result: 'ok' }));

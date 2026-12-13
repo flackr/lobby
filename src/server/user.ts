@@ -36,22 +36,109 @@ export type AuthenticationHandlerConfig = {
 }
 
 const SALT_ROUNDS = 12;
+const ONE_HOUR_MS = 60 * 60 * 1000;
 
 function generateSessionId() {
   return randomBytes(32).toString('hex');
 }
 
+function pruneTimestamps(
+  timestamps: number[],
+  windowMs: number,
+  now: number
+): number[] {
+  const cutoff = now - windowMs;
+  let firstValid = 0;
+  while (firstValid < timestamps.length && timestamps[firstValid] <= cutoff) {
+    firstValid++;
+  }
+  return firstValid > 0 ? timestamps.slice(firstValid) : timestamps;
+}
+
 export class AuthenticationHandler {
   #config: AuthenticationHandlerConfig;
+  #verificationEmailTimestamps: number[] = [];
+  #verificationEmailTimestampsByIP: Map<string, number[]> = new Map();
+  #failedLoginTimestampsByIP: Map<string, number[]> = new Map();
+  #failedLoginTimestampsByUser: Map<string, number[]> = new Map();
 
   constructor(config: AuthenticationHandlerConfig) {
     this.#config = config;
   }
 
+  #getPruned(map: Map<string, number[]>, key: string, now: number): number[] {
+    const existing = map.get(key);
+    if (!existing) return [];
+    const pruned = pruneTimestamps(existing, ONE_HOUR_MS, now);
+    if (pruned.length === 0) {
+      map.delete(key);
+    } else if (pruned !== existing) {
+      map.set(key, pruned);
+    }
+    return pruned;
+  }
+
+  #recordEvent(map: Map<string, number[]>, key: string, now: number): void {
+    const pruned = this.#getPruned(map, key, now);
+    pruned.push(now);
+    map.set(key, pruned);
+  }
+
+  async #checkVerificationEmailLimits(
+    address: string,
+    email: string
+  ): Promise<{ allowed: boolean; message?: string }> {
+    const now = this.#config.clock.performance.now();
+    this.#verificationEmailTimestamps = pruneTimestamps(
+      this.#verificationEmailTimestamps,
+      ONE_HOUR_MS,
+      now
+    );
+    if (
+      this.#verificationEmailTimestamps.length >=
+      this.#config.limits.maxVerificationEmailsPerHour
+    ) {
+      return {
+        allowed: false,
+        message: 'Too many verification emails sent; please try again later',
+      };
+    }
+
+    const ipTimestamps = this.#getPruned(
+      this.#verificationEmailTimestampsByIP,
+      address,
+      now
+    );
+    if (ipTimestamps.length >= this.#config.limits.maxVerificationEmailsPerIPPerHour) {
+      return {
+        allowed: false,
+        message: 'Too many verification emails from this IP; please try again later',
+      };
+    }
+
+    const cooldownSeconds = this.#config.limits.verificationEmailCooldownSeconds;
+    if (cooldownSeconds > 0) {
+      const recentEmail = await this.#config.db.query(
+        `SELECT 1 FROM verification_emails
+         WHERE email = $1
+           AND created_at > now() - ($2 * INTERVAL '1 second');`,
+        [email, cooldownSeconds]
+      );
+      if (recentEmail.rows.length > 0) {
+        return {
+          allowed: false,
+          message: 'Verification email recently sent; please wait before retrying',
+        };
+      }
+    }
+
+    return { allowed: true };
+  }
+
   async registerUser(address: string, data: RegistrationData): Promise<RegistrationResult> {
     const { username, password, email, alias } = data;
 
-    let result = await this.#config.db.query<{created: number}>(
+    const result = await this.#config.db.query<{created: number}>(
       `SELECT COUNT(id) AS created FROM users
        WHERE created_at >= now() - INTERVAL '60 minutes' AND created_ip_address = $1`,
       [address]
@@ -105,6 +192,17 @@ export class AuthenticationHandler {
       }
     }
 
+    // Enforce verification email limits before creating the user if an email was supplied.
+    if (email) {
+      const emailLimit = await this.#checkVerificationEmailLimits(address, email);
+      if (!emailLimit.allowed) {
+        return {
+          resultCode: 429,
+          message: emailLimit.message || 'Too many verification emails',
+        };
+      }
+    }
+
     const hash = password ? await bcrypt.hash(password, SALT_ROUNDS) : null;
     const fields = [
       ['verification_email', email],
@@ -113,9 +211,9 @@ export class AuthenticationHandler {
       ['alias', alias],
       ['created_ip_address', address]
     ].filter(pair => pair[1] != null);
-    let user = await this.#config.db.query<User>(
+    const user = await this.#config.db.query<User>(
       `INSERT INTO users (${fields.map(pair => pair[0]).join(', ')})
-       VALUES (${fields.map((pair, index) => `\$${index + 1}`).join(', ')}) RETURNING *;`,
+       VALUES (${fields.map((pair, index) => `$${index + 1}`).join(', ')}) RETURNING *;`,
       fields.map(pair => pair[1])
     );
     if (user.affectedRows == 0) {
@@ -126,7 +224,7 @@ export class AuthenticationHandler {
     }
     const userId = user.rows[0].id;
     const sessionId = generateSessionId();
-    let session = await this.#config.db.query<Session>(
+    const session = await this.#config.db.query<Session>(
       `INSERT INTO sessions (session_key, user_id, created_at, active_ip_address, updated_at)
        VALUES ($1, $2, now(), $3, now());`,
       [
@@ -142,7 +240,7 @@ export class AuthenticationHandler {
       };
     }
     if (email) {
-      await this.sendVerificationEmail(email, username);
+      await this.sendVerificationEmail(address, email, username || alias);
     }
     return {
       resultCode: 200,
@@ -151,8 +249,49 @@ export class AuthenticationHandler {
     };
   }
 
-  async sendVerificationEmail(email: string, username: string): Promise<void> {
-    // TODO: Verify that no e-mail has been sent recently.
+  async resendVerificationEmail(
+    address: string,
+    session: Session
+  ): Promise<RegistrationResult> {
+    const userResult = await this.#config.db.query<User>(
+      `SELECT username, alias, verification_email FROM users WHERE id = $1;`,
+      [session.user_id]
+    );
+    if (userResult.rows.length === 0 || !userResult.rows[0].verification_email) {
+      return {
+        resultCode: 400,
+        message: 'No pending email verification',
+      };
+    }
+    const { username, alias, verification_email: email } = userResult.rows[0];
+    const emailLimit = await this.#checkVerificationEmailLimits(address, email);
+    if (!emailLimit.allowed) {
+      return {
+        resultCode: 429,
+        message: emailLimit.message || 'Too many verification emails',
+      };
+    }
+    await this.sendVerificationEmail(address, email, username || alias);
+    return {
+      resultCode: 200,
+      message: 'Verification email sent.',
+    };
+  }
+
+  async sendVerificationEmail(
+    address: string,
+    email: string,
+    username: string
+  ): Promise<void> {
+    const now = this.#config.clock.performance.now();
+    this.#verificationEmailTimestamps = pruneTimestamps(
+      this.#verificationEmailTimestamps,
+      ONE_HOUR_MS,
+      now
+    );
+    this.#verificationEmailTimestamps.push(now);
+    this.#recordEvent(this.#verificationEmailTimestampsByIP, address, now);
+
     const codeChars = 'abcdefghijklmnopqrstuvwxyz0123456789';
     const codeLength = 6;
     const expiryMinutes = this.#config.limits.verificationCodeMinutes;
@@ -161,7 +300,7 @@ export class AuthenticationHandler {
       const randIndex = Math.floor(Math.random() * codeChars.length);
       verificationCode += codeChars[randIndex];
     }
-    let emailBody = `Hi ${username},
+    const emailBody = `Hi ${username},
 
 Thanks for signing up to Lobby!
 
@@ -189,7 +328,7 @@ Enjoy!`;
       to: email,
       subject: 'Verify your email for Lobby',
       text: emailBody,
-      from: 'no-reply@example.com',
+      from: this.#config.emailFrom,
       html: emailBody.replace(/\n/g, '<br>'),
     });
   }
@@ -199,13 +338,13 @@ Enjoy!`;
     const record = await this.#config.db.query<VerificationEmail>(
       `SELECT * FROM verification_emails
        WHERE email = $1 AND verification_code = $2
-         AND created_at >= now() - INTERVAL '15 minutes';`,
-      [email, code]
+         AND created_at >= now() - ($3 * INTERVAL '1 minute');`,
+      [email, code, this.#config.limits.verificationCodeMinutes]
     );
     if (record.rows.length == 0) {
       return false;
     }
-    let user = await this.#config.db.query<User>(
+    const user = await this.#config.db.query<User>(
       `UPDATE users
        SET email = $1, verification_email = NULL
        WHERE id = $2 AND verification_email = $1
@@ -234,12 +373,42 @@ Enjoy!`;
 
   async loginUser(address: string, data: LoginData): Promise<RegistrationResult> {
     const { username, password } = data;
+    const now = this.#config.clock.performance.now();
+
+    const ipFailures = this.#getPruned(
+      this.#failedLoginTimestampsByIP,
+      address,
+      now
+    );
+    if (ipFailures.length >= this.#config.limits.maxFailedLoginsPerIPPerHour) {
+      return {
+        resultCode: 429,
+        message: 'Too many login attempts',
+      };
+    }
+
+    const userFailures = this.#getPruned(
+      this.#failedLoginTimestampsByUser,
+      username,
+      now
+    );
+    if (userFailures.length >= this.#config.limits.maxFailedLoginsPerUserPerHour) {
+      return {
+        resultCode: 429,
+        message: 'Too many login attempts',
+      };
+    }
+
     const userResult = await this.#config.db.query<User>(
       `SELECT * FROM users WHERE username = $1;`,
       [username]
     );
     if (userResult.rows.length == 0 || !userResult.rows[0].hashed_password ||
         !await bcrypt.compare(password, userResult.rows[0].hashed_password)) {
+      this.#recordEvent(this.#failedLoginTimestampsByIP, address, now);
+      if (username) {
+        this.#recordEvent(this.#failedLoginTimestampsByUser, username, now);
+      }
       return {
         resultCode: 401,
         message: 'Invalid username or password',
@@ -247,7 +416,7 @@ Enjoy!`;
     }
     const user = userResult.rows[0];
     const sessionId = generateSessionId();
-    let session = await this.#config.db.query<Session>(
+    const session = await this.#config.db.query<Session>(
       `INSERT INTO sessions (session_key, user_id, created_at, active_ip_address, updated_at)
        VALUES ($1, $2, now(), $3, now());`,
       [

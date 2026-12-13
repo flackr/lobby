@@ -1,10 +1,12 @@
 import PriorityQueue from '../../src/common/priority_queue.ts';
 
+export type TimerCallback = (...args: unknown[]) => unknown;
+
 export class TimedCallback {
   #when: number;
-  #callback: Function | null;
+  #callback: TimerCallback | null;
 
-  constructor(when: number, cb: Function) {
+  constructor(when: number, cb: TimerCallback) {
     this.#when = when;
     this.#callback = cb;
   }
@@ -15,7 +17,7 @@ export class TimedCallback {
   get canceled(): boolean {
     return !this.#callback;
   }
-  get callback(): Function | null {
+  get callback(): TimerCallback | null {
     return this.#callback;
   }
 
@@ -30,7 +32,7 @@ export class TimedCallback {
   }
 
   // Dispatches the callback. Returns whether the callback was canceled.
-  dispatch(): any {
+  dispatch(): unknown {
     if (!this.#callback) return undefined;
     return this.#callback();
   }
@@ -42,7 +44,7 @@ class TimeoutCallback extends TimedCallback {
   #map: TimeoutMap;
   #id: number;
 
-  constructor(when: number, cb: Function, map: TimeoutMap, id: number) {
+  constructor(when: number, cb: TimerCallback, map: TimeoutMap, id: number) {
     super(when, cb);
     this.#map = map;
     this.#id = id;
@@ -61,7 +63,7 @@ class TimeoutCallback extends TimedCallback {
     super.cancel();
   }
 
-  dispatch(): any {
+  dispatch(): unknown {
     const ret = super.dispatch();
     this.#map.delete(this.#id);
     return ret;
@@ -75,7 +77,7 @@ class IntervalCallback extends TimeoutCallback {
   constructor(
     when: number,
     interval: number,
-    cb: Function,
+    cb: TimerCallback,
     map: TimeoutMap,
     id: number,
     clock: MockClock
@@ -85,7 +87,7 @@ class IntervalCallback extends TimeoutCallback {
     this.#interval = interval;
   }
 
-  dispatch(): boolean {
+  dispatch(): unknown {
     const ret = super.dispatch();
     const callback = this.callback;
     if (callback) {
@@ -136,7 +138,7 @@ export class MockClock {
         },
       },
 
-      setTimeout: (cb: Function, delay: number): number => {
+      setTimeout: (cb: TimerCallback, delay: number): number => {
         const id = ++this.#lastTimerId;
         this.schedule(
           new TimeoutCallback(this.now() + delay, cb, this.#timeoutMap, id)
@@ -149,7 +151,7 @@ export class MockClock {
         this.#timeoutMap.get(id)?.cancel();
       },
 
-      setInterval: (cb: Function, interval: number): number => {
+      setInterval: (cb: TimerCallback, interval: number): number => {
         const id = ++this.#lastTimerId;
         this.schedule(
           new IntervalCallback(
@@ -169,7 +171,7 @@ export class MockClock {
         this.#intervalMap.get(id)?.cancel();
       },
 
-      requestAnimationFrame: (cb: Function): number => {
+      requestAnimationFrame: (cb: TimerCallback): number => {
         const id = ++this.#lastTimerId;
         const offset = this.now() % this.#settings.frameInterval;
         this.schedule(
@@ -191,12 +193,22 @@ export class MockClock {
   }
 
   maybeAutoAdvance() {
-    if (!this.#settings.autoAdvance || this.#isInAutoAdvanceLoop)
-      return;
+    if (!this.#settings.autoAdvance || this.#isInAutoAdvanceLoop) return;
     this.#isInAutoAdvanceLoop = true;
     Promise.resolve().then(async () => {
-      await this.advanceUntil(() => !this.#settings.autoAdvance);
-      this.#isInAutoAdvanceLoop = false;
+      try {
+        while (
+          this.#settings.autoAdvance &&
+          this.#events.peek() !== undefined
+        ) {
+          await this.advanceUntil(() => !this.#settings.autoAdvance);
+        }
+      } finally {
+        this.#isInAutoAdvanceLoop = false;
+      }
+      if (this.#settings.autoAdvance && this.#events.peek() !== undefined) {
+        this.maybeAutoAdvance();
+      }
     });
   }
 
@@ -205,7 +217,7 @@ export class MockClock {
   }
 
   async advanceUntil(predicate: (nextTask: TimedCallback) => boolean) {
-    const promises: Set<Promise<undefined>> = new Set();
+    const promises: Set<Promise<unknown>> = new Set();
     let next: TimedCallback | undefined;
     while (true) {
       while ((next = this.#events.peek()) !== undefined && !predicate(next)) {

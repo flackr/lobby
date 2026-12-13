@@ -12,7 +12,7 @@ export class MockTransport implements TransportInterface {
   #lastMail: MailOptions | null = null;
 
   getLastMail(): MailOptions | null {
-    let lastMail = this.#lastMail;
+    const lastMail = this.#lastMail;
     this.#lastMail = null;
     return lastMail;
   }

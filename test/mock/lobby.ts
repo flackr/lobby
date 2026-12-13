@@ -4,41 +4,59 @@ import { initializeDatabase } from '../../src/server/db.ts';
 import type { PGInterface } from '../../src/server/types.ts';
 import { MockEnvironment } from "./environment.ts";
 import { MockTransport } from "./transport.ts";
-import { Server } from "../../src/server/server.ts";
+import { Server, type LimitsConfig } from '../../src/server/server.ts';
 
 const clock = new MockClock({ autoAdvance: true });
-const lobbyDb = new MockDB({ clock,
+const lobbyDb = new MockDB({
+  clock,
   setup: async (db: PGInterface) => {
     await initializeDatabase(db);
     // Add a few safe names for testing.
-    await db.query(`INSERT INTO safe_names VALUES ('alice'), ('bob'), ('cathy'), ('donald')`);
-  }
+    await db.query(
+      `INSERT INTO safe_names VALUES ('alice'), ('bob'), ('cathy'), ('donald')`
+    );
+  },
 });
-const createLobbyServer = (environment: MockEnvironment) => {
+
+export type LobbyServerOptions = {
+  emailFrom?: string;
+  allowedOrigins?: string[];
+  limits?: Partial<LimitsConfig>;
+};
+
+const createLobbyServer = (
+  environment: MockEnvironment,
+  options: LobbyServerOptions = {}
+) => {
   const hostname = 'example.com';
-  const sender = 'no-reply@example.com';
+  const sender = options.emailFrom || 'no-reply@example.com';
   const transport = new MockTransport();
   const clientServer = environment.createClient({ address: hostname });
   return {
     server: new Server({
-        hostname,
-        port: 8000,
-        emailFrom: sender,
-        safeNames: true,
-        db: lobbyDb,
-        clock: environment.clock.api(),
-        transport: transport,
-        createServer: clientServer.createServer,
-        /* Small limits to speed up limit testing */
-        limits: {
-            maxCreatedUsersPerIPPerHour: 5,
-            maxVerificationEmailsPerIPPerHour: 5,
-            maxVerificationEmailsPerHour: 10,
-            verificationCodeMinutes: 30,
-        }
+      hostname,
+      port: 8000,
+      emailFrom: sender,
+      safeNames: true,
+      db: lobbyDb,
+      clock: environment.clock.api(),
+      transport: transport,
+      createServer: clientServer.createServer,
+      allowedOrigins: options.allowedOrigins,
+      /* Small limits to speed up limit testing */
+      limits: {
+        maxCreatedUsersPerIPPerHour: 5,
+        maxVerificationEmailsPerIPPerHour: 5,
+        maxVerificationEmailsPerHour: 10,
+        verificationCodeMinutes: 30,
+        verificationEmailCooldownSeconds: 60,
+        maxFailedLoginsPerIPPerHour: 5,
+        maxFailedLoginsPerUserPerHour: 3,
+        ...options.limits,
+      },
     }),
-    transport
-  }
-}
+    transport,
+  };
+};
 
 export { lobbyDb, clock, createLobbyServer };

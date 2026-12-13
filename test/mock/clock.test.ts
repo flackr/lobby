@@ -95,4 +95,19 @@ describe('mock clock', () => {
     expect(api.performance.now()).toEqual(2000);
   });
 
+  test('autoAdvance drains timers scheduled from microtask continuations', async () => {
+    const clock = new MockClock({ autoAdvance: true });
+    const api = clock.api();
+    const wait = (ms: number) =>
+      new Promise<void>((resolve) => {
+        api.setTimeout(resolve, ms);
+      });
+
+    for (let i = 0; i < 10; i++) {
+      await wait(10);
+      await Promise.resolve();
+    }
+    expect(api.performance.now()).toEqual(100);
+  });
+
 });

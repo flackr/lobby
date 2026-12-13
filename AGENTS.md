@@ -53,9 +53,10 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   │   └── util.ts              # Shared helper functions
 │   ├── server/                  # Node.js backend
 │   │   ├── index.ts             # Production entry point (loads .env, pg.Pool, nodemailer, starts Server)
+│   │   ├── initialize.ts        # CLI database migration/initialization entry point (`npm run initialize`)
 │   │   ├── server.ts            # Server class, HTTP/API routing, static file serving, DI interfaces
 │   │   ├── user.ts              # AuthenticationHandler (registration, login, sessions, verification, rate limits)
-│   │   ├── db.ts                # PostgreSQL schema initialization (initializeDatabase) and cleanup (cleanupDatabase)
+│   │   ├── db.ts                # Versioned PostgreSQL migrations (`runMigrations`, `initializeDatabase`, `cleanupDatabase`)
 │   │   └── types.ts             # PGInterface (common query interface for pg.Pool and PGlite)
 │   ├── library/                 # Client SDK bundled for games -> dist/lobby.min.js (IIFE global `lobby`)
 │   │   └── index.ts

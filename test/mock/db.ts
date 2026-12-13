@@ -13,8 +13,8 @@ export class MockDB implements PGInterface {
   #settings: MockDBSettings = {
     clock: new MockClock({ autoAdvance: true }),
     baseDate: new Date(),
-    setup: async (db: PGInterface) => {},
-  }
+    setup: async () => {},
+  };
   #db = new PGlite();
   #lastNow: number = 0;
   initialized: Promise<void>;

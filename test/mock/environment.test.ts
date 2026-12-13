@@ -3,8 +3,7 @@ import { describe, expect, test } from '@jest/globals';
 import { WebSocket } from 'ws';
 
 import { MockEnvironment } from './environment.ts';
-import type { RTCPeerConnectionInterface, WebSocketInterface } from '../../src/common/interfaces';
-import { get } from 'http';
+import type { RTCPeerConnectionInterface, WebSocketInterface } from '../../src/common/interfaces.ts';
 
 const BACKLOG = 511;
 

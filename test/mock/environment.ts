@@ -9,7 +9,7 @@ function generateIp(id: number): string {
   let minVal = 0;
   const maxVal = 254;
   const iprange = () => maxVal - minVal + 1;
-  let parts = [];
+  const parts = [];
   parts.push((id % iprange()) + minVal);
   id = Math.floor(id / iprange());
   parts.push((id % iprange()) + minVal);
@@ -73,39 +73,71 @@ type MockWebSocketInterface = WebSocketInterface & {
 
 class MockResponse implements ServerResponseInterface {
   statusCode: number = 200;
-  headers: {[key: string]: string | number} = {};
+  headers: { [key: string]: string | number } = {};
   bodyChunks: Buffer<ArrayBuffer>[] = [];
   resolve: (response: Response) => void;
+  #ended: boolean = false;
 
   constructor(resolve: (response: Response) => void) {
     this.resolve = resolve;
   }
-  writeHead(statusCode: number, headers: {[key: string]: string | number}) {
+  writeHead(statusCode: number, headers: { [key: string]: string | number }) {
+    if (this.#ended) {
+      throw new Error('Cannot call writeHead after response has ended');
+    }
     this.statusCode = statusCode;
     this.headers = headers;
   }
-  write(chunk: any, encoding?: BufferEncoding, callback?: (error?: Error | null | undefined) => void) {
-    this.bodyChunks.push(Buffer.from(chunk, encoding));
-    if (callback) { callback(); }
+  write(
+    chunk: string | Uint8Array,
+    encoding?: BufferEncoding,
+    callback?: (error?: Error | null | undefined) => void
+  ) {
+    if (this.#ended) {
+      throw new Error('Cannot write after response has ended');
+    }
+    this.bodyChunks.push(
+      typeof chunk === 'string'
+        ? Buffer.from(chunk, encoding)
+        : Buffer.from(chunk)
+    );
+    if (callback) {
+      callback();
+    }
     return true;
-  };
-  end(chunk?: any, encoding?: BufferEncoding, callback?: () => void) {
+  }
+  end(
+    chunk?: string | Uint8Array,
+    encoding?: BufferEncoding,
+    callback?: () => void
+  ) {
+    if (this.#ended) {
+      return;
+    }
     if (chunk) {
       this.write(chunk, encoding);
     }
-    if (callback) { callback(); }
+    this.#ended = true;
+    if (callback) {
+      callback();
+    }
 
     // Convert to fetch Response
     const responseBodyBuffer = Buffer.concat(this.bodyChunks);
 
-    const fetchResponse = new Response(responseBodyBuffer, {
+    const fetchResponse = new Response(
+      this.statusCode === 204 || this.statusCode === 304
+        ? null
+        : responseBodyBuffer,
+      {
         status: this.statusCode,
         headers: this.headers as HeadersInit,
-        statusText: ""
-    });
+        statusText: '',
+      }
+    );
 
     this.resolve(fetchResponse);
-  };
+  }
 }
 
 class EventSource<T> {
@@ -637,7 +669,7 @@ export class MockClient {
         this.#environment.clock.api().setTimeout(() => {
           const setCookies = response.headers.getSetCookie();
           for (const cookie of setCookies) {
-            const [cookiePair, ...attributes] = cookie.split(';').map(part => part.trim());
+            const [cookiePair] = cookie.split(';').map((part) => part.trim());
             const [cookieName, cookieValue] = cookiePair.split('=');
             if (!this.#cookies[url.hostname]) {
               this.#cookies[url.hostname] = {};
