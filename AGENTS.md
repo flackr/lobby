@@ -13,7 +13,7 @@ Lobby is a TypeScript multiplayer game lobby backend, client library, and web UI
   - **Eventually Consistent Events:** Non-critical updates sent peer-to-peer with timestamp ordering (optionally persisted).
   - **Transient Events:** Ephemeral real-time updates (e.g., cursor positions) sent only to active peers without persistence.
 
-> Note: This project is under active development. Check the existing source files rather than assuming every planned feature in `README.md` is already implemented.
+> Note: This project is under active development. Check the existing source files rather than assuming every planned feature in `README.md` or `docs/` is already implemented. For the target design and phased roadmap, see `docs/ARCHITECTURE.md` and `docs/PLAN.md`.
 
 ---
 
@@ -42,6 +42,9 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 
 ```text
 .
+├── docs/
+│   ├── ARCHITECTURE.md          # System architecture (auth codes, Web Crypto keys, signaling, mesh, shared state)
+│   └── PLAN.md                  # Phased implementation roadmap and deterministic test targets
 ├── src/
 │   ├── common/                  # Shared abstractions, types, and utilities (used by server, client, and tests)
 │   │   ├── interfaces.ts        # ClockAPI, WebSocketInterface, RTCPeerConnectionInterface, RTCDataChannelInterface

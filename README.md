@@ -123,6 +123,10 @@ gameRoom.sendTransientEvent('mouse_position', { playerId: 'user123', x: 100, y: 
 
 ## Architecture Overview
 
+For the full system design and phased roadmap, see:
+  * **[Architecture Design (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Delegated auth codes, Web Crypto peer identity, versioned WebSocket signaling, mesh topology, broadcaster ordering, server-anchored time sync, shared-state SDK, and unidirectional friends/room access control.
+  * **[Implementation Plan (`docs/PLAN.md`)](docs/PLAN.md)** — Phased milestones and deterministic testing targets.
+
 This lobby system employs a hybrid client-server and peer-to-peer architecture:
 
   * **Database (PostgreSQL):** Serves as the persistent data store for users, rooms, event history, and game states.
