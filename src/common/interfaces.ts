@@ -1,14 +1,19 @@
 export type EventListenerOptions = undefined | boolean | { capture?: boolean, once?: boolean };
+export type WebSocketCloseEvent = Event & {
+  code?: number;
+  reason?: string;
+  wasClean?: boolean;
+};
 export type WebSocketEvents = {
   open: Event;
   message: MessageEvent;
-  close: Event;
+  close: WebSocketCloseEvent;
 };
 export type WebSocketInterface = {
   addEventListener<K extends keyof WebSocketEvents>(type: K, callback: (event: WebSocketEvents[K]) => void | null, options?: boolean | EventListenerOptions | undefined): void;
   removeEventListener<K extends keyof WebSocketEvents>(type: K, callback: (event: WebSocketEvents[K]) => void | null): void;
   send(data: string | Buffer) : void;
-  close() : void;
+  close(code?: number, reason?: string) : void;
   get readyState(): 0 | 1 | 2 | 3;
 };
 export type RTCPeerConnectionEvents = {

@@ -1,5 +1,5 @@
 import http from 'node:http';
-import type ws from 'ws';
+import { WebSocketServer as WsWebSocketServer } from 'ws';
 import serveStatic from 'serve-static';
 import finalhandler from 'finalhandler';
 import formidable from 'formidable';
@@ -16,6 +16,7 @@ import {
 } from './user.ts';
 import { FriendsHandler } from './friends.ts';
 import { RoomsHandler } from './rooms.ts';
+import { SignalingHandler } from './signaling.ts';
 import type {
   ApprovalLevel,
   KeyAlgorithm,
@@ -49,11 +50,20 @@ export type WebSocketServerOptions = {
   server?: ServerInterface;
 }
 export type WebSocketServerInterface = {
-  // TODO: Write separate on definition for each event type.
-  on(event: 'connection', listener: (websocket: WebSocketInterface) => void) : void;
-  on(event: 'error', listener: (...args: unknown[]) => void) : void;
-  on(event: 'close', listener: () => void) : void;
+  on(
+    event: 'connection',
+    listener: (
+      websocket: WebSocketInterface,
+      req?: http.IncomingMessage
+    ) => void
+  ): void;
+  on(event: 'error', listener: (...args: unknown[]) => void): void;
+  on(event: 'close', listener: () => void): void;
+  close?(callback?: (err?: Error) => void): void;
 };
+export type WebSocketServerConstructor = new (
+  options: WebSocketServerOptions
+) => WebSocketServerInterface;
 export type ServerIncomingMessage = {
   url: string;
   method: string;
@@ -81,7 +91,7 @@ interface ServerConfig {
   hostname?: string;
   basePath?: string;
   createServer?: createServerInterface;
-  WebSocketServer?: typeof ws.Server;
+  WebSocketServer?: WebSocketServerConstructor;
 }
 
 const requiredConfig = [
@@ -143,10 +153,12 @@ function requestIp(req: http.IncomingMessage): string {
 export class Server {
   #config: ServerConfig;
   #server: ServerInterface;
+  #wss: WebSocketServerInterface;
   #serve: serveStatic.RequestHandler<http.ServerResponse<http.IncomingMessage>>;
   #authHandler: AuthenticationHandler;
   #friendsHandler: FriendsHandler;
   #roomsHandler: RoomsHandler;
+  #signalingHandler: SignalingHandler;
 
   constructor(config: Partial<ServerConfig>) {
     for (const key of requiredConfig) {
@@ -178,6 +190,17 @@ export class Server {
       db: this.#config.db,
       defaultBaseUrlApproval: this.#config.defaultBaseUrlApproval,
     });
+    this.#signalingHandler = new SignalingHandler({
+      db: this.#config.db,
+      crypto: this.#config.crypto,
+      authHandler: this.#authHandler,
+      roomsHandler: this.#roomsHandler,
+    });
+    const WSS =
+      this.#config.WebSocketServer ||
+      (WsWebSocketServer as unknown as WebSocketServerConstructor);
+    this.#wss = new WSS({ server: this.#server });
+    this.#signalingHandler.attach(this.#wss);
   }
 
   get rooms(): RoomsHandler {
@@ -197,7 +220,14 @@ export class Server {
 
   close(): Promise<Error> {
     return new Promise((resolve) => {
-      this.#server.close(resolve);
+      const closeHttp = () => {
+        this.#server.close(resolve);
+      };
+      if (this.#wss.close) {
+        this.#wss.close(() => closeHttp());
+      } else {
+        closeHttp();
+      }
     });
   }
 

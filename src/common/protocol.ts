@@ -1,0 +1,116 @@
+import type {
+  RoomEventRecord,
+  RoomEventType,
+  RoomSummary,
+  UserPublicKey,
+} from './types.ts';
+
+export const PROTOCOL_VERSION = 1;
+
+export const WS_CLOSE_UNSUPPORTED_VERSION = 4000;
+export const WS_CLOSE_UNAUTHORIZED = 4001;
+export const WS_CLOSE_FORBIDDEN = 4003;
+
+export interface WireMessage<T = unknown> {
+  v: number;
+  type: string;
+  id?: string;
+  roomId?: number;
+  payload?: T;
+}
+
+export interface WelcomePayload {
+  protocolVersion: number;
+  serverTime: number;
+  clientId: string;
+  userId: number;
+  username: string;
+  alias: string;
+  baseUrl: string | null;
+}
+
+export interface PingPayload {
+  clientSendTime: number;
+}
+
+export interface PongPayload {
+  clientSendTime: number;
+  serverTime: number;
+}
+
+export interface RoomJoinPayload {
+  code?: string;
+}
+
+export interface PeerDirectoryEntry {
+  clientId: string;
+  userId: number;
+  username: string;
+  alias: string;
+  publicKeys: UserPublicKey[];
+}
+
+export interface RoomJoinedPayload {
+  room: RoomSummary;
+  peers: PeerDirectoryEntry[];
+  broadcasterClientId: string | null;
+  epoch: number;
+  lastSeq: number;
+  snapshot: RoomEventRecord | null;
+  events: RoomEventRecord[];
+}
+
+export interface PeerLeftPayload {
+  clientId: string;
+  userId: number;
+}
+
+export interface SignalPayload {
+  targetClientId: string;
+  fromClientId?: string;
+  data: RTCSessionDescriptionInit | RTCIceCandidateInit;
+}
+
+export interface BroadcasterAssignedPayload {
+  broadcasterClientId: string | null;
+  epoch: number;
+}
+
+export interface CommittedEventItem {
+  seq: number;
+  senderId: number;
+  kid: string;
+  eventType?: RoomEventType;
+  payload: unknown;
+  signature: string;
+  eventTimestamp?: number;
+}
+
+export interface EventsCommitPayload {
+  epoch: number;
+  events: CommittedEventItem[];
+}
+
+export interface EventsCommittedPayload {
+  epoch: number;
+  lastSeq: number;
+  persistedIds: (string | number)[];
+}
+
+export interface SnapshotCommitPayload {
+  epoch: number;
+  lastSeq: number;
+  state: unknown;
+  hlcWatermark?: unknown;
+}
+
+export interface SnapshotCommittedPayload {
+  epoch: number;
+  lastSeq: number;
+  snapshotEventId: string | number;
+}
+
+export interface ErrorPayload {
+  code: number;
+  message: string;
+}

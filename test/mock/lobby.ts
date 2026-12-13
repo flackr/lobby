@@ -48,6 +48,7 @@ const createLobbyServer = (
       clock: environment.clock.api(),
       transport: transport,
       createServer: clientServer.createServer,
+      WebSocketServer: clientServer.WebSocketServer,
       allowedOrigins: options.allowedOrigins,
       /* Small limits to speed up limit testing */
       limits: {

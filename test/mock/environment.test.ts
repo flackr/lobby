@@ -97,6 +97,87 @@ describe('mock environment', () => {
       pcA.close();
       pcB.close();
     });
+
+    test('Delays WebRTC connection, messaging, and close by simulated latency', async () => {
+      const world = new MockEnvironment();
+      const clientA = world.createClient({ latency: 40 });
+      const clientB = world.createClient({ latency: 60 });
+      // Average latency between A and B is 50ms.
+
+      const pcA = new clientA.RTCPeerConnection();
+      const pcB = new clientB.RTCPeerConnection();
+
+      const getIceCandidates = (pc: RTCPeerConnectionInterface) =>
+        new Promise<RTCIceCandidateInit[]>((resolve) => {
+          const candidates: RTCIceCandidateInit[] = [];
+          const onCandidate = (event: RTCPeerConnectionIceEvent) => {
+            if (event.candidate) {
+              candidates.push(event.candidate);
+            } else {
+              pc.removeEventListener('icecandidate', onCandidate);
+              resolve(candidates);
+            }
+          };
+          pc.addEventListener('icecandidate', onCandidate);
+        });
+
+      const aCandidates = getIceCandidates(pcA);
+      const bCandidates = getIceCandidates(pcB);
+
+      const connected = new Promise<void>((resolve) => {
+        const check = () => {
+          if (
+            pcA.connectionState === 'connected' &&
+            pcB.connectionState === 'connected'
+          ) {
+            pcA.removeEventListener('connectionstatechange', check);
+            pcB.removeEventListener('connectionstatechange', check);
+            resolve();
+          }
+        };
+        pcA.addEventListener('connectionstatechange', check);
+        pcB.addEventListener('connectionstatechange', check);
+      });
+
+      const dcA = pcA.createDataChannel('latency-test');
+      const dcBPromise = new Promise<RTCDataChannel>((resolve) => {
+        pcB.addEventListener('datachannel', (ev) => resolve(ev.channel), {
+          once: true,
+        });
+      });
+
+      const offer = await pcA.createOffer();
+      await pcA.setLocalDescription(offer);
+      await pcB.setRemoteDescription(offer);
+      const answer = await pcB.createAnswer();
+      await pcB.setLocalDescription(answer);
+      await pcA.setRemoteDescription(answer);
+      for (const c of await aCandidates) await pcB.addIceCandidate(c);
+      for (const c of await bCandidates) await pcA.addIceCandidate(c);
+
+      await connected;
+      expect(world.clock.now()).toBe(50);
+
+      const dcB = await dcBPromise;
+      const received = new Promise<string>((resolve) => {
+        dcB.addEventListener('message', (ev) => resolve(ev.data as string), {
+          once: true,
+        });
+      });
+      dcA.send('ping');
+      expect(await received).toBe('ping');
+      expect(world.clock.now()).toBe(100);
+
+      const bClosed = new Promise<void>((resolve) => {
+        pcB.addEventListener('connectionstatechange', () => {
+          if (pcB.connectionState === 'closed') resolve();
+        });
+      });
+      pcA.close();
+      expect(pcA.connectionState).toBe('closed');
+      await bClosed;
+      expect(world.clock.now()).toBe(150);
+    });
   });
   describe('server', () => {
     test('Can simulate a fetch from a server with latency', async () => {

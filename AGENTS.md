@@ -48,14 +48,20 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 ├── src/
 │   ├── common/                  # Shared abstractions, types, and utilities (used by server, client, and tests)
 │   │   ├── interfaces.ts        # ClockAPI, WebSocketInterface, RTCPeerConnectionInterface, RTCDataChannelInterface
-│   │   ├── types.ts             # Shared data types (User, Session, UserInfo)
+│   │   ├── types.ts             # Shared data types (User, Session, Keys, Auth, Friends, Rooms)
+│   │   ├── crypto.ts            # Shared Web Crypto ECDSA P-256 keygen, canonicalization, sign/verify helpers
+│   │   ├── protocol.ts          # Versioned WebSocket wire protocol constants & message types (v1)
 │   │   ├── priority_queue.ts    # Binary-heap PriorityQueue<T> (used by MockClock, etc.)
 │   │   └── util.ts              # Shared helper functions
 │   ├── server/                  # Node.js backend
 │   │   ├── index.ts             # Production entry point (loads .env, pg.Pool, nodemailer, starts Server)
 │   │   ├── initialize.ts        # CLI database migration/initialization entry point (`npm run initialize`)
-│   │   ├── server.ts            # Server class, HTTP/API routing, static file serving, DI interfaces
-│   │   ├── user.ts              # AuthenticationHandler (registration, login, sessions, verification, rate limits)
+│   │   ├── server.ts            # Server class, HTTP/WS routing, CORS, static file serving, DI interfaces
+│   │   ├── user.ts              # AuthenticationHandler (registration, login, OAuth auth codes, scoped sessions, keys)
+│   │   ├── crypto.ts            # Server AES-256-GCM encryption/decryption for user private keys at rest
+│   │   ├── friends.ts           # FriendsHandler (unidirectional friends API)
+│   │   ├── rooms.ts             # RoomsHandler (base_url approval policies, room CRUD, visibility, join hydration)
+│   │   ├── signaling.ts         # SignalingHandler (versioned WS signaling, broadcaster epochs, event/snapshot commits)
 │   │   ├── db.ts                # Versioned PostgreSQL migrations (`runMigrations`, `initializeDatabase`, `cleanupDatabase`)
 │   │   └── types.ts             # PGInterface (common query interface for pg.Pool and PGlite)
 │   ├── library/                 # Client SDK bundled for games -> dist/lobby.min.js (IIFE global `lobby`)

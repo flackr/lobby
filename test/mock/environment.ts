@@ -64,11 +64,29 @@ type ClientOptions = {
 };
 
 type MockWebSocketServerInterface = WebSocketServerInterface & {
-  _connect(req: MockWebSocketInterface, otherClient: MockClient): void;
-}
+  _connect(
+    req: MockWebSocketInterface,
+    otherClient: MockClient,
+    upgradeReq: IncomingMessage
+  ): void;
+};
 
 type MockWebSocketInterface = WebSocketInterface & {
   _setOther(ws: MockWebSocketInterface, otherClient: MockClient): void;
+  _receiveClose(code: number, reason: string): void;
+};
+
+class MockCloseEvent extends Event {
+  code: number;
+  reason: string;
+  wasClean: boolean;
+
+  constructor(code = 1000, reason = '', wasClean = true) {
+    super('close');
+    this.code = code;
+    this.reason = reason;
+    this.wasClean = wasClean;
+  }
 }
 
 class MockResponse implements ServerResponseInterface {
@@ -238,12 +256,14 @@ export class MockClient {
 
     // eslint-disable-next-line @typescript-eslint/no-this-alias
     const client = this;
-    class MockWebSocket extends EventSource<WebSocketEvents> implements MockWebSocketInterface {
+    class MockWebSocket
+      extends EventSource<WebSocketEvents>
+      implements MockWebSocketInterface
+    {
       #other: MockWebSocketInterface | null = null;
       #otherClient: MockClient | null = null;
       #readyState: 0 | 1 | 2 | 3 = WebSocket.CONNECTING;
 
-      // eslint-disable-next-line @typescript-eslint/no-unused-vars
       constructor(input?: string | URL, protocols?: string | string[]) {
         super();
         let url: URL | null = null;
@@ -262,12 +282,39 @@ export class MockClient {
         }
         const mockServer = serverClient.connect(parseInt(url.port || '80'));
         if (!mockServer) {
-          throw new Error(`No server for hostname ${url.hostname}, port ${url.port}.`);
+          throw new Error(
+            `No server for hostname ${url.hostname}, port ${url.port}.`
+          );
         }
-        mockServer.connectSocket(this as MockWebSocketInterface, client);
+        const upgradeReq = new Readable() as IncomingMessage;
+        upgradeReq.method = 'GET';
+        upgradeReq.url = url.pathname + url.search;
+        upgradeReq.headers = { 'x-real-ip': client.#options.ip };
+        if (client.#cookies[url.hostname]) {
+          upgradeReq.headers['cookie'] = Object.entries(
+            client.#cookies[url.hostname]
+          )
+            .map(([name, value]) => `${name}=${value}`)
+            .join('; ');
+        }
+        if (protocols) {
+          upgradeReq.headers['sec-websocket-protocol'] = Array.isArray(
+            protocols
+          )
+            ? protocols.join(', ')
+            : protocols;
+        }
+        mockServer.connectSocket(
+          this as MockWebSocketInterface,
+          client,
+          upgradeReq
+        );
       }
 
       _setOther(ws: MockWebSocketInterface, otherClient: MockClient): void {
+        if (this.#readyState === WebSocket.CLOSED) {
+          return;
+        }
         this.#readyState = WebSocket.OPEN;
         this.#other = ws;
         this.#otherClient = otherClient;
@@ -277,82 +324,166 @@ export class MockClient {
         return this.#readyState;
       }
 
-      send(data: string | Buffer) : void {
-        if (!this.#other || !this.#otherClient) {
+      send(data: string | Buffer): void {
+        if (
+          !this.#other ||
+          !this.#otherClient ||
+          this.#readyState !== WebSocket.OPEN
+        ) {
           throw new Error('WebSocket not connected');
         }
         const other = this.#other;
         client.#environment.clock.api().setTimeout(() => {
-          if (other.readyState !== WebSocket.OPEN)
-            return;
-          (other as MockWebSocket).dispatchInternal('message', new MessageEvent('message', {data}));
+          if (other.readyState !== WebSocket.OPEN) return;
+          (other as MockWebSocket).dispatchInternal(
+            'message',
+            new MessageEvent('message', { data })
+          );
         }, client.latencyTo(this.#otherClient));
       }
 
-      close(): void {
-        if (!this.#other || !this.#otherClient)
+      _receiveClose(code: number, reason: string): void {
+        if (this.#readyState === WebSocket.CLOSED) {
           return;
+        }
         const other = this.#other;
         const otherClient = this.#otherClient;
-        if (this.#other.readyState == WebSocket.CONNECTING || this.#other.readyState == WebSocket.OPEN) {
-          // If the other side is not yet closing, we need to notify and wait.
-          this.#readyState = WebSocket.CLOSING;
-        } else {
-          // If the other side is already closing or closed, we can just close immediately.
-          this.#other = null;
-          this.#otherClient = null;
-          this.#readyState = WebSocket.CLOSED;
-          this.dispatchInternal('close', new Event('close'));
-        }
-
-        // Notify the other side after latency.
-        if (other.readyState != WebSocket.CLOSED) {
+        this.#other = null;
+        this.#otherClient = null;
+        this.#readyState = WebSocket.CLOSED;
+        this.dispatchInternal('close', new MockCloseEvent(code, reason, true));
+        if (other && otherClient && other.readyState !== WebSocket.CLOSED) {
           client.#environment.clock.api().setTimeout(() => {
-            if (other.readyState == WebSocket.CLOSED)
-              return;
-            other.close();
+            other._receiveClose(code, reason);
           }, client.latencyTo(otherClient));
         }
       }
 
+      close(code = 1000, reason = ''): void {
+        if (this.#readyState === WebSocket.CLOSED) {
+          return;
+        }
+        const other = this.#other;
+        const otherClient = this.#otherClient;
+        if (!other || !otherClient) {
+          this.#readyState = WebSocket.CLOSED;
+          this.dispatchInternal(
+            'close',
+            new MockCloseEvent(code, reason, true)
+          );
+          return;
+        }
+        if (
+          other.readyState == WebSocket.CONNECTING ||
+          other.readyState == WebSocket.OPEN
+        ) {
+          // Notify the peer; if peer is still CONNECTING (server rejected handshake), close immediately on our side.
+          if (other.readyState == WebSocket.CONNECTING) {
+            this.#other = null;
+            this.#otherClient = null;
+            this.#readyState = WebSocket.CLOSED;
+            this.dispatchInternal(
+              'close',
+              new MockCloseEvent(code, reason, true)
+            );
+          } else {
+            this.#readyState = WebSocket.CLOSING;
+          }
+          client.#environment.clock.api().setTimeout(() => {
+            other._receiveClose(code, reason);
+          }, client.latencyTo(otherClient));
+        } else {
+          this.#other = null;
+          this.#otherClient = null;
+          this.#readyState = WebSocket.CLOSED;
+          this.dispatchInternal(
+            'close',
+            new MockCloseEvent(code, reason, true)
+          );
+        }
+      }
     }
     class MockWebSocketServer implements MockWebSocketServerInterface {
       #listeners: {
-        connection: ((websocket: WebSocketInterface) => void)[],
-        error: ((...args: unknown[]) => void)[],
-        close: (() => void)[]
-      } = {connection: [], error: [], close: []};
+        connection: ((
+          websocket: WebSocketInterface,
+          req: IncomingMessage
+        ) => void)[];
+        error: ((...args: unknown[]) => void)[];
+        close: (() => void)[];
+      } = { connection: [], error: [], close: [] };
+      #sockets: Set<MockWebSocket> = new Set();
+
       constructor(wssOptions: { server: MockServer }) {
         wssOptions.server.setWebSocketServer(this);
       }
 
       on(event, listener): void {
-        console.log(`Added listener ${listener} for ${event}`);
         this.#listeners[event].push(listener);
       }
 
-      _connect(req: MockWebSocketInterface, otherClient: MockClient) {
+      close(callback?: (err?: Error) => void): void {
+        for (const socket of Array.from(this.#sockets)) {
+          socket.close(1001, 'Server shutting down');
+        }
+        this.#sockets.clear();
+        for (const listener of this.#listeners.close) {
+          listener();
+        }
+        if (callback) {
+          callback();
+        }
+      }
+
+      _connect(
+        req: MockWebSocketInterface,
+        otherClient: MockClient,
+        upgradeReq: IncomingMessage
+      ) {
         client.#environment.clock.api().setTimeout(() => {
           const socket = new MockWebSocket();
           socket._setOther(req, otherClient);
+          this.#sockets.add(socket);
+          socket.addEventListener('close', () => {
+            this.#sockets.delete(socket);
+          });
           for (const listener of this.#listeners.connection) {
-            listener(socket);
+            listener(socket, upgradeReq);
+          }
+          if (socket.readyState !== WebSocket.OPEN) {
+            return;
           }
           socket.dispatchInternal('open', new Event('open'));
           client.#environment.clock.api().setTimeout(() => {
+            if (
+              socket.readyState !== WebSocket.OPEN ||
+              req.readyState !== WebSocket.CONNECTING
+            ) {
+              return;
+            }
             req._setOther(socket, client);
             (req as MockWebSocket).dispatchInternal('open', new Event('open'));
           }, client.latencyTo(otherClient));
         }, otherClient.latencyTo(client));
       }
-    };
+    }
     let offerId = 0;
-    class MockRTCPeerConnection extends EventSource<RTCPeerConnectionEvents> implements RTCPeerConnectionInterface {
-      #connectionState: 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed' = 'new';
+    class MockRTCPeerConnection
+      extends EventSource<RTCPeerConnectionEvents>
+      implements RTCPeerConnectionInterface
+    {
+      #connectionState:
+        | 'new'
+        | 'connecting'
+        | 'connected'
+        | 'disconnected'
+        | 'failed'
+        | 'closed' = 'new';
       #localDescription: RTCSessionDescriptionInit | null = null;
       #remoteDescription: RTCSessionDescriptionInit | null = null;
       #remoteIceCandidates: RTCIceCandidateInit[] = [];
       #remoteConnection: MockRTCPeerConnection | null = null;
+      #remoteClient: MockClient | null = null;
       #dataChannels: MockRTCDataChannel[] = [];
       #nextDataChannelId: number = 0;
 
@@ -365,7 +496,9 @@ export class MockClient {
       get remoteDescription() {
         return this.#remoteDescription;
       }
-      setLocalDescription(description: RTCSessionDescriptionInit | null) : Promise<void> {
+      setLocalDescription(
+        description: RTCSessionDescriptionInit | null
+      ): Promise<void> {
         if (this.#localDescription && this.#localDescription.sdp) {
           client.#listeningWebRTCConnections.delete(this.#localDescription.sdp);
         }
@@ -375,104 +508,201 @@ export class MockClient {
         }
         this.#maybeConnect();
         // Generate ice candidates
-        this.dispatchInternal('icecandidate', new MockRTCPeerConnectionIceEvent('icecandidate', {candidate: new MockICECandidate(client.#options.address)}));
-        this.dispatchInternal('icecandidate', new MockRTCPeerConnectionIceEvent('icecandidate', {candidate: null}));
+        this.dispatchInternal(
+          'icecandidate',
+          new MockRTCPeerConnectionIceEvent('icecandidate', {
+            candidate: new MockICECandidate(client.#options.address),
+          })
+        );
+        this.dispatchInternal(
+          'icecandidate',
+          new MockRTCPeerConnectionIceEvent('icecandidate', { candidate: null })
+        );
         return Promise.resolve();
       }
-      setRemoteDescription(description: RTCSessionDescriptionInit | null) : Promise<void> {
+      setRemoteDescription(
+        description: RTCSessionDescriptionInit | null
+      ): Promise<void> {
         this.#remoteDescription = description;
         this.#maybeConnect();
         return Promise.resolve();
       }
-      createOffer() : Promise<RTCSessionDescriptionInit> {
-        return Promise.resolve({type: 'offer', sdp: `${client.#options.address}-offer-${offerId++}`});
+      createOffer(): Promise<RTCSessionDescriptionInit> {
+        return Promise.resolve({
+          type: 'offer',
+          sdp: `${client.#options.address}-offer-${offerId++}`,
+        });
       }
-      createAnswer() : Promise<RTCSessionDescriptionInit> {
+      createAnswer(): Promise<RTCSessionDescriptionInit> {
         if (!this.#remoteDescription) {
           throw new Error('No remote description set');
         }
         this.#nextDataChannelId = 1;
-        return Promise.resolve({type: 'answer', sdp: this.#remoteDescription.sdp});
+        return Promise.resolve({
+          type: 'answer',
+          sdp: this.#remoteDescription.sdp,
+        });
       }
-      createDataChannel(label: string, dataChannelDict?: RTCDataChannelInit) : RTCDataChannelInterface {
+      createDataChannel(
+        label: string,
+        dataChannelDict?: RTCDataChannelInit
+      ): RTCDataChannelInterface {
         const dataChannelId = this.#nextDataChannelId;
         this.#nextDataChannelId += 2; // Even for one side, odd for the other.
-        const dataChannel = new MockRTCDataChannel(dataChannelId, label, dataChannelDict);
+        const dataChannel = new MockRTCDataChannel(
+          dataChannelId,
+          label,
+          dataChannelDict
+        );
         this.#dataChannels[dataChannelId] = dataChannel;
+        if (
+          this.#connectionState === 'connected' &&
+          this.#remoteConnection &&
+          this.#remoteClient
+        ) {
+          const remote = this.#remoteConnection;
+          client.#environment.clock.api().setTimeout(() => {
+            if (this.#connectionState === 'connected') {
+              remote._connectRemoteDataChannelInternal(dataChannel);
+            }
+          }, client.latencyTo(this.#remoteClient));
+        }
         return dataChannel;
       }
-      addIceCandidate(candidate: RTCIceCandidateInit) : Promise<void> {
+      addIceCandidate(candidate: RTCIceCandidateInit): Promise<void> {
         this.#remoteIceCandidates.push(candidate);
         this.#maybeConnect();
         return Promise.resolve();
       }
-      get connectionState(): 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed' {
+      get connectionState():
+        | 'new'
+        | 'connecting'
+        | 'connected'
+        | 'disconnected'
+        | 'failed'
+        | 'closed' {
         return this.#connectionState;
       }
-      connectInternal(remote: MockRTCPeerConnection) {
+      _setConnectingInternal() {
+        this.#connectionState = 'connecting';
+      }
+      connectInternal(remote: MockRTCPeerConnection, remoteClient: MockClient) {
         this.#remoteConnection = remote;
+        this.#remoteClient = remoteClient;
         this.#connectionState = 'connected';
       }
       close(): void {
-        const remote = this.#remoteConnection;
-        if (!remote) {
+        if (this.#connectionState === 'closed') {
           return;
         }
+        const remote = this.#remoteConnection;
+        const remoteClient = this.#remoteClient;
         this.#remoteConnection = null;
-        // TODO: Delay close by latency.
-        remote.close();
+        this.#remoteClient = null;
         this.#connectionState = 'closed';
-        this.dispatchInternal('connectionstatechange', new Event('connectionstatechange'));
+        this.dispatchInternal(
+          'connectionstatechange',
+          new Event('connectionstatechange')
+        );
+        if (remote && remoteClient && remote.connectionState !== 'closed') {
+          client.#environment.clock.api().setTimeout(() => {
+            remote.close();
+          }, client.latencyTo(remoteClient));
+        }
       }
       _connectAllDataChannels(): void {
         if (!this.#remoteConnection) {
           return;
         }
         for (const dataChannel of this.#dataChannels) {
+          if (!dataChannel || dataChannel.readyState === 'open') {
+            continue;
+          }
           this.#remoteConnection._connectRemoteDataChannelInternal(dataChannel);
         }
       }
-      _connectRemoteDataChannelInternal(remote: MockRTCDataChannel): MockRTCDataChannel {
+      _connectRemoteDataChannelInternal(
+        remote: MockRTCDataChannel
+      ): MockRTCDataChannel {
         const dataChannel = new MockRTCDataChannel(remote.id, remote.label);
         this.#dataChannels[remote.id] = dataChannel;
         dataChannel._setRemoteInternal(remote);
         remote._setRemoteInternal(dataChannel);
         remote.dispatchInternal('open', new Event('open'));
-        this.dispatchInternal('datachannel', new MockRTCDataChannelEvent('datachannel', {channel: dataChannel}));
+        this.dispatchInternal(
+          'datachannel',
+          new MockRTCDataChannelEvent('datachannel', { channel: dataChannel })
+        );
         return dataChannel;
       }
-      // WebRTC magically connects once both sides have set their descriptions and exchanged ice candidates.
+      // WebRTC connects once both sides have set their descriptions and exchanged ice candidates.
       #maybeConnect() {
-        if (this.#remoteConnection) {
-          // Already connected.
+        if (
+          this.#remoteConnection ||
+          this.#connectionState === 'connecting' ||
+          this.#connectionState === 'closed'
+        ) {
           return;
         }
-        if (!this.#localDescription || !this.#localDescription.sdp || !this.#remoteDescription || !this.#remoteDescription.sdp) {
+        if (
+          !this.#localDescription ||
+          !this.#localDescription.sdp ||
+          !this.#remoteDescription ||
+          !this.#remoteDescription.sdp
+        ) {
           return;
         }
         // Check for a reachable client based on ice candidates.
         for (const candidate of this.#remoteIceCandidates) {
           if (candidate.candidate) {
-            const remoteClient = client.#environment.getClient(candidate.candidate);
+            const remoteClient = client.#environment.getClient(
+              candidate.candidate
+            );
             if (!remoteClient) continue;
-            const remoteConnection = remoteClient.#listeningWebRTCConnections.get(this.#localDescription.sdp) as MockRTCPeerConnection | undefined;
+            const remoteConnection = remoteClient.#listeningWebRTCConnections.get(
+              this.#localDescription.sdp
+            ) as MockRTCPeerConnection | undefined;
             if (!remoteConnection) continue;
+            if (
+              remoteConnection.connectionState === 'connecting' ||
+              remoteConnection.connectionState === 'connected' ||
+              remoteConnection.connectionState === 'closed'
+            ) {
+              continue;
+            }
             // Check that the offers and answers match.
-            if (JSON.stringify(remoteConnection.remoteDescription) == JSON.stringify(this.localDescription)) {
-              // Connected!
-              // TODO: Delay connection by latency.
-              this.connectInternal(remoteConnection);
-              remoteConnection.connectInternal(this);
-              this.dispatchInternal('connectionstatechange', new Event('connectionstatechange'));
-              remoteConnection.dispatchInternal('connectionstatechange', new Event('connectionstatechange'));
-              this._connectAllDataChannels();
-              remoteConnection._connectAllDataChannels();
+            if (
+              JSON.stringify(remoteConnection.remoteDescription) ==
+              JSON.stringify(this.localDescription)
+            ) {
+              this._setConnectingInternal();
+              remoteConnection._setConnectingInternal();
+              client.#environment.clock.api().setTimeout(() => {
+                if (
+                  this.#connectionState !== 'connecting' ||
+                  remoteConnection.connectionState !== 'connecting'
+                ) {
+                  return;
+                }
+                this.connectInternal(remoteConnection, remoteClient);
+                remoteConnection.connectInternal(this, client);
+                this.dispatchInternal(
+                  'connectionstatechange',
+                  new Event('connectionstatechange')
+                );
+                remoteConnection.dispatchInternal(
+                  'connectionstatechange',
+                  new Event('connectionstatechange')
+                );
+                this._connectAllDataChannels();
+                remoteConnection._connectAllDataChannels();
+              }, client.latencyTo(remoteClient));
               return;
             }
           }
         }
       }
-    };
+    }
     class MockRTCDataChannel extends EventSource<WebSocketEvents> implements RTCDataChannelInterface {
       #id: number;
       #label: string;
@@ -572,7 +802,10 @@ export class MockClient {
   }
 
   WebSocketServer: new (options: { server: MockServer }) => WebSocketServerInterface;
-  WebSocket: new (address: string) => WebSocketInterface;
+  WebSocket: new (
+    address: string | URL,
+    protocols?: string | string[]
+  ) => WebSocketInterface;
   RTCPeerConnection: new () => RTCPeerConnectionInterface;
 
   latencyTo(client: MockClient): number {
@@ -718,10 +951,14 @@ class MockServer implements ServerInterface {
     this.#callback(req, res);
   }
 
-  connectSocket(req: MockWebSocketInterface, client: MockClient) {
+  connectSocket(
+    req: MockWebSocketInterface,
+    client: MockClient,
+    upgradeReq: IncomingMessage
+  ) {
     if (!this.#wss) {
       throw new Error(`Server ${this} has no WebSocketServer associated`);
     }
-    this.#wss._connect(req, client);
+    this.#wss._connect(req, client, upgradeReq);
   }
 };

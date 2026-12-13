@@ -1,0 +1,923 @@
+import { randomBytes } from 'crypto';
+import type http from 'node:http';
+import type { WebSocketInterface } from '../common/interfaces.ts';
+import type {
+  BroadcasterAssignedPayload,
+  CommittedEventItem,
+  ErrorPayload,
+  EventsCommittedPayload,
+  EventsCommitPayload,
+  PeerDirectoryEntry,
+  PeerLeftPayload,
+  PingPayload,
+  PongPayload,
+  RoomJoinedPayload,
+  RoomJoinPayload,
+  SignalPayload,
+  SnapshotCommittedPayload,
+  SnapshotCommitPayload,
+  WelcomePayload,
+  WireMessage,
+} from '../common/protocol.ts';
+import {
+  PROTOCOL_VERSION,
+  WS_CLOSE_FORBIDDEN,
+  WS_CLOSE_UNAUTHORIZED,
+  WS_CLOSE_UNSUPPORTED_VERSION,
+} from '../common/protocol.ts';
+import type {
+  PersistenceMode,
+  RoomEventType,
+  Session,
+  UserPublicKey,
+} from '../common/types.ts';
+import { importPublicKey, verifyEnvelope } from '../common/crypto.ts';
+import type { PGInterface } from './types.ts';
+import type { WebSocketServerInterface } from './server.ts';
+import { hasScope, type AuthenticationHandler } from './user.ts';
+import type { RoomsHandler } from './rooms.ts';
+
+export interface SignalingHandlerConfig {
+  db: PGInterface;
+  crypto: Crypto;
+  authHandler: AuthenticationHandler;
+  roomsHandler: RoomsHandler;
+}
+
+interface ConnectedClient {
+  clientId: string;
+  socket: WebSocketInterface;
+  session: Session;
+  userId: number;
+  username: string;
+  alias: string;
+  publicKeys: UserPublicKey[];
+  rooms: Set<number>;
+  closed: boolean;
+}
+
+interface RoomRuntimeState {
+  roomId: number;
+  persistenceMode: PersistenceMode;
+  peers: Map<string, ConnectedClient>;
+  broadcasterClientId: string | null;
+  epoch: number;
+  lastSeq: number;
+}
+
+function requestIpFromUpgrade(req: http.IncomingMessage): string {
+  return (
+    (req.headers['x-real-ip'] as string) ||
+    req.socket?.remoteAddress ||
+    '127.0.0.1'
+  );
+}
+
+function extractWsToken(req: http.IncomingMessage, url: URL): string | undefined {
+  const queryToken = url.searchParams.get('token');
+  if (queryToken) {
+    return queryToken;
+  }
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string') {
+    const match = authHeader.match(/^Bearer\s+(\S+)$/i);
+    if (match) {
+      return match[1];
+    }
+  }
+  const protocols = req.headers['sec-websocket-protocol'];
+  if (typeof protocols === 'string') {
+    for (const part of protocols.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed.startsWith('auth.')) {
+        return trimmed.slice('auth.'.length);
+      }
+    }
+  }
+  const rawCookie = req.headers.cookie || '';
+  const cookies = Object.fromEntries(
+    rawCookie
+      .split(';')
+      .filter((c) => c.includes('='))
+      .map((c) => {
+        const idx = c.indexOf('=');
+        return [c.slice(0, idx).trim(), c.slice(idx + 1).trim()];
+      })
+  );
+  return cookies.sessionid;
+}
+
+const VALID_EVENT_TYPES: readonly RoomEventType[] = [
+  'joined',
+  'left',
+  'snapshot',
+  'action',
+  'message',
+];
+
+export class SignalingHandler {
+  #config: SignalingHandlerConfig;
+  #clients: Map<string, ConnectedClient> = new Map();
+  #rooms: Map<number, RoomRuntimeState> = new Map();
+
+  constructor(config: SignalingHandlerConfig) {
+    this.#config = config;
+  }
+
+  attach(wss: WebSocketServerInterface): void {
+    wss.on('connection', (socket: WebSocketInterface, req?: http.IncomingMessage) => {
+      void this.#handleConnection(socket, req);
+    });
+  }
+
+  #send<T>(socket: WebSocketInterface, message: WireMessage<T>): void {
+    if (socket.readyState !== 1) {
+      return;
+    }
+    socket.send(JSON.stringify(message));
+  }
+
+  #sendError(
+    socket: WebSocketInterface,
+    code: number,
+    message: string,
+    id?: string,
+    roomId?: number
+  ): void {
+    this.#send<ErrorPayload>(socket, {
+      v: PROTOCOL_VERSION,
+      type: 'error',
+      ...(id ? { id } : {}),
+      ...(roomId !== undefined ? { roomId } : {}),
+      payload: { code, message },
+    });
+  }
+
+  async #getServerTime(): Promise<number> {
+    const res = await this.#config.db.query<{ server_time: string }>(
+      `SELECT (EXTRACT(EPOCH FROM now()) * 1000)::BIGINT AS server_time;`
+    );
+    return Number(res.rows[0].server_time);
+  }
+
+  async #handleConnection(
+    socket: WebSocketInterface,
+    req?: http.IncomingMessage
+  ): Promise<void> {
+    const rawUrl = req?.url || '/';
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(rawUrl, 'http://localhost');
+    } catch {
+      socket.close(WS_CLOSE_UNSUPPORTED_VERSION, 'Invalid WebSocket URL');
+      return;
+    }
+
+    const versionParam = parsedUrl.searchParams.get('v');
+    if (versionParam !== String(PROTOCOL_VERSION)) {
+      socket.close(
+        WS_CLOSE_UNSUPPORTED_VERSION,
+        `Unsupported protocol version: expected ${PROTOCOL_VERSION}`
+      );
+      return;
+    }
+
+    // Buffer messages arriving while async auth/session lookup runs.
+    const bufferedMessages: (string | Buffer)[] = [];
+    let connectedClient: ConnectedClient | null = null;
+    let closedBeforeReady = false;
+
+    socket.addEventListener('message', (event) => {
+      const data = event.data as string | Buffer;
+      if (!connectedClient) {
+        bufferedMessages.push(data);
+        return;
+      }
+      void this.#handleMessage(connectedClient, data);
+    });
+
+    socket.addEventListener('close', () => {
+      if (!connectedClient) {
+        closedBeforeReady = true;
+        return;
+      }
+      void this.#handleDisconnect(connectedClient);
+    });
+
+    const token = req ? extractWsToken(req, parsedUrl) : undefined;
+    const ip = req ? requestIpFromUpgrade(req) : '127.0.0.1';
+    const session = await this.#config.authHandler.getSession(ip, token);
+    if (!session) {
+      socket.close(WS_CLOSE_UNAUTHORIZED, 'Unauthorized: Invalid session token');
+      return;
+    }
+
+    if (!hasScope(session, 'rooms:read') && !hasScope(session, 'rooms')) {
+      socket.close(WS_CLOSE_FORBIDDEN, 'Forbidden: Missing rooms scope');
+      return;
+    }
+
+    const userRes = await this.#config.db.query<{
+      id: number;
+      username: string;
+      alias: string;
+    }>(`SELECT id, username, alias FROM users WHERE id = $1;`, [
+      session.user_id,
+    ]);
+    if (userRes.rows.length === 0) {
+      socket.close(WS_CLOSE_UNAUTHORIZED, 'Unauthorized: User not found');
+      return;
+    }
+
+    const [publicKeys, serverTime] = await Promise.all([
+      this.#config.authHandler.getUserPublicKeys(session.user_id),
+      this.#getServerTime(),
+    ]);
+
+    if (closedBeforeReady || socket.readyState !== 1) {
+      return;
+    }
+
+    const clientId = `c-${randomBytes(8).toString('hex')}`;
+    const client: ConnectedClient = {
+      clientId,
+      socket,
+      session,
+      userId: userRes.rows[0].id,
+      username: userRes.rows[0].username,
+      alias: userRes.rows[0].alias,
+      publicKeys,
+      rooms: new Set(),
+      closed: false,
+    };
+    connectedClient = client;
+    this.#clients.set(clientId, client);
+
+    this.#send<WelcomePayload>(socket, {
+      v: PROTOCOL_VERSION,
+      type: 'welcome',
+      payload: {
+        protocolVersion: PROTOCOL_VERSION,
+        serverTime,
+        clientId,
+        userId: client.userId,
+        username: client.username,
+        alias: client.alias,
+        baseUrl: session.url ?? null,
+      },
+    });
+
+    for (const raw of bufferedMessages) {
+      await this.#handleMessage(client, raw);
+    }
+  }
+
+  #toPeerDirectoryEntry(client: ConnectedClient): PeerDirectoryEntry {
+    return {
+      clientId: client.clientId,
+      userId: client.userId,
+      username: client.username,
+      alias: client.alias,
+      publicKeys: client.publicKeys,
+    };
+  }
+
+  async #loadRoomLastSeq(roomId: number): Promise<number> {
+    const res = await this.#config.db.query<{ max_seq: number | null }>(
+      `SELECT MAX(
+         COALESCE(
+           NULLIF(event_data->>'seq', '')::INTEGER,
+           NULLIF(event_data->>'lastSeq', '')::INTEGER,
+           0
+         )
+       ) AS max_seq
+       FROM room_events
+       WHERE room_id = $1;`,
+      [roomId]
+    );
+    return Number(res.rows[0]?.max_seq || 0);
+  }
+
+  async #handleMessage(
+    client: ConnectedClient,
+    raw: string | Buffer
+  ): Promise<void> {
+    if (client.closed) {
+      return;
+    }
+
+    let msg: WireMessage;
+    try {
+      const text = typeof raw === 'string' ? raw : raw.toString('utf8');
+      msg = JSON.parse(text) as WireMessage;
+    } catch {
+      this.#sendError(client.socket, 400, 'Malformed JSON message');
+      return;
+    }
+
+    if (msg.v !== PROTOCOL_VERSION) {
+      this.#sendError(
+        client.socket,
+        400,
+        `Unsupported protocol version: ${msg.v}`,
+        msg.id,
+        msg.roomId
+      );
+      client.socket.close(
+        WS_CLOSE_UNSUPPORTED_VERSION,
+        'Unsupported protocol version'
+      );
+      return;
+    }
+
+    switch (msg.type) {
+      case 'ping': {
+        const payload = (msg.payload || {}) as PingPayload;
+        const serverTime = await this.#getServerTime();
+        this.#send<PongPayload>(client.socket, {
+          v: PROTOCOL_VERSION,
+          type: 'pong',
+          ...(msg.id ? { id: msg.id } : {}),
+          payload: {
+            clientSendTime: payload.clientSendTime ?? 0,
+            serverTime,
+          },
+        });
+        return;
+      }
+
+      case 'room.join': {
+        await this.#handleRoomJoin(client, msg);
+        return;
+      }
+
+      case 'room.leave': {
+        if (msg.roomId === undefined) {
+          this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+          return;
+        }
+        await this.#removeClientFromRoom(client, msg.roomId, true);
+        return;
+      }
+
+      case 'signal.offer':
+      case 'signal.answer':
+      case 'signal.ice': {
+        this.#handleSignal(client, msg);
+        return;
+      }
+
+      case 'broadcaster.claim': {
+        await this.#handleBroadcasterClaim(client, msg);
+        return;
+      }
+
+      case 'events.commit': {
+        await this.#handleEventsCommit(client, msg);
+        return;
+      }
+
+      case 'snapshot.commit': {
+        await this.#handleSnapshotCommit(client, msg);
+        return;
+      }
+
+      default:
+        this.#sendError(
+          client.socket,
+          400,
+          `Unknown message type: ${msg.type}`,
+          msg.id,
+          msg.roomId
+        );
+    }
+  }
+
+  async #handleRoomJoin(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): Promise<void> {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const joinPayload = (msg.payload || {}) as RoomJoinPayload;
+    const joinResult = await this.#config.roomsHandler.joinRoom(client.session, {
+      roomId: msg.roomId,
+      code: joinPayload.code ?? null,
+    });
+    if (joinResult.resultCode !== 200 || !joinResult.data) {
+      this.#sendError(
+        client.socket,
+        joinResult.resultCode,
+        joinResult.message,
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    // Refresh public keys in case any key was revoked after WS connected.
+    client.publicKeys = await this.#config.authHandler.getUserPublicKeys(
+      client.userId
+    );
+
+    const { room, snapshot, events } = joinResult.data;
+    let roomState = this.#rooms.get(room.id);
+    if (!roomState) {
+      const lastSeq =
+        room.persistence_mode === 'persisted'
+          ? await this.#loadRoomLastSeq(room.id)
+          : 0;
+      roomState = {
+        roomId: room.id,
+        persistenceMode: room.persistence_mode,
+        peers: new Map(),
+        broadcasterClientId: null,
+        epoch: room.broadcaster_epoch,
+        lastSeq,
+      };
+      this.#rooms.set(room.id, roomState);
+    }
+
+    roomState.peers.set(client.clientId, client);
+    client.rooms.add(room.id);
+
+    // Nominate broadcaster if the room currently has none.
+    if (!roomState.broadcasterClientId) {
+      roomState.epoch += 1;
+      roomState.broadcasterClientId = client.clientId;
+      await this.#config.db.query(
+        `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
+        [roomState.epoch, room.id]
+      );
+    }
+
+    const peers = Array.from(roomState.peers.values()).map((peer) =>
+      this.#toPeerDirectoryEntry(peer)
+    );
+
+    this.#send<RoomJoinedPayload>(client.socket, {
+      v: PROTOCOL_VERSION,
+      type: 'room.joined',
+      ...(msg.id ? { id: msg.id } : {}),
+      roomId: room.id,
+      payload: {
+        room: { ...room, broadcaster_epoch: roomState.epoch },
+        peers,
+        broadcasterClientId: roomState.broadcasterClientId,
+        epoch: roomState.epoch,
+        lastSeq: roomState.lastSeq,
+        snapshot,
+        events,
+      },
+    });
+
+    // Notify other active peers in the room.
+    const selfEntry = this.#toPeerDirectoryEntry(client);
+    for (const [peerClientId, peer] of roomState.peers) {
+      if (peerClientId === client.clientId) continue;
+      this.#send<PeerDirectoryEntry>(peer.socket, {
+        v: PROTOCOL_VERSION,
+        type: 'room.peer_joined',
+        roomId: room.id,
+        payload: selfEntry,
+      });
+    }
+  }
+
+  #handleSignal(client: ConnectedClient, msg: WireMessage): void {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    const payload = (msg.payload || {}) as SignalPayload;
+    const target = roomState.peers.get(payload.targetClientId);
+    if (!target) {
+      this.#sendError(
+        client.socket,
+        404,
+        'Target peer not connected in room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    this.#send<SignalPayload>(target.socket, {
+      v: PROTOCOL_VERSION,
+      type: msg.type,
+      roomId: msg.roomId,
+      payload: {
+        targetClientId: target.clientId,
+        fromClientId: client.clientId,
+        data: payload.data,
+      },
+    });
+  }
+
+  async #handleBroadcasterClaim(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): Promise<void> {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    if (
+      roomState.broadcasterClientId &&
+      roomState.peers.has(roomState.broadcasterClientId) &&
+      roomState.broadcasterClientId !== client.clientId
+    ) {
+      this.#sendError(
+        client.socket,
+        409,
+        'Room already has an active broadcaster',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    roomState.epoch += 1;
+    roomState.broadcasterClientId = client.clientId;
+    await this.#config.db.query(
+      `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
+      [roomState.epoch, roomState.roomId]
+    );
+    this.#broadcastBroadcasterAssigned(roomState);
+  }
+
+  #broadcastBroadcasterAssigned(roomState: RoomRuntimeState): void {
+    const payload: BroadcasterAssignedPayload = {
+      broadcasterClientId: roomState.broadcasterClientId,
+      epoch: roomState.epoch,
+    };
+    for (const peer of roomState.peers.values()) {
+      this.#send<BroadcasterAssignedPayload>(peer.socket, {
+        v: PROTOCOL_VERSION,
+        type: 'broadcaster.assigned',
+        roomId: roomState.roomId,
+        payload,
+      });
+    }
+  }
+
+  async #verifyEventOriginator(item: CommittedEventItem): Promise<boolean> {
+    if (
+      !Number.isInteger(item.senderId) ||
+      typeof item.kid !== 'string' ||
+      !item.kid ||
+      typeof item.signature !== 'string' ||
+      !item.signature
+    ) {
+      return false;
+    }
+    const keyRes = await this.#config.db.query<{
+      public_key_jwk: JsonWebKey;
+    }>(
+      `SELECT public_key_jwk
+       FROM user_keys
+       WHERE kid = $1 AND user_id = $2 AND revoked_at IS NULL;`,
+      [item.kid, item.senderId]
+    );
+    if (keyRes.rows.length === 0) {
+      return false;
+    }
+    try {
+      const publicKey = await importPublicKey(
+        keyRes.rows[0].public_key_jwk,
+        this.#config.crypto.subtle
+      );
+      return await verifyEnvelope(
+        {
+          senderId: item.senderId,
+          kid: item.kid,
+          payload: item.payload,
+          signature: item.signature,
+        },
+        publicKey,
+        item.senderId,
+        this.#config.crypto.subtle
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async #handleEventsCommit(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): Promise<void> {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    if (roomState.persistenceMode !== 'persisted') {
+      this.#sendError(
+        client.socket,
+        403,
+        'Forbidden: Server event persistence is disabled for p2p_only rooms',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    const payload = (msg.payload || {}) as EventsCommitPayload;
+    if (
+      roomState.broadcasterClientId !== client.clientId ||
+      payload.epoch !== roomState.epoch
+    ) {
+      this.#sendError(
+        client.socket,
+        409,
+        'Stale broadcaster epoch or caller is not the active broadcaster',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    if (!Array.isArray(payload.events) || payload.events.length === 0) {
+      this.#sendError(
+        client.socket,
+        400,
+        'Missing or empty events batch',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    // Validate full batch before inserting any event (sequence + signatures).
+    let expectedSeq = roomState.lastSeq + 1;
+    for (const item of payload.events) {
+      if (item.seq !== expectedSeq) {
+        this.#sendError(
+          client.socket,
+          409,
+          `Invalid event sequence number: expected ${expectedSeq}, got ${item.seq}`,
+          msg.id,
+          msg.roomId
+        );
+        return;
+      }
+      if (item.eventType && !VALID_EVENT_TYPES.includes(item.eventType)) {
+        this.#sendError(
+          client.socket,
+          400,
+          `Invalid event type: ${item.eventType}`,
+          msg.id,
+          msg.roomId
+        );
+        return;
+      }
+      const validSig = await this.#verifyEventOriginator(item);
+      if (!validSig) {
+        this.#sendError(
+          client.socket,
+          403,
+          `Invalid or revoked signature for event seq ${item.seq}`,
+          msg.id,
+          msg.roomId
+        );
+        return;
+      }
+      expectedSeq++;
+    }
+
+    // Re-check broadcaster epoch after async signature verification.
+    if (
+      roomState.broadcasterClientId !== client.clientId ||
+      payload.epoch !== roomState.epoch
+    ) {
+      this.#sendError(
+        client.socket,
+        409,
+        'Stale broadcaster epoch',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    const persistedIds: (string | number)[] = [];
+    for (const item of payload.events) {
+      const eventType: RoomEventType = item.eventType || 'action';
+      const eventData = {
+        seq: item.seq,
+        epoch: payload.epoch,
+        kid: item.kid,
+        payload: item.payload,
+        signature: item.signature,
+      };
+      const inserted = await this.#config.db.query<{ id: string | number }>(
+        `INSERT INTO room_events (room_id, user_id, event_type, event_data)
+         VALUES ($1, $2, $3, $4::jsonb)
+         RETURNING id;`,
+        [roomState.roomId, item.senderId, eventType, JSON.stringify(eventData)]
+      );
+      persistedIds.push(inserted.rows[0].id);
+      roomState.lastSeq = item.seq;
+    }
+
+    await this.#config.db.query(
+      `UPDATE rooms SET updated_at = now() WHERE id = $1;`,
+      [roomState.roomId]
+    );
+
+    this.#send<EventsCommittedPayload>(client.socket, {
+      v: PROTOCOL_VERSION,
+      type: 'events.committed',
+      ...(msg.id ? { id: msg.id } : {}),
+      roomId: roomState.roomId,
+      payload: {
+        epoch: roomState.epoch,
+        lastSeq: roomState.lastSeq,
+        persistedIds,
+      },
+    });
+  }
+
+  async #handleSnapshotCommit(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): Promise<void> {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    if (roomState.persistenceMode !== 'persisted') {
+      this.#sendError(
+        client.socket,
+        403,
+        'Forbidden: Server snapshot persistence is disabled for p2p_only rooms',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    const payload = (msg.payload || {}) as SnapshotCommitPayload;
+    if (
+      roomState.broadcasterClientId !== client.clientId ||
+      payload.epoch !== roomState.epoch
+    ) {
+      this.#sendError(
+        client.socket,
+        409,
+        'Stale broadcaster epoch or caller is not the active broadcaster',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    if (!Number.isInteger(payload.lastSeq) || payload.lastSeq < 0) {
+      this.#sendError(
+        client.socket,
+        400,
+        'Invalid snapshot lastSeq',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    const snapshotData = {
+      epoch: payload.epoch,
+      lastSeq: payload.lastSeq,
+      state: payload.state,
+      ...(payload.hlcWatermark !== undefined
+        ? { hlcWatermark: payload.hlcWatermark }
+        : {}),
+    };
+    const inserted = await this.#config.db.query<{ id: string | number }>(
+      `INSERT INTO room_events (room_id, user_id, event_type, event_data)
+       VALUES ($1, $2, 'snapshot', $3::jsonb)
+       RETURNING id;`,
+      [roomState.roomId, client.userId, JSON.stringify(snapshotData)]
+    );
+    if (payload.lastSeq > roomState.lastSeq) {
+      roomState.lastSeq = payload.lastSeq;
+    }
+    await this.#config.db.query(
+      `UPDATE rooms SET updated_at = now() WHERE id = $1;`,
+      [roomState.roomId]
+    );
+
+    this.#send<SnapshotCommittedPayload>(client.socket, {
+      v: PROTOCOL_VERSION,
+      type: 'snapshot.committed',
+      ...(msg.id ? { id: msg.id } : {}),
+      roomId: roomState.roomId,
+      payload: {
+        epoch: roomState.epoch,
+        lastSeq: payload.lastSeq,
+        snapshotEventId: inserted.rows[0].id,
+      },
+    });
+  }
+
+  async #removeClientFromRoom(
+    client: ConnectedClient,
+    roomId: number,
+    recordLeaveInDb: boolean
+  ): Promise<void> {
+    client.rooms.delete(roomId);
+    const roomState = this.#rooms.get(roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      return;
+    }
+    roomState.peers.delete(client.clientId);
+
+    if (recordLeaveInDb) {
+      await this.#config.roomsHandler.leaveRoom(client.session, roomId);
+    }
+
+    for (const peer of roomState.peers.values()) {
+      this.#send<PeerLeftPayload>(peer.socket, {
+        v: PROTOCOL_VERSION,
+        type: 'room.peer_left',
+        roomId,
+        payload: {
+          clientId: client.clientId,
+          userId: client.userId,
+        },
+      });
+    }
+
+    if (roomState.broadcasterClientId === client.clientId) {
+      const nextPeer = roomState.peers.values().next().value as
+        | ConnectedClient
+        | undefined;
+      if (nextPeer) {
+        roomState.epoch += 1;
+        roomState.broadcasterClientId = nextPeer.clientId;
+        await this.#config.db.query(
+          `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
+          [roomState.epoch, roomId]
+        );
+        this.#broadcastBroadcasterAssigned(roomState);
+      } else {
+        roomState.broadcasterClientId = null;
+        this.#rooms.delete(roomId);
+      }
+    } else if (roomState.peers.size === 0) {
+      this.#rooms.delete(roomId);
+    }
+  }
+
+  async #handleDisconnect(client: ConnectedClient): Promise<void> {
+    if (client.closed) {
+      return;
+    }
+    client.closed = true;
+    this.#clients.delete(client.clientId);
+    const joinedRooms = Array.from(client.rooms);
+    for (const roomId of joinedRooms) {
+      await this.#removeClientFromRoom(client, roomId, false);
+    }
+  }
+}
