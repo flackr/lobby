@@ -83,6 +83,7 @@ export type AuthenticationHandlerConfig = {
   limits: LimitsConfig;
   keyEncryptionSecret: string;
   crypto: Crypto;
+  bcryptSaltRounds?: number;
 };
 
 interface UserKeyRow {
@@ -427,7 +428,9 @@ export class AuthenticationHandler {
     );
     const kid = generateKeyId();
 
-    const hash = password ? await bcrypt.hash(password, SALT_ROUNDS) : null;
+    const hash = password
+      ? await bcrypt.hash(password, this.#config.bcryptSaltRounds ?? SALT_ROUNDS)
+      : null;
     const fields = [
       ['verification_email', email],
       ['hashed_password', hash],

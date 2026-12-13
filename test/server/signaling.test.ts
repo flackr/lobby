@@ -1,4 +1,4 @@
-import { describe, expect, test } from '@jest/globals';
+import { beforeAll, describe, expect, test } from '@jest/globals';
 
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
@@ -157,6 +157,10 @@ async function createRoom(
 }
 
 describe('WebSocket signaling, wire protocol & broadcaster coordination', () => {
+  beforeAll(async () => {
+    await lobbyDb.initialized;
+  }, 15_000);
+
   test('Rejects mismatched protocol versions and invalid/revoked/under-scoped tokens on connect', async () => {
     await lobbyDb.initialized;
     const world = new MockEnvironment(clock);

@@ -1,4 +1,4 @@
-import { describe, expect, test } from '@jest/globals';
+import { beforeAll, describe, expect, test } from '@jest/globals';
 
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
@@ -47,6 +47,10 @@ async function registerUser(
 }
 
 describe('delegated authorization (auth codes & scoped sessions)', () => {
+  beforeAll(async () => {
+    await lobbyDb.initialized;
+  }, 15_000);
+
   test('Issues and exchanges auth codes with PKCE S256 and prevents replay or mismatch', async () => {
     await lobbyDb.initialized;
     const world = new MockEnvironment(clock);

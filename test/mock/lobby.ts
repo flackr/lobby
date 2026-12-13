@@ -43,6 +43,7 @@ const createLobbyServer = (
       keyEncryptionSecret:
         options.keyEncryptionSecret || 'test-lobby-key-encryption-secret',
       safeNames: true,
+      bcryptSaltRounds: 4,
       defaultBaseUrlApproval: options.defaultBaseUrlApproval,
       db: lobbyDb,
       clock: environment.clock.api(),

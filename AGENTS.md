@@ -50,6 +50,7 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   │   ├── interfaces.ts        # ClockAPI, WebSocketInterface, RTCPeerConnectionInterface, RTCDataChannelInterface
 │   │   ├── types.ts             # Shared data types (User, Session, Keys, Auth, Friends, Rooms)
 │   │   ├── crypto.ts            # Shared Web Crypto ECDSA P-256 keygen, canonicalization, sign/verify helpers
+│   │   ├── hlc.ts               # ServerTimeSync (RTT-compensated offset) and HybridLogicalClock (HLC)
 │   │   ├── protocol.ts          # Versioned WebSocket wire protocol constants & message types (v1)
 │   │   ├── priority_queue.ts    # Binary-heap PriorityQueue<T> (used by MockClock, etc.)
 │   │   └── util.ts              # Shared helper functions
@@ -65,7 +66,9 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   │   ├── db.ts                # Versioned PostgreSQL migrations (`runMigrations`, `initializeDatabase`, `cleanupDatabase`)
 │   │   └── types.ts             # PGInterface (common query interface for pg.Pool and PGlite)
 │   ├── library/                 # Client SDK bundled for games -> dist/lobby.min.js (IIFE global `lobby`)
-│   │   └── index.ts
+│   │   ├── index.ts             # LobbyClient, LobbyRoom, auth/room helpers, public SDK exports
+│   │   ├── mesh.ts              # PeerMesh (authenticated full-mesh WebRTC + ordered/eventual/transient channels)
+│   │   └── sync.ts              # SharedState, State schema builders (ordered, LWW, counterMap, transient), snapshots
 │   └── public/                  # Lobby web UI -> dist/bundle.min.js + copied HTML/CSS
 │       ├── index.html
 │       ├── index.ts

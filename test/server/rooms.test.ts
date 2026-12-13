@@ -1,4 +1,4 @@
-import { describe, expect, test } from '@jest/globals';
+import { beforeAll, describe, expect, test } from '@jest/globals';
 
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
@@ -64,6 +64,10 @@ async function authorizeGame(
 }
 
 describe('friends, base_url approval policies & room management', () => {
+  beforeAll(async () => {
+    await lobbyDb.initialized;
+  }, 15_000);
+
   test('Enforces defaultBaseUrlApproval and per-base_url approval policies', async () => {
     await lobbyDb.initialized;
     const world = new MockEnvironment(clock);

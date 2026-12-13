@@ -85,6 +85,7 @@ interface ServerConfig {
   crypto: Crypto;
   safeNames: boolean;
   defaultBaseUrlApproval: ApprovalLevel;
+  bcryptSaltRounds?: number;
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
   allowedOrigins?: string[];
@@ -184,6 +185,7 @@ export class Server {
       limits: this.#config.limits,
       keyEncryptionSecret: this.#config.keyEncryptionSecret,
       crypto: this.#config.crypto,
+      bcryptSaltRounds: this.#config.bcryptSaltRounds,
     });
     this.#friendsHandler = new FriendsHandler(this.#config.db);
     this.#roomsHandler = new RoomsHandler({
