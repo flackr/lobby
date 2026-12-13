@@ -68,6 +68,24 @@ export function showView(viewName: string) {
   }
 }
 
+async function readErrorMessage(
+  response: Response,
+  fallback = 'Server error.'
+): Promise<string> {
+  try {
+    const text = await response.text();
+    if (!text) return `${fallback} (${response.status})`;
+    try {
+      const parsed = JSON.parse(text) as { message?: string };
+      return parsed.message || `${fallback} (${response.status})`;
+    } catch {
+      return `${fallback} (${response.status})`;
+    }
+  } catch {
+    return `${fallback} (${response.status})`;
+  }
+}
+
 async function fetchCurrentUser(): Promise<UserInfo | null> {
   const response = await fetch('/api/userinfo');
   if (!response.ok) {
@@ -278,9 +296,9 @@ function initializeUI() {
     if (response.ok) {
       navigateAfterAuth();
     } else if (messageEl) {
-      const errorData = (await response.json()) as { message?: string };
+      const errMsg = await readErrorMessage(response);
       messageEl.classList.add('error');
-      messageEl.textContent = `Login failed: ${errorData.message || 'Server error.'}`;
+      messageEl.textContent = `Login failed: ${errMsg}`;
     }
   });
 
@@ -312,9 +330,9 @@ function initializeUI() {
       }
       navigateAfterAuth();
     } else if (messageElement) {
-      const errorData = (await response.json()) as { message?: string };
+      const errMsg = await readErrorMessage(response);
       messageElement.classList.add('error');
-      messageElement.textContent = `Registration failed: ${errorData.message || 'Server error.'}`;
+      messageElement.textContent = `Registration failed: ${errMsg}`;
     }
   });
 
@@ -341,9 +359,9 @@ function initializeUI() {
       if (response.ok) {
         navigateAfterAuth();
       } else if (messageElement) {
-        const errorData = (await response.json()) as { message?: string };
+        const errMsg = await readErrorMessage(response);
         messageElement.classList.add('error');
-        messageElement.textContent = `Guest sign-in failed: ${errorData.message || 'Server error.'}`;
+        messageElement.textContent = `Guest sign-in failed: ${errMsg}`;
       }
     });
   }
@@ -393,9 +411,12 @@ function initializeUI() {
       });
       if (!response.ok) {
         if (messageEl) {
-          const err = (await response.json()) as { message?: string };
+          const errMsg = await readErrorMessage(
+            response,
+            'Authorization failed.'
+          );
           messageEl.classList.add('error');
-          messageEl.textContent = err.message || 'Authorization failed.';
+          messageEl.textContent = errMsg;
         }
         return;
       }

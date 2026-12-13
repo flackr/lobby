@@ -1,6 +1,6 @@
 import bcrypt from 'bcrypt';
 import type { ClockAPI } from '../common/interfaces.ts';
-import type { PGInterface } from './types.ts';
+import { getRowCount, type PGInterface } from './types.ts';
 import type { TransportInterface, LimitsConfig } from './server.ts';
 import { randomBytes } from 'crypto';
 import type {
@@ -443,7 +443,7 @@ export class AuthenticationHandler {
        VALUES (${fields.map((pair, index) => `$${index + 1}`).join(', ')}) RETURNING *;`,
       fields.map(pair => pair[1])
     );
-    if (user.affectedRows == 0) {
+    if (user.rows.length === 0) {
       return {
         resultCode: 500,
         message: 'Failed to create user',
@@ -472,7 +472,7 @@ export class AuthenticationHandler {
         address,
       ]
     );
-    if (session.affectedRows == 0) {
+    if (getRowCount(session) === 0) {
       return {
         resultCode: 500,
         message: 'Failed to initialize session',
@@ -596,7 +596,7 @@ Enjoy!`;
        RETURNING id;`,
       [email, session.user_id]
     );
-    return user.affectedRows > 0;
+    return user.rows.length > 0;
   }
 
   async getSession(address: string, sessionId?: string): Promise<Session | null> {
@@ -610,7 +610,7 @@ Enjoy!`;
        RETURNING *;`,
       [sessionId, address]
     );
-    if (session.affectedRows == 0) {
+    if (session.rows.length === 0) {
       return null;
     }
     await this.#config.db.query(
@@ -674,7 +674,7 @@ Enjoy!`;
         address,
       ]
     );
-    if (session.affectedRows == 0) {
+    if (getRowCount(session) === 0) {
       return {
         resultCode: 500,
         message: 'Failed to initialize session',
@@ -737,7 +737,7 @@ Enjoy!`;
        RETURNING kid;`,
       [kid, session.user_id]
     );
-    return result.affectedRows > 0;
+    return result.rows.length > 0;
   }
 
   async createAuthCode(
@@ -878,7 +878,7 @@ Enjoy!`;
        RETURNING code;`,
       [data.code]
     );
-    if (markUsed.affectedRows === 0) {
+    if (markUsed.rows.length === 0) {
       return {
         resultCode: 400,
         message: 'Authorization code has expired or already been used',
@@ -903,7 +903,7 @@ Enjoy!`;
        VALUES ($1, $2, $3, $4, now(), $5, now());`,
       [token, authCode.base_url, authCode.user_id, authCode.scopes, address]
     );
-    if (sessionInsert.affectedRows === 0) {
+    if (getRowCount(sessionInsert) === 0) {
       return {
         resultCode: 500,
         message: 'Failed to create delegated session',

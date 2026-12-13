@@ -484,7 +484,7 @@ export class RoomsHandler {
        RETURNING user_id;`,
       [roomId, session.user_id]
     );
-    if (updateRes.affectedRows === 0) {
+    if (updateRes.rows.length === 0) {
       return {
         resultCode: 404,
         message: 'Not an active member of this room',

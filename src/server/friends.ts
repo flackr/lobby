@@ -109,6 +109,6 @@ export class FriendsHandler {
        RETURNING friend_user_id;`,
       [session.user_id, friendUserId]
     );
-    return result.affectedRows > 0;
+    return result.rows.length > 0;
   }
 }

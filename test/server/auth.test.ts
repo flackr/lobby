@@ -1,8 +1,11 @@
 import { beforeAll, describe, expect, test } from '@jest/globals';
 
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
+import { MockTransport } from '../mock/transport.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { bytesToBase64Url, generateUserKeyPair } from '../../src/common/crypto.ts';
+import { Server } from '../../src/server/server.ts';
+import type { PGInterface } from '../../src/server/types.ts';
 import type {
   AuthTokenResponse,
   RoomSummary,
@@ -450,6 +453,104 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
     expect(tokenData.user.alias).toBe('Cathy');
     expect(tokenData.user.username).toMatch(/^user-\d+$/);
     expect(tokenData.key?.privateKeyJwk).toEqual(keys.privateKeyJwk);
+
+    await server.close();
+  });
+
+  test('Preserves defaultConfig when env overrides are undefined and works with node-postgres rowCount results', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+
+    // Wrap lobbyDb to mimic real node-postgres (`pg`): returns `rowCount` and omits `affectedRows`.
+    const pgShapedDb: PGInterface = {
+      async query<T = Record<string, unknown>>(
+        sql: string,
+        params?: unknown[]
+      ) {
+        const res = await lobbyDb.query<T>(sql, params);
+        return {
+          rows: res.rows,
+          rowCount: res.affectedRows ?? res.rows.length,
+        };
+      },
+    };
+
+    const serverHost = world.createClient({ address: 'pg-compat.example.com' });
+    const server = new Server({
+      hostname: 'pg-compat.example.com',
+      port: 8000,
+      emailFrom: 'no-reply@pg-compat.example.com',
+      keyEncryptionSecret: 'pg-compat-secret',
+      db: pgShapedDb,
+      clock: world.clock.api(),
+      transport: new MockTransport(),
+      createServer: serverHost.createServer,
+      WebSocketServer: serverHost.WebSocketServer,
+      bcryptSaltRounds: 4,
+      // Explicitly pass `undefined` values just like src/server/index.ts does when .env vars are unset.
+      defaultBaseUrlApproval: undefined,
+      limits: {
+        authCodeMinutes: undefined,
+        verificationCodeMinutes: undefined,
+        maxCreatedUsersPerIPPerHour: undefined,
+      },
+      cleanupDelays: {
+        inactiveRoomDays: undefined,
+      },
+    });
+    const address = await server.listen();
+
+    const uiClient = world.createClient();
+    const gameClient = world.createClient();
+
+    // Unauthenticated / invalid cookie returns 401 cleanly (must NOT crash on missing affectedRows).
+    const unauthResp = await uiClient.fetch(`${address}/api/userinfo`, {
+      headers: { Cookie: 'sessionid=does-not-exist' },
+    });
+    expect(unauthResp.status).toBe(401);
+
+    // Register, authorize, and exchange token with node-postgres rowCount & merged default limits.
+    await registerUser(uiClient, address, {
+      username: 'pg-compat-alice',
+      alias: 'Alice',
+    });
+
+    const redirectUri = 'https://external-chat.example/index.html';
+    const authResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        scope: 'profile rooms',
+      }),
+    });
+    expect(authResp.status).toBe(200);
+    const { code } = (await authResp.json()) as { code: string };
+
+    // Cross-origin non-credentialed token exchange & Bearer API calls work with CORS when allowedOrigins is unset.
+    const tokenResp = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: {
+        Origin: 'https://external-chat.example',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    });
+    expect(tokenResp.status).toBe(200);
+    expect(tokenResp.headers.get('access-control-allow-origin')).toBe('*');
+    expect(
+      tokenResp.headers.get('access-control-allow-credentials')
+    ).toBeNull();
+    const tokenData = (await tokenResp.json()) as AuthTokenResponse;
+
+    const roomsResp = await gameClient.fetch(`${address}/api/rooms`, {
+      headers: {
+        Origin: 'https://external-chat.example',
+        Authorization: `Bearer ${tokenData.token}`,
+      },
+    });
+    expect(roomsResp.status).toBe(200);
+    expect(roomsResp.headers.get('access-control-allow-origin')).toBe('*');
 
     await server.close();
   });

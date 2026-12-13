@@ -153,6 +153,21 @@ function requestIp(req: http.IncomingMessage): string {
   // TODO: Maybe use first address from x-forwarded-for header?
   return (req.headers['x-real-ip'] as string) || req.socket.remoteAddress;
 }
+
+function mergeDefined<T extends object>(
+  defaults: Partial<T>,
+  overrides?: Partial<T>
+): T {
+  const merged: Record<string, unknown> = { ...defaults };
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value !== undefined) {
+        merged[key] = value;
+      }
+    }
+  }
+  return merged as T;
+}
 export class Server {
   #config: ServerConfig;
   #server: ServerInterface;
@@ -171,10 +186,13 @@ export class Server {
       }
     }
     this.#config = {
-      ...defaultConfig,
-      ...config,
-      limits: {...defaultConfig.limits, ...config.limits},
-      cleanupDelays: {...defaultConfig.cleanupDelays, ...config.cleanupDelays}} as ServerConfig;
+      ...mergeDefined<ServerConfig>(defaultConfig, config),
+      limits: mergeDefined<LimitsConfig>(defaultConfig.limits, config.limits),
+      cleanupDelays: mergeDefined<CleanupConfig>(
+        defaultConfig.cleanupDelays,
+        config.cleanupDelays
+      ),
+    };
     this.#server = (this.#config.createServer || http.createServer)(
       this.#onRequest
     );
@@ -312,20 +330,56 @@ export class Server {
       'Access-Control-Max-Age': 2592000, // 30 days
     };
     const origin = req.headers.origin;
-    if (
-      origin &&
-      this.#config.allowedOrigins &&
-      this.#config.allowedOrigins.includes(origin)
-    ) {
-      headers['Access-Control-Allow-Origin'] = origin;
-      headers['Access-Control-Allow-Credentials'] = 'true';
-      headers['Vary'] = 'Origin';
+    if (origin) {
+      if (this.#config.allowedOrigins) {
+        if (this.#config.allowedOrigins.includes(origin)) {
+          headers['Access-Control-Allow-Origin'] = origin;
+          headers['Access-Control-Allow-Credentials'] = 'true';
+          headers['Vary'] = 'Origin';
+        }
+      } else {
+        // When no explicit allowlist is configured, allow non-credentialed
+        // cross-origin game API requests (Bearer token / auth-code exchange / preflight)
+        // without enabling Access-Control-Allow-Credentials.
+        const isNonCredentialedApi =
+          req.method === 'OPTIONS' ||
+          req.url === '/api/auth/token' ||
+          (typeof req.headers.authorization === 'string' &&
+            /^Bearer\s+\S+$/i.test(req.headers.authorization));
+        if (isNonCredentialedApi) {
+          headers['Access-Control-Allow-Origin'] = '*';
+        }
+      }
     }
     return headers;
   }
 
-  #onRequest = async (req: http.IncomingMessage, res: ServerResponseInterface | http.ServerResponse) => {
+  #onRequest = async (
+    req: http.IncomingMessage,
+    res: ServerResponseInterface | http.ServerResponse
+  ) => {
     const headers = this.#corsHeaders(req);
+    try {
+      await this.#handleRequest(req, res, headers);
+    } catch (err) {
+      console.error('Unhandled request error:', err);
+      const alreadySent =
+        'headersSent' in res ? Boolean(res.headersSent) : false;
+      if (!alreadySent) {
+        res.writeHead(500, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ message: 'Internal server error' }));
+      }
+    }
+  };
+
+  #handleRequest = async (
+    req: http.IncomingMessage,
+    res: ServerResponseInterface | http.ServerResponse,
+    headers: { [key: string]: number | string }
+  ) => {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, headers);
       res.end();
@@ -382,7 +436,7 @@ export class Server {
       const result = await this.#authHandler.registerUser(requestIp(req), data);
       if (result.sessionId) {
         headers['Set-Cookie'] =
-          `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Strict`;
+          `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Lax`;
       }
       res.writeHead(result.resultCode, {
         ...headers,
@@ -419,7 +473,7 @@ export class Server {
       const result = await this.#authHandler.loginUser(requestIp(req), data);
       if (result.sessionId) {
         headers['Set-Cookie'] =
-          `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Strict`;
+          `sessionid=${result.sessionId}; HttpOnly; Secure; Path=/; SameSite=Lax`;
       }
       res.writeHead(result.resultCode, {
         ...headers,
