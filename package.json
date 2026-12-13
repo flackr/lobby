@@ -15,7 +15,7 @@
     "dotenv": "^16.4.7",
     "nodemailer": "^7.0.10",
     "pg": "^8.13.3",
-    "ws": "^8.18.1"
+    "ws": "^8.23.0"
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.2.17",
