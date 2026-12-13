@@ -44,7 +44,10 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 .
 ├── docs/
 │   ├── ARCHITECTURE.md          # System architecture (auth codes, Web Crypto keys, signaling, mesh, shared state)
+│   ├── GAME_AUTHOR_GUIDE.md     # Guide for game authors integrating the Lobby client SDK
 │   └── PLAN.md                  # Phased implementation roadmap and deterministic test targets
+├── examples/
+│   └── chat/                    # Runnable P2P chat example using dist/lobby.min.js (orderedList, LWW, counterMap, transient)
 ├── src/
 │   ├── common/                  # Shared abstractions, types, and utilities (used by server, client, and tests)
 │   │   ├── interfaces.ts        # ClockAPI, WebSocketInterface, RTCPeerConnectionInterface, RTCDataChannelInterface

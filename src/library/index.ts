@@ -98,11 +98,42 @@ export interface JoinRoomOptions {
 }
 
 export interface AuthorizeUrlOptions {
-  redirectUri: string;
+  redirectUri?: string;
   scopes: AuthScope[];
   baseUrl?: string;
   state?: string;
   mode?: 'redirect' | 'popup';
+}
+
+export interface StorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem(key: string): void;
+}
+
+export interface RedirectAuthOptions extends AuthorizeUrlOptions {
+  storage?: StorageLike;
+  navigate?: (url: string) => void;
+}
+
+export interface RedirectCallbackOptions {
+  url?: string;
+  storage?: StorageLike;
+  clearQueryParams?: boolean;
+}
+
+export interface PopupAuthOptions extends AuthorizeUrlOptions {
+  openPopup?: (url: string) => { close?: () => void } | null;
+  messageTarget?: {
+    addEventListener(
+      type: 'message',
+      listener: (event: MessageEvent) => void
+    ): void;
+    removeEventListener(
+      type: 'message',
+      listener: (event: MessageEvent) => void
+    ): void;
+  };
 }
 
 export class LobbyRoom {
@@ -670,9 +701,34 @@ export class LobbyClient {
     return this.#timeSync;
   }
 
+  #defaultRedirectUri(): string {
+    if (typeof window !== 'undefined' && window.location) {
+      return `${window.location.origin}${window.location.pathname}`;
+    }
+    throw new Error('redirectUri is required outside of a browser environment');
+  }
+
+  #pkceStorageKey(): string {
+    return `lobby:pkce:${this.#serverUrl}`;
+  }
+
+  #resolveStorage(storage?: StorageLike): StorageLike {
+    if (storage) return storage;
+    if (typeof sessionStorage !== 'undefined') {
+      return sessionStorage;
+    }
+    throw new Error('storage is required outside of a browser environment');
+  }
+
   async buildAuthorizeUrl(
     options: AuthorizeUrlOptions
-  ): Promise<{ url: string; codeVerifier: string; state: string }> {
+  ): Promise<{
+    url: string;
+    redirectUri: string;
+    codeVerifier: string;
+    state: string;
+  }> {
+    const redirectUri = options.redirectUri || this.#defaultRedirectUri();
     const verifierBytes = this.#crypto.getRandomValues(new Uint8Array(32));
     const codeVerifier = bytesToBase64Url(verifierBytes);
     const digest = await this.#crypto.subtle.digest(
@@ -685,7 +741,7 @@ export class LobbyClient {
       bytesToBase64Url(this.#crypto.getRandomValues(new Uint8Array(16)));
 
     const params = new URLSearchParams({
-      redirect_uri: options.redirectUri,
+      redirect_uri: redirectUri,
       scope: options.scopes.join(' '),
       state,
       code_challenge: codeChallenge,
@@ -698,9 +754,146 @@ export class LobbyClient {
 
     return {
       url: `${this.#serverUrl}/#authorize?${params.toString()}`,
+      redirectUri,
       codeVerifier,
       state,
     };
+  }
+
+  /**
+   * Starts a PKCE redirect authorization flow: persists PKCE state to sessionStorage
+   * and navigates the browser to the Lobby consent screen.
+   */
+  async startRedirectAuth(options: RedirectAuthOptions): Promise<string> {
+    const storage = this.#resolveStorage(options.storage);
+    const { url, redirectUri, codeVerifier, state } =
+      await this.buildAuthorizeUrl({ ...options, mode: 'redirect' });
+    storage.setItem(
+      this.#pkceStorageKey(),
+      JSON.stringify({ codeVerifier, state, redirectUri })
+    );
+    if (options.navigate) {
+      options.navigate(url);
+    } else if (typeof window !== 'undefined' && window.location) {
+      window.location.href = url;
+    }
+    return url;
+  }
+
+  /**
+   * Checks the current URL (or provided URL) for a Lobby OAuth redirect callback.
+   * Returns `null` if no callback params are present, or exchanges the code and
+   * returns the authenticated `AuthTokenResponse`.
+   */
+  async handleRedirectCallback(
+    options: RedirectCallbackOptions = {}
+  ): Promise<AuthTokenResponse | null> {
+    const rawUrl =
+      options.url ??
+      (typeof window !== 'undefined' && window.location
+        ? window.location.href
+        : '');
+    if (!rawUrl) {
+      return null;
+    }
+    const parsed = new URL(rawUrl);
+    const error = parsed.searchParams.get('error');
+    const code = parsed.searchParams.get('code');
+    const returnedState = parsed.searchParams.get('state');
+    if (!code && !error) {
+      return null;
+    }
+
+    const storage = this.#resolveStorage(options.storage);
+    const storedRaw = storage.getItem(this.#pkceStorageKey());
+    storage.removeItem(this.#pkceStorageKey());
+
+    if (error) {
+      throw new Error(`Authorization denied: ${error}`);
+    }
+    if (!storedRaw) {
+      throw new Error('Missing stored PKCE state for authorization callback');
+    }
+    const stored = JSON.parse(storedRaw) as {
+      codeVerifier: string;
+      state: string;
+      redirectUri: string;
+    };
+    if (returnedState !== stored.state) {
+      throw new Error('OAuth state mismatch');
+    }
+
+    const auth = await this.exchangeAuthCode({
+      code: code!,
+      redirectUri: stored.redirectUri,
+      codeVerifier: stored.codeVerifier,
+    });
+
+    if (
+      options.clearQueryParams !== false &&
+      typeof window !== 'undefined' &&
+      window.history?.replaceState
+    ) {
+      parsed.searchParams.delete('code');
+      parsed.searchParams.delete('state');
+      parsed.searchParams.delete('error');
+      window.history.replaceState({}, '', parsed.toString());
+    }
+
+    return auth;
+  }
+
+  /**
+   * Authenticates the player via a popup window + `postMessage` flow without
+   * reloading the game page.
+   */
+  async authenticateWithPopup(
+    options: PopupAuthOptions
+  ): Promise<AuthTokenResponse> {
+    const { url, redirectUri, codeVerifier, state } =
+      await this.buildAuthorizeUrl({ ...options, mode: 'popup' });
+    const expectedOrigin = new URL(this.#serverUrl).origin;
+    const target =
+      options.messageTarget ??
+      (typeof window !== 'undefined' ? window : undefined);
+    if (!target) {
+      throw new Error('messageTarget is required outside of a browser environment');
+    }
+
+    const popup = options.openPopup
+      ? options.openPopup(url)
+      : typeof window !== 'undefined'
+        ? window.open(url, 'lobby-auth', 'width=480,height=640')
+        : null;
+    if (!popup) {
+      throw new Error('Failed to open authorization popup window');
+    }
+
+    const code = await new Promise<string>((resolve, reject) => {
+      const onMessage = (event: MessageEvent) => {
+        if (event.origin !== expectedOrigin) return;
+        const data = event.data as {
+          type?: string;
+          code?: string;
+          state?: string;
+          error?: string;
+        } | null;
+        if (!data || data.type !== 'lobby:auth' || data.state !== state) {
+          return;
+        }
+        target.removeEventListener('message', onMessage);
+        if (data.error) {
+          reject(new Error(`Authorization denied: ${data.error}`));
+        } else if (data.code) {
+          resolve(data.code);
+        } else {
+          reject(new Error('Authorization response missing code'));
+        }
+      };
+      target.addEventListener('message', onMessage);
+    });
+
+    return this.exchangeAuthCode({ code, redirectUri, codeVerifier });
   }
 
   async setSession(auth: AuthTokenResponse): Promise<void> {

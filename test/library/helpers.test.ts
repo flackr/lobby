@@ -1,0 +1,375 @@
+import { beforeAll, describe, expect, test } from '@jest/globals';
+
+import { MockEnvironment } from '../mock/environment.ts';
+import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
+import { generateUserKeyPair } from '../../src/common/crypto.ts';
+import {
+  LobbyClient,
+  State,
+  type StateSchema,
+  type StorageLike,
+} from '../../src/library/index.ts';
+
+function createMemoryStorage(): StorageLike {
+  const map = new Map<string, string>();
+  return {
+    getItem: (key: string) => map.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      map.set(key, value);
+    },
+    removeItem: (key: string) => {
+      map.delete(key);
+    },
+  };
+}
+
+class MockMessageTarget {
+  #listeners: Set<(event: MessageEvent) => void> = new Set();
+
+  addEventListener(
+    _type: 'message',
+    listener: (event: MessageEvent) => void
+  ): void {
+    this.#listeners.add(listener);
+  }
+
+  removeEventListener(
+    _type: 'message',
+    listener: (event: MessageEvent) => void
+  ): void {
+    this.#listeners.delete(listener);
+  }
+
+  dispatch(origin: string, data: unknown): void {
+    const event = { origin, data } as MessageEvent;
+    for (const listener of Array.from(this.#listeners)) {
+      listener(event);
+    }
+  }
+}
+
+async function registerUser(
+  client: ReturnType<MockEnvironment['createClient']>,
+  address: string,
+  username: string,
+  alias: string
+) {
+  const keys = await generateUserKeyPair();
+  const formData = new FormData();
+  formData.set('username', username);
+  formData.set('password', 'supersecret');
+  formData.set('alias', alias);
+  formData.set('algorithm', keys.algorithm);
+  formData.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+  formData.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+  const resp = await client.fetch(`${address}/api/register`, {
+    method: 'POST',
+    body: formData,
+  });
+  expect(resp.status).toBe(200);
+}
+
+describe('SDK convenience auth helpers & chat example schema', () => {
+  beforeAll(async () => {
+    await lobbyDb.initialized;
+  }, 15_000);
+
+  test('startRedirectAuth and handleRedirectCallback complete PKCE flow and reject state mismatch', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const uiClient = world.createClient();
+    const gameClient = world.createClient();
+    await registerUser(uiClient, address, 'helper-redirect-alice', 'Alice');
+
+    const sdk = new LobbyClient({
+      serverUrl: address,
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+    });
+
+    const storage = createMemoryStorage();
+    const redirectUri = 'https://chat-example.example/index.html';
+
+    // No callback query params -> returns null cleanly.
+    expect(
+      await sdk.handleRedirectCallback({ url: redirectUri, storage })
+    ).toBeNull();
+
+    // Start redirect flow -> captures authorize URL and saves PKCE state.
+    let navigatedUrl = '';
+    await sdk.startRedirectAuth({
+      redirectUri,
+      scopes: ['profile', 'rooms'],
+      storage,
+      navigate: (url) => {
+        navigatedUrl = url;
+      },
+    });
+    expect(navigatedUrl).toContain('/#authorize?');
+
+    // Simulate user approving on Lobby UI.
+    const authParams = new URL(
+      navigatedUrl.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: authParams.get('redirect_uri'),
+        scope: authParams.get('scope'),
+        state: authParams.get('state'),
+        code_challenge: authParams.get('code_challenge'),
+        code_challenge_method: authParams.get('code_challenge_method'),
+      }),
+    });
+    expect(approveResp.status).toBe(200);
+    const { code, state } = (await approveResp.json()) as {
+      code: string;
+      state: string;
+    };
+
+    // Wrong state is rejected (CSRF protection).
+    const storageTampered = createMemoryStorage();
+    await sdk.startRedirectAuth({
+      redirectUri,
+      scopes: ['profile'],
+      storage: storageTampered,
+      navigate: () => {},
+    });
+    await expect(
+      sdk.handleRedirectCallback({
+        url: `${redirectUri}?code=${encodeURIComponent(code)}&state=wrong-state`,
+        storage: storageTampered,
+      })
+    ).rejects.toThrow(/state mismatch/i);
+
+    // Valid callback exchanges code and authenticates the SDK client!
+    const auth = await sdk.handleRedirectCallback({
+      url: `${redirectUri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      storage,
+    });
+    expect(auth).not.toBeNull();
+    expect(auth!.user.username).toBe('helper-redirect-alice');
+    expect(sdk.session?.token).toBe(auth!.token);
+
+    await server.close();
+  });
+
+  test('authenticateWithPopup ignores wrong origins/states and completes popup postMessage flow', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const uiClient = world.createClient();
+    const gameClient = world.createClient();
+    await registerUser(uiClient, address, 'helper-popup-bob', 'Bob');
+
+    const sdk = new LobbyClient({
+      serverUrl: address,
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+    });
+
+    const messageTarget = new MockMessageTarget();
+    const redirectUri = 'https://chat-popup.example/index.html';
+    const serverOrigin = new URL(address).origin;
+    let popupUrl = '';
+
+    const authPromise = sdk.authenticateWithPopup({
+      redirectUri,
+      scopes: ['profile', 'rooms'],
+      messageTarget,
+      openPopup: (url) => {
+        popupUrl = url;
+        return {};
+      },
+    });
+
+    // Wait a tick for async PKCE generation inside authenticateWithPopup.
+    await new Promise((r) => setTimeout(r, 0));
+    expect(popupUrl).toContain('mode=popup');
+
+    const authParams = new URL(
+      popupUrl.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: authParams.get('redirect_uri'),
+        scope: authParams.get('scope'),
+        state: authParams.get('state'),
+        code_challenge: authParams.get('code_challenge'),
+        code_challenge_method: authParams.get('code_challenge_method'),
+      }),
+    });
+    const { code, state } = (await approveResp.json()) as {
+      code: string;
+      state: string;
+    };
+
+    // Wrong origin and wrong state messages are ignored.
+    messageTarget.dispatch('https://evil.example', {
+      type: 'lobby:auth',
+      code: 'fake',
+      state,
+    });
+    messageTarget.dispatch(serverOrigin, {
+      type: 'lobby:auth',
+      code: 'fake',
+      state: 'wrong-state',
+    });
+
+    // Legitimate message from Lobby server origin resolves popup auth.
+    messageTarget.dispatch(serverOrigin, {
+      type: 'lobby:auth',
+      code,
+      state,
+    });
+
+    const auth = await authPromise;
+    expect(auth.user.username).toBe('helper-popup-bob');
+    expect(sdk.session?.token).toBe(auth.token);
+
+    await server.close();
+  });
+
+  test('Chat example schema: concurrent orderedList.push preserves all messages in identical order with LWW, counterMap, and transient typing', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://chat-example-test.example';
+
+    const chatSchema = {
+      messages: State.orderedList<{ alias: string; text: string }>([]),
+      topic: State.lww<string>('General'),
+      reactions: State.counterMap(),
+      presence: State.transient<{ alias: string; typing: boolean }>(),
+    } satisfies StateSchema;
+
+    const makeChatter = async (
+      username: string,
+      alias: string,
+      latency: number
+    ) => {
+      const ui = world.createClient();
+      const net = world.createClient({ latency });
+      await registerUser(ui, address, username, alias);
+      const sdk = new LobbyClient({
+        serverUrl: address,
+        fetch: net.fetch.bind(net),
+        WebSocket: net.WebSocket,
+        RTCPeerConnection: net.RTCPeerConnection,
+        clock: world.clock.api(),
+      });
+      const storage = createMemoryStorage();
+      let navUrl = '';
+      await sdk.startRedirectAuth({
+        redirectUri: `${baseUrl}/index.html`,
+        scopes: ['profile', 'rooms'],
+        storage,
+        navigate: (u) => {
+          navUrl = u;
+        },
+      });
+      const params = new URL(
+        navUrl.replace('/#authorize?', '/authorize?')
+      ).searchParams;
+      const approveResp = await ui.fetch(`${address}/api/auth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: params.get('redirect_uri'),
+          scope: params.get('scope'),
+          state: params.get('state'),
+          code_challenge: params.get('code_challenge'),
+          code_challenge_method: params.get('code_challenge_method'),
+        }),
+      });
+      const { code, state } = (await approveResp.json()) as {
+        code: string;
+        state: string;
+      };
+      await sdk.handleRedirectCallback({
+        url: `${baseUrl}/index.html?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+        storage,
+      });
+      return sdk;
+    };
+
+    const aliceSdk = await makeChatter('chat-alice', 'Alice', 10);
+    const bobSdk = await makeChatter('chat-bob', 'Bob', 25);
+    const cathySdk = await makeChatter('chat-cathy', 'Cathy', 40);
+
+    const created = await aliceSdk.createRoom({
+      name: 'General Chat',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await aliceSdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bobSdk.joinRoom({ code: created.code! });
+    const aliceChat = aliceRoom.defineState(chatSchema);
+    const bobChat = bobRoom.defineState(chatSchema);
+    await Promise.all([aliceChat.ready, bobChat.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    // Concurrent chat messages from Alice and Bob -> orderedList.push preserves BOTH in identical order!
+    await Promise.all([
+      aliceChat.push('messages', { alias: 'Alice', text: 'Hi Bob!' }),
+      bobChat.push('messages', { alias: 'Bob', text: 'Hi Alice!' }),
+      aliceChat.push('messages', { alias: 'Alice', text: 'Ready to play?' }),
+    ]);
+    await aliceChat.set('topic', 'Lobby Launch Party');
+    await Promise.all([
+      aliceChat.add('reactions', '🔥', 1),
+      bobChat.add('reactions', '🔥', 1),
+      bobChat.add('reactions', '🎉', 1),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceChat.flush(), bobChat.flush()]);
+
+    // All 3 messages preserved with identical ordering on both peers!
+    expect(aliceChat.get('messages').length).toBe(3);
+    expect(bobChat.get('messages')).toEqual(aliceChat.get('messages'));
+    expect(bobChat.get('topic')).toBe('Lobby Launch Party');
+    expect(aliceChat.get('reactions')).toEqual({ '🔥': 2, '🎉': 1 });
+    expect(bobChat.get('reactions')).toEqual({ '🔥': 2, '🎉': 1 });
+
+    // Transient typing indicator arrives live on Bob.
+    const bobSawTyping = new Promise<boolean>((resolve) => {
+      bobChat.on('change:presence', (p) => {
+        if (p[aliceRoom.clientId]?.typing) resolve(true);
+      });
+    });
+    aliceChat.sendTransient('presence', { alias: 'Alice', typing: true });
+    expect(await bobSawTyping).toBe(true);
+
+    // Late joiner Cathy joins -> receives all 3 persisted chat messages + topic + reactions!
+    await aliceRoom.commitSnapshot();
+    const cathyRoom = await cathySdk.joinRoom({ roomId: created.id });
+    const cathyChat = cathyRoom.defineState(chatSchema);
+    await cathyChat.ready;
+    expect(cathyChat.get('messages')).toEqual(aliceChat.get('messages'));
+    expect(cathyChat.get('topic')).toBe('Lobby Launch Party');
+    expect(cathyChat.get('reactions')).toEqual({ '🔥': 2, '🎉': 1 });
+
+    await Promise.all([
+      aliceRoom.leave(),
+      bobRoom.leave(),
+      cathyRoom.leave(),
+    ]);
+    await server.close();
+  });
+});

@@ -26,6 +26,11 @@ export interface OrderedFieldDef<T> {
   initial: T;
 }
 
+export interface OrderedListFieldDef<T> {
+  kind: 'orderedList';
+  initial: T[];
+}
+
 export interface LwwFieldDef<T> {
   kind: 'lww';
   initial: T;
@@ -42,6 +47,7 @@ export interface TransientFieldDef<T> {
 
 export type FieldDef =
   | OrderedFieldDef<unknown>
+  | OrderedListFieldDef<unknown>
   | LwwFieldDef<unknown>
   | CounterMapFieldDef
   | TransientFieldDef<unknown>;
@@ -50,20 +56,29 @@ export type StateSchema = Record<string, FieldDef>;
 
 export type FieldValue<D extends FieldDef> = D extends OrderedFieldDef<infer T>
   ? T
-  : D extends LwwFieldDef<infer T>
-    ? T
-    : D extends CounterMapFieldDef
-      ? Record<string, number>
-      : D extends TransientFieldDef<infer T>
-        ? Record<string, T>
-        : never;
+  : D extends OrderedListFieldDef<infer T>
+    ? T[]
+    : D extends LwwFieldDef<infer T>
+      ? T
+      : D extends CounterMapFieldDef
+        ? Record<string, number>
+        : D extends TransientFieldDef<infer T>
+          ? Record<string, T>
+          : never;
 
 export type OrderedKeys<S extends StateSchema> = {
   [K in keyof S]: S[K] extends OrderedFieldDef<unknown> ? K : never;
 }[keyof S];
 
+export type OrderedListKeys<S extends StateSchema> = {
+  [K in keyof S]: S[K] extends OrderedListFieldDef<unknown> ? K : never;
+}[keyof S];
+
 export type SettableKeys<S extends StateSchema> = {
-  [K in keyof S]: S[K] extends OrderedFieldDef<unknown> | LwwFieldDef<unknown>
+  [K in keyof S]: S[K] extends
+    | OrderedFieldDef<unknown>
+    | OrderedListFieldDef<unknown>
+    | LwwFieldDef<unknown>
     ? K
     : never;
 }[keyof S];
@@ -79,6 +94,9 @@ export type TransientKeys<S extends StateSchema> = {
 export const State = {
   ordered<T>(initial: T): OrderedFieldDef<T> {
     return { kind: 'ordered', initial };
+  },
+  orderedList<T>(initial: T[] = []): OrderedListFieldDef<T> {
+    return { kind: 'orderedList', initial };
   },
   lww<T>(initial: T): LwwFieldDef<T> {
     return { kind: 'lww', initial };
@@ -98,12 +116,19 @@ export interface StateChangeMeta {
   fromClientId?: string;
 }
 
-export interface OrderedProposalPayload {
-  opId: string;
-  kind: 'ordered.set';
-  field: string;
-  value: unknown;
-}
+export type OrderedProposalPayload =
+  | {
+      opId: string;
+      kind: 'ordered.set';
+      field: string;
+      value: unknown;
+    }
+  | {
+      opId: string;
+      kind: 'ordered.push';
+      field: string;
+      item: unknown;
+    };
 
 export interface LwwOpPayload {
   opId: string;
@@ -285,7 +310,7 @@ export class SharedState<S extends StateSchema> {
     });
 
     for (const [key, def] of Object.entries(schema)) {
-      if (def.kind === 'ordered') {
+      if (def.kind === 'ordered' || def.kind === 'orderedList') {
         this.#orderedValues[key] = cloneValue(def.initial);
       } else if (def.kind === 'lww') {
         this.#lwwState[key] = { value: cloneValue(def.initial), hlc: null };
@@ -346,7 +371,7 @@ export class SharedState<S extends StateSchema> {
     if (!def) {
       throw new Error(`Unknown state field: ${field}`);
     }
-    if (def.kind === 'ordered') {
+    if (def.kind === 'ordered' || def.kind === 'orderedList') {
       return cloneValue(this.#orderedValues[field]) as FieldValue<S[K]>;
     }
     if (def.kind === 'lww') {
@@ -428,7 +453,7 @@ export class SharedState<S extends StateSchema> {
       throw new Error(`Unknown state field: ${field}`);
     }
 
-    if (def.kind === 'ordered') {
+    if (def.kind === 'ordered' || def.kind === 'orderedList') {
       const opId = this.#nextOpId();
       const proposal: OrderedProposalPayload = {
         opId,
@@ -436,30 +461,7 @@ export class SharedState<S extends StateSchema> {
         field,
         value: cloneValue(value),
       };
-      const envelope = await signEnvelope(
-        this.#host.localUserId,
-        this.#host.localKid,
-        proposal,
-        this.#host.localPrivateKey,
-        this.#host.crypto.subtle
-      );
-
-      return new Promise<void>((resolve, reject) => {
-        this.#pendingConfirmations.set(opId, {
-          opId,
-          envelope,
-          appliedSeq: null,
-          resolve,
-          reject,
-        });
-        const broadcasterId = this.#host.getBroadcasterClientId();
-        if (!broadcasterId || broadcasterId === this.#host.localClientId) {
-          void this.#broadcasterProcessProposal(envelope);
-        } else {
-          const msg: OrderedProposeWire = { kind: 'ordered.propose', envelope };
-          this.#host.mesh.sendTo(broadcasterId, 'ordered', msg);
-        }
-      });
+      return this.#submitOrderedProposal(proposal);
     }
 
     if (def.kind === 'lww') {
@@ -490,6 +492,56 @@ export class SharedState<S extends StateSchema> {
     }
 
     throw new Error(`Field "${field}" does not support set()`);
+  }
+
+  /**
+   * Appends an item to an orderedList field in strict global broadcaster order
+   * without risk of overwriting concurrent appends from other peers.
+   */
+  async push<K extends OrderedListKeys<S> & string>(
+    field: K,
+    item: S[K] extends OrderedListFieldDef<infer T> ? T : never
+  ): Promise<void> {
+    const def = this.#schema[field];
+    if (!def || def.kind !== 'orderedList') {
+      throw new Error(`Field "${field}" is not an orderedList`);
+    }
+    const proposal: OrderedProposalPayload = {
+      opId: this.#nextOpId(),
+      kind: 'ordered.push',
+      field,
+      item: cloneValue(item),
+    };
+    return this.#submitOrderedProposal(proposal);
+  }
+
+  async #submitOrderedProposal(
+    proposal: OrderedProposalPayload
+  ): Promise<void> {
+    const envelope = await signEnvelope(
+      this.#host.localUserId,
+      this.#host.localKid,
+      proposal,
+      this.#host.localPrivateKey,
+      this.#host.crypto.subtle
+    );
+
+    return new Promise<void>((resolve, reject) => {
+      this.#pendingConfirmations.set(proposal.opId, {
+        opId: proposal.opId,
+        envelope,
+        appliedSeq: null,
+        resolve,
+        reject,
+      });
+      const broadcasterId = this.#host.getBroadcasterClientId();
+      if (!broadcasterId || broadcasterId === this.#host.localClientId) {
+        void this.#broadcasterProcessProposal(envelope);
+      } else {
+        const msg: OrderedProposeWire = { kind: 'ordered.propose', envelope };
+        this.#host.mesh.sendTo(broadcasterId, 'ordered', msg);
+      }
+    });
   }
 
   async add<K extends CounterMapKeys<S> & string>(
@@ -714,7 +766,8 @@ export class SharedState<S extends StateSchema> {
         typeof data.seq === 'number' &&
         data.seq > this.#lastSeq &&
         data.payload &&
-        data.payload.kind === 'ordered.set'
+        (data.payload.kind === 'ordered.set' ||
+          data.payload.kind === 'ordered.push')
       ) {
         this.#applyOrderedMutation(data.payload, data.seq, {
           source: 'replay',
@@ -736,7 +789,8 @@ export class SharedState<S extends StateSchema> {
     if (snap.lastSeq >= this.#lastSeq) {
       this.#lastSeq = snap.lastSeq;
       for (const [field, value] of Object.entries(snap.ordered || {})) {
-        if (this.#schema[field]?.kind === 'ordered') {
+        const kind = this.#schema[field]?.kind;
+        if (kind === 'ordered' || kind === 'orderedList') {
           this.#orderedValues[field] = cloneValue(value);
           this.#emitChange(field, this.#orderedValues[field], {
             source,
@@ -870,13 +924,22 @@ export class SharedState<S extends StateSchema> {
       return;
     }
     const proposal = envelope.payload;
-    if (!proposal || proposal.kind !== 'ordered.set') {
+    if (
+      !proposal ||
+      (proposal.kind !== 'ordered.set' && proposal.kind !== 'ordered.push')
+    ) {
       return;
     }
     if (this.#appliedOrderedOpIds.has(proposal.opId)) {
       return;
     }
-    if (this.#schema[proposal.field]?.kind !== 'ordered') {
+    const fieldKind = this.#schema[proposal.field]?.kind;
+    if (
+      (proposal.kind === 'ordered.set' &&
+        fieldKind !== 'ordered' &&
+        fieldKind !== 'orderedList') ||
+      (proposal.kind === 'ordered.push' && fieldKind !== 'orderedList')
+    ) {
       return;
     }
     const valid = await this.#verifyOriginatorEnvelope(envelope);
@@ -951,9 +1014,21 @@ export class SharedState<S extends StateSchema> {
     meta: StateChangeMeta
   ): void {
     this.#appliedOrderedOpIds.add(proposal.opId);
-    if (this.#schema[proposal.field]?.kind === 'ordered') {
+    const fieldKind = this.#schema[proposal.field]?.kind;
+    if (
+      proposal.kind === 'ordered.set' &&
+      (fieldKind === 'ordered' || fieldKind === 'orderedList')
+    ) {
       this.#orderedValues[proposal.field] = cloneValue(proposal.value);
       this.#emitChange(proposal.field, this.#orderedValues[proposal.field], {
+        ...meta,
+        seq,
+      });
+    } else if (proposal.kind === 'ordered.push' && fieldKind === 'orderedList') {
+      const list = (this.#orderedValues[proposal.field] as unknown[]) || [];
+      list.push(cloneValue(proposal.item));
+      this.#orderedValues[proposal.field] = list;
+      this.#emitChange(proposal.field, list, {
         ...meta,
         seq,
       });

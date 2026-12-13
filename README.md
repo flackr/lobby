@@ -92,33 +92,36 @@ It provides the foundation for features like user management, room creation, use
 
 ## Usage/Example
 
-*(Example code snippets and usage instructions will be added here as the library and backend are further developed. For now, refer to the code examples within the repository itself, particularly in test files or example directories if available).*
+See the **[Game Author Guide (`docs/GAME_AUTHOR_GUIDE.md`)](docs/GAME_AUTHOR_GUIDE.md)** for a complete walkthrough of authenticating players, managing rooms, and defining shared state, along with the runnable **[P2P Chat Example (`examples/chat/`)](examples/chat/index.html)**.
 
-**Conceptual Example (Illustrating Event Handling):**
+**Quick Example:**
 
 ```js
-// ... (Assume you have initialized a GameRoom instance) ...
+const client = new lobby.LobbyClient({ serverUrl: 'http://localhost:8000' });
 
-const gameRoom = new GameRoom(roomId, isBroadcaster, (event) => {
-    if (event.isOrdered) {
-        // Handle critical ordered events to update core game state
-        console.log("Ordered Event received:", event);
-        if (event.eventType === 'player_move') { /* ... update game state ... */ }
-    } else if (event.isEventual) {
-        // Handle eventually consistent events
-        console.log("Eventual Event received:", event);
-        if (event.eventType === 'player_position_update') { /* ... update position ... */ }
-    } else if (event.isTransient) {
-        // Handle transient, real-time events
-        console.log("Transient Event received:", event);
-        if (event.eventType === 'mouse_position') { /* ... update UI cursor ... */ }
-    }
+// Authenticate via redirect (or client.authenticateWithPopup({ scopes: ['profile', 'rooms'] }))
+const auth = await client.handleRedirectCallback();
+if (!auth) {
+  await client.startRedirectAuth({ scopes: ['profile', 'rooms'] });
+}
+
+const room = await client.joinRoom({ code: 'ABC123' });
+const chat = room.defineState({
+  messages: lobby.State.orderedList([]),
+  topic: lobby.State.lww('General'),
+  reactions: lobby.State.counterMap(),
+  presence: lobby.State.transient(),
 });
 
-// Sending different types of events:
-gameRoom.sendOrderedEvent('player_move', { playerId: 'user123', /* ... move data ... */ });
-gameRoom.sendEventualEvent('chat_message', { sender: 'user123', message: 'Hello!' });
-gameRoom.sendTransientEvent('mouse_position', { playerId: 'user123', x: 100, y: 200 });
+chat.on('change:messages', (messages) => console.log('Messages:', messages));
+chat.on('change:reactions', (reactions) => console.log('Reactions:', reactions));
+chat.on('change:presence', (presence) => console.log('Typing:', presence));
+await chat.ready;
+
+await chat.push('messages', { alias: auth.user.alias, text: 'Hello!' });
+await chat.set('topic', 'Game Night');
+await chat.add('reactions', '🔥', 1);
+chat.sendTransient('presence', { alias: auth.user.alias, typing: false });
 ```
 
 ## Architecture Overview

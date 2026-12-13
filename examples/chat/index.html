@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Lobby Example — P2P Chat</title>
+    <style>
+      :root {
+        --bg: #0f172a;
+        --card: #1e293b;
+        --border: #334155;
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-hover: #0ea5e9;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        min-height: 100vh;
+        display: flex;
+        justify-content: center;
+        padding: 1.5rem;
+      }
+      .app {
+        width: 100%;
+        max-width: 760px;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 1.25rem;
+        margin-bottom: 1rem;
+      }
+      .hidden {
+        display: none;
+      }
+      h1,
+      h2,
+      h3 {
+        margin-top: 0;
+      }
+      .row {
+        display: flex;
+        gap: 0.5rem;
+        flex-wrap: wrap;
+        align-items: center;
+      }
+      input,
+      select,
+      button {
+        font: inherit;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        padding: 0.55rem 0.85rem;
+      }
+      input,
+      select {
+        background: var(--bg);
+        color: var(--text);
+      }
+      input.grow {
+        flex: 1;
+        min-width: 160px;
+      }
+      button {
+        background: var(--accent);
+        color: #0f172a;
+        font-weight: 600;
+        border: none;
+        cursor: pointer;
+      }
+      button:hover {
+        background: var(--accent-hover);
+      }
+      button.secondary {
+        background: var(--border);
+        color: var(--text);
+      }
+      .muted {
+        color: var(--muted);
+        font-size: 0.9rem;
+      }
+      .badge {
+        display: inline-block;
+        padding: 0.2rem 0.55rem;
+        border-radius: 999px;
+        background: var(--border);
+        font-size: 0.8rem;
+      }
+      .room-list {
+        list-style: none;
+        padding: 0;
+        margin: 0.75rem 0 0;
+      }
+      .room-list li {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 0.6rem 0;
+        border-top: 1px solid var(--border);
+      }
+      #messages {
+        list-style: none;
+        padding: 0;
+        margin: 0.75rem 0;
+        max-height: 320px;
+        overflow-y: auto;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--bg);
+      }
+      #messages li {
+        padding: 0.5rem 0.75rem;
+        border-bottom: 1px solid #1e293b;
+      }
+      .msg-author {
+        font-weight: 700;
+        color: var(--accent);
+        margin-right: 0.5rem;
+      }
+      .reactions {
+        display: flex;
+        gap: 0.5rem;
+        margin: 0.75rem 0;
+      }
+      .reaction-btn {
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+      }
+      #typing-indicator {
+        min-height: 1.25rem;
+        margin-bottom: 0.5rem;
+      }
+      #error-banner {
+        color: #fca5a5;
+        margin-top: 0.5rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="app">
+      <h1>Lobby P2P Chat Example</h1>
+
+      <!-- 1. Sign-in View -->
+      <section id="auth-view" class="card">
+        <h2>Sign in with Lobby</h2>
+        <p class="muted">
+          Connects to a Lobby server using OAuth auth-code + PKCE (redirect or popup).
+        </p>
+        <div class="row" style="margin-bottom: 0.75rem">
+          <label for="server-url" class="muted">Lobby Server:</label>
+          <input
+            id="server-url"
+            class="grow"
+            type="url"
+            value="http://localhost:8000"
+          />
+        </div>
+        <div class="row">
+          <button id="login-redirect-btn">Sign in (Redirect)</button>
+          <button id="login-popup-btn" class="secondary">Sign in (Popup)</button>
+        </div>
+        <div id="error-banner"></div>
+      </section>
+
+      <!-- 2. Room Lobby View -->
+      <section id="lobby-view" class="card hidden">
+        <div class="row" style="justify-content: space-between">
+          <h2>Rooms</h2>
+          <span id="user-badge" class="badge"></span>
+        </div>
+
+        <form id="create-room-form" class="row" style="margin-bottom: 0.75rem">
+          <input
+            id="room-name"
+            class="grow"
+            placeholder="New room name"
+            required
+          />
+          <select id="room-visibility">
+            <option value="public">Public</option>
+            <option value="friends">Friends</option>
+            <option value="private">Private</option>
+          </select>
+          <select id="room-persistence">
+            <option value="p2p_only">Peer-only (ephemeral)</option>
+            <option value="persisted">Persisted (async)</option>
+          </select>
+          <button type="submit">Create &amp; Join</button>
+        </form>
+
+        <form id="join-code-form" class="row" style="margin-bottom: 0.75rem">
+          <input
+            id="join-code-input"
+            class="grow"
+            placeholder="Join by room code (e.g. ABC123)"
+            required
+          />
+          <button type="submit" class="secondary">Join Code</button>
+          <button id="refresh-rooms-btn" type="button" class="secondary">
+            Refresh
+          </button>
+        </form>
+
+        <ul id="room-list" class="room-list"></ul>
+      </section>
+
+      <!-- 3. Active Chat Room View -->
+      <section id="chat-view" class="card hidden">
+        <div class="row" style="justify-content: space-between">
+          <div>
+            <h2 id="chat-room-title" style="margin-bottom: 0.25rem"></h2>
+            <div class="row">
+              <span id="chat-room-code" class="badge"></span>
+              <span id="chat-room-mode" class="badge"></span>
+              <span id="chat-role-badge" class="badge"></span>
+            </div>
+          </div>
+          <button id="leave-room-btn" class="secondary">Leave Room</button>
+        </div>
+
+        <!-- LWW shared field: editable room topic -->
+        <form id="topic-form" class="row" style="margin-top: 1rem">
+          <span class="muted">Topic (LWW):</span>
+          <input id="topic-input" class="grow" placeholder="Set room topic..." />
+          <button type="submit" class="secondary">Update Topic</button>
+        </form>
+
+        <!-- CounterMap shared field: additive emoji reactions -->
+        <div class="reactions">
+          <button class="reaction-btn" data-emoji="👍">
+            👍 <span data-count="👍">0</span>
+          </button>
+          <button class="reaction-btn" data-emoji="🔥">
+            🔥 <span data-count="🔥">0</span>
+          </button>
+          <button class="reaction-btn" data-emoji="🎉">
+            🎉 <span data-count="🎉">0</span>
+          </button>
+        </div>
+
+        <!-- OrderedList shared field: strictly ordered chat log -->
+        <ul id="messages"></ul>
+
+        <!-- Transient shared field: live typing presence -->
+        <div id="typing-indicator" class="muted"></div>
+
+        <form id="message-form" class="row">
+          <input
+            id="message-input"
+            class="grow"
+            placeholder="Type a message..."
+            autocomplete="off"
+            required
+          />
+          <button type="submit">Send</button>
+        </form>
+      </section>
+    </main>
+
+    <!--
+      Load the bundled Lobby SDK.
+      When served alongside Lobby, you can load it directly from the Lobby server
+      (e.g. http://localhost:8000/lobby.min.js) or from ../../dist/lobby.min.js.
+    -->
+    <script src="../../dist/lobby.min.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>
