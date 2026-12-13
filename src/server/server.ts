@@ -17,6 +17,7 @@ import {
 import { FriendsHandler } from './friends.ts';
 import { RoomsHandler } from './rooms.ts';
 import { SignalingHandler } from './signaling.ts';
+import { MaintenanceHandler } from './maintenance.ts';
 import type {
   ApprovalLevel,
   KeyAlgorithm,
@@ -88,6 +89,7 @@ interface ServerConfig {
   bcryptSaltRounds?: number;
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
+  maintenanceIntervalMs?: number;
   allowedOrigins?: string[];
   hostname?: string;
   basePath?: string;
@@ -136,7 +138,7 @@ export interface LimitsConfig {
   maxFailedLoginsPerUserPerHour: number;
 }
 
-interface CleanupConfig {
+export interface CleanupConfig {
   unverifiedUserDays: number;
   inactiveSessionDays: number;
   inactiveUserDays: number;
@@ -160,6 +162,7 @@ export class Server {
   #friendsHandler: FriendsHandler;
   #roomsHandler: RoomsHandler;
   #signalingHandler: SignalingHandler;
+  #maintenanceHandler: MaintenanceHandler;
 
   constructor(config: Partial<ServerConfig>) {
     for (const key of requiredConfig) {
@@ -198,6 +201,18 @@ export class Server {
       authHandler: this.#authHandler,
       roomsHandler: this.#roomsHandler,
     });
+    this.#maintenanceHandler = new MaintenanceHandler({
+      db: this.#config.db,
+      clock: this.#config.clock,
+      cleanupDelays: this.#config.cleanupDelays,
+      limits: this.#config.limits,
+    });
+    if (
+      this.#config.maintenanceIntervalMs &&
+      this.#config.maintenanceIntervalMs > 0
+    ) {
+      this.#maintenanceHandler.start(this.#config.maintenanceIntervalMs);
+    }
     const WSS =
       this.#config.WebSocketServer ||
       (WsWebSocketServer as unknown as WebSocketServerConstructor);
@@ -207,6 +222,10 @@ export class Server {
 
   get rooms(): RoomsHandler {
     return this.#roomsHandler;
+  }
+
+  get maintenance(): MaintenanceHandler {
+    return this.#maintenanceHandler;
   }
 
   listen(): Promise<ServerAddress> {
@@ -221,6 +240,7 @@ export class Server {
   }
 
   close(): Promise<Error> {
+    this.#maintenanceHandler.stop();
     return new Promise((resolve) => {
       const closeHttp = () => {
         this.#server.close(resolve);

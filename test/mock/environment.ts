@@ -30,6 +30,7 @@ export class MockEnvironment {
   #clock: MockClock;
   #clients: Map<string, MockClient> = new Map();
   #nextClientId: number = 1;
+  #blockedWebRtcPairs: Set<string> = new Set();
 
   constructor(clock: MockClock = new MockClock({autoAdvance: true})) {
     this.#clock = clock;
@@ -41,6 +42,23 @@ export class MockEnvironment {
 
   getClient(host: string): MockClient | undefined {
     return this.#clients.get(host);
+  }
+
+  #pairKey(a: MockClient, b: MockClient): string {
+    return a.ip < b.ip ? `${a.ip}|${b.ip}` : `${b.ip}|${a.ip}`;
+  }
+
+  blockWebRTC(a: MockClient, b: MockClient, blocked = true): void {
+    const key = this.#pairKey(a, b);
+    if (blocked) {
+      this.#blockedWebRtcPairs.add(key);
+    } else {
+      this.#blockedWebRtcPairs.delete(key);
+    }
+  }
+
+  isWebRtcBlocked(a: MockClient, b: MockClient): boolean {
+    return this.#blockedWebRtcPairs.has(this.#pairKey(a, b));
   }
 
   createClient(options: Partial<ClientOptions> = {}): MockClient {
@@ -586,6 +604,13 @@ export class MockClient {
       _setConnectingInternal() {
         this.#connectionState = 'connecting';
       }
+      _setFailedInternal() {
+        this.#connectionState = 'failed';
+        this.dispatchInternal(
+          'connectionstatechange',
+          new Event('connectionstatechange')
+        );
+      }
       connectInternal(remote: MockRTCPeerConnection, remoteClient: MockClient) {
         this.#remoteConnection = remote;
         this.#remoteClient = remoteClient;
@@ -682,6 +707,11 @@ export class MockClient {
                   this.#connectionState !== 'connecting' ||
                   remoteConnection.connectionState !== 'connecting'
                 ) {
+                  return;
+                }
+                if (client.#environment.isWebRtcBlocked(client, remoteClient)) {
+                  this._setFailedInternal();
+                  remoteConnection._setFailedInternal();
                   return;
                 }
                 this.connectInternal(remoteConnection, remoteClient);

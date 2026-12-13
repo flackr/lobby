@@ -257,9 +257,17 @@ export class SharedState<S extends StateSchema> {
   #pendingInbound: Set<Promise<void>> = new Set();
   #unsubMesh: (() => void)[] = [];
   #destroyed: boolean = false;
+  #isReady: boolean = false;
 
   #readyResolve!: () => void;
   ready: Promise<void>;
+
+  #markReady(): void {
+    if (!this.#isReady) {
+      this.#isReady = true;
+      this.#readyResolve();
+    }
+  }
 
   constructor(
     schema: S,
@@ -312,12 +320,12 @@ export class SharedState<S extends StateSchema> {
           initialServerHydration.events
         );
       }
-      this.#readyResolve();
+      this.#markReady();
     } else {
       // p2p_only mode: broadcaster starts ready immediately; late joiners request a live snapshot over WebRTC.
       const broadcasterId = host.getBroadcasterClientId();
       if (!broadcasterId || broadcasterId === host.localClientId) {
-        this.#readyResolve();
+        this.#markReady();
       } else {
         const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
         host.mesh.sendTo(broadcasterId, 'ordered', req);
@@ -611,9 +619,9 @@ export class SharedState<S extends StateSchema> {
     }
 
     // In p2p_only mode, if we were still waiting for an initial snapshot and the broadcaster changed, re-request.
-    if (this.#host.persistenceMode === 'p2p_only' && newBroadcasterClientId) {
+    if (this.#host.persistenceMode === 'p2p_only' && !this.#isReady && newBroadcasterClientId) {
       if (newBroadcasterClientId === this.#host.localClientId) {
-        this.#readyResolve();
+        this.#markReady();
       } else {
         const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
         this.#host.mesh.sendTo(newBroadcasterClientId, 'ordered', req);
@@ -786,6 +794,15 @@ export class SharedState<S extends StateSchema> {
       counterMap: snap.counterMap,
     };
     this.#host.mesh.sendTo(peer.clientId, 'eventual', syncMsg);
+
+    // If still awaiting initial p2p_only snapshot, re-request now that a mesh path is open.
+    if (this.#host.persistenceMode === 'p2p_only' && !this.#isReady) {
+      const broadcasterId = this.#host.getBroadcasterClientId();
+      if (broadcasterId && broadcasterId !== this.#host.localClientId) {
+        const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
+        this.#host.mesh.sendTo(broadcasterId, 'ordered', req);
+      }
+    }
   }
 
   #handlePeerLeft(clientId: string): void {
@@ -816,9 +833,8 @@ export class SharedState<S extends StateSchema> {
         );
         jwk = match?.public_key_jwk ?? null;
       } else {
-        for (const peerId of this.#host.mesh.getReadyPeerIds()) {
-          const entry = this.#host.mesh.getPeerEntry(peerId);
-          if (entry && entry.userId === envelope.senderId) {
+        for (const entry of this.#host.mesh.getAllPeerEntries()) {
+          if (entry.userId === envelope.senderId) {
             const match = entry.publicKeys.find(
               (k) => k.kid === envelope.kid && k.revoked_at === null
             );
@@ -1079,7 +1095,7 @@ export class SharedState<S extends StateSchema> {
         const wire = raw as SnapshotResponseWire;
         this.#applySerializedSnapshot(wire.snapshot, 'snapshot');
         this.#drainBufferedOrderedEvents();
-        this.#readyResolve();
+        this.#markReady();
         return;
       }
     }

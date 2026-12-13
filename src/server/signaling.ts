@@ -11,6 +11,7 @@ import type {
   PeerLeftPayload,
   PingPayload,
   PongPayload,
+  RelayPayload,
   RoomJoinedPayload,
   RoomJoinPayload,
   SignalPayload,
@@ -53,6 +54,7 @@ interface ConnectedClient {
   alias: string;
   publicKeys: UserPublicKey[];
   rooms: Set<number>;
+  detachedRooms: Set<number>;
   closed: boolean;
 }
 
@@ -238,7 +240,14 @@ export class SignalingHandler {
       return;
     }
 
-    const clientId = `c-${randomBytes(8).toString('hex')}`;
+    const requestedClientId = parsedUrl.searchParams.get('clientId');
+    const canReuseClientId =
+      requestedClientId !== null &&
+      /^c-[a-f0-9]{16}$/.test(requestedClientId) &&
+      !this.#clients.has(requestedClientId);
+    const clientId = canReuseClientId
+      ? requestedClientId
+      : `c-${randomBytes(8).toString('hex')}`;
     const client: ConnectedClient = {
       clientId,
       socket,
@@ -248,6 +257,7 @@ export class SignalingHandler {
       alias: userRes.rows[0].alias,
       publicKeys,
       rooms: new Set(),
+      detachedRooms: new Set(),
       closed: false,
     };
     connectedClient = client;
@@ -360,10 +370,47 @@ export class SignalingHandler {
         return;
       }
 
+      case 'room.detach': {
+        if (msg.roomId === undefined) {
+          this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+          return;
+        }
+        const roomState = this.#rooms.get(msg.roomId);
+        if (!roomState || !roomState.peers.has(client.clientId)) {
+          this.#sendError(
+            client.socket,
+            403,
+            'Not joined to room',
+            msg.id,
+            msg.roomId
+          );
+          return;
+        }
+        if (roomState.broadcasterClientId === client.clientId) {
+          this.#sendError(
+            client.socket,
+            409,
+            'Active broadcaster cannot detach server WebSocket',
+            msg.id,
+            msg.roomId
+          );
+          return;
+        }
+        client.detachedRooms.add(msg.roomId);
+        roomState.peers.delete(client.clientId);
+        client.rooms.delete(msg.roomId);
+        return;
+      }
+
       case 'signal.offer':
       case 'signal.answer':
       case 'signal.ice': {
         this.#handleSignal(client, msg);
+        return;
+      }
+
+      case 'signal.relay': {
+        this.#handleRelay(client, msg);
         return;
       }
 
@@ -423,19 +470,22 @@ export class SignalingHandler {
     );
 
     const { room, snapshot, events } = joinResult.data;
+    const initialLastSeq =
+      !this.#rooms.has(room.id) && room.persistence_mode === 'persisted'
+        ? await this.#loadRoomLastSeq(room.id)
+        : 0;
+
+    // Synchronously acquire or initialize room runtime state after all awaits
+    // to prevent split-brain when multiple peers join or reconnect concurrently.
     let roomState = this.#rooms.get(room.id);
     if (!roomState) {
-      const lastSeq =
-        room.persistence_mode === 'persisted'
-          ? await this.#loadRoomLastSeq(room.id)
-          : 0;
       roomState = {
         roomId: room.id,
         persistenceMode: room.persistence_mode,
         peers: new Map(),
         broadcasterClientId: null,
         epoch: room.broadcaster_epoch,
-        lastSeq,
+        lastSeq: initialLastSeq,
       };
       this.#rooms.set(room.id, roomState);
     }
@@ -443,13 +493,18 @@ export class SignalingHandler {
     roomState.peers.set(client.clientId, client);
     client.rooms.add(room.id);
 
-    // Nominate broadcaster if the room currently has none.
+    // Nominate broadcaster synchronously if the room currently has none.
+    let promotedBroadcaster = false;
     if (!roomState.broadcasterClientId) {
       roomState.epoch += 1;
       roomState.broadcasterClientId = client.clientId;
+      promotedBroadcaster = true;
+    }
+    const assignedEpoch = roomState.epoch;
+    if (promotedBroadcaster) {
       await this.#config.db.query(
         `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
-        [roomState.epoch, room.id]
+        [assignedEpoch, room.id]
       );
     }
 
@@ -521,6 +576,40 @@ export class SignalingHandler {
       payload: {
         targetClientId: target.clientId,
         fromClientId: client.clientId,
+        data: payload.data,
+      },
+    });
+  }
+
+  #handleRelay(client: ConnectedClient, msg: WireMessage): void {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    const payload = (msg.payload || {}) as RelayPayload;
+    const target = roomState.peers.get(payload.targetClientId);
+    if (!target) {
+      return;
+    }
+    this.#send<RelayPayload>(target.socket, {
+      v: PROTOCOL_VERSION,
+      type: 'signal.relay',
+      roomId: msg.roomId,
+      payload: {
+        targetClientId: target.clientId,
+        fromClientId: client.clientId,
+        channel: payload.channel,
         data: payload.data,
       },
     });

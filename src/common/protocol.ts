@@ -71,6 +71,13 @@ export interface SignalPayload {
   data: RTCSessionDescriptionInit | RTCIceCandidateInit;
 }
 
+export interface RelayPayload {
+  targetClientId: string;
+  fromClientId?: string;
+  channel: 'ordered' | 'eventual' | 'transient';
+  data: unknown;
+}
+
 export interface BroadcasterAssignedPayload {
   broadcasterClientId: string | null;
   epoch: number;

@@ -613,6 +613,10 @@ Enjoy!`;
     if (session.affectedRows == 0) {
       return null;
     }
+    await this.#config.db.query(
+      `UPDATE users SET active_at = now() WHERE id = $1;`,
+      [session.rows[0].user_id]
+    );
     return session.rows[0];
   }
 

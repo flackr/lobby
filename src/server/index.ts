@@ -76,7 +76,9 @@ async function run() {
       inactiveSessionDays: parseInt(process.env.CLEANUP_INACTIVE_SESSIONS_DAYS, 10) || undefined,
       inactiveUserDays: parseInt(process.env.CLEANUP_INACTIVE_USERS_DAYS, 10) || undefined,
       inactiveRoomDays: parseInt(process.env.CLEANUP_INACTIVE_ROOMS_DAYS, 10) || undefined,
-    }
+    },
+    maintenanceIntervalMs:
+      parseInt(process.env.MAINTENANCE_INTERVAL_MS, 10) || 60 * 60 * 1000,
   });
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const cleanup = async (options: { cleanup?: boolean; exit?: boolean }) => {

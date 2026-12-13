@@ -23,6 +23,7 @@ import {
   type PeerDirectoryEntry,
   type PeerLeftPayload,
   type PongPayload,
+  type RelayPayload,
   type RoomJoinedPayload,
   type SignalPayload,
   type SnapshotCommittedPayload,
@@ -37,7 +38,7 @@ import type {
   RoomVisibility,
   UserPublicKey,
 } from '../common/types.ts';
-import { PeerMesh } from './mesh.ts';
+import { computePartialMeshNeighbors, PeerMesh } from './mesh.ts';
 import {
   SharedState,
   State,
@@ -52,6 +53,7 @@ export {
   HybridLogicalClock,
   compareHlc,
   PeerMesh,
+  computePartialMeshNeighbors,
 };
 export type {
   HlcTimestamp,
@@ -76,6 +78,9 @@ export interface LobbyClientConfig {
   snapshotIntervalMs?: number;
   snapshotEventThreshold?: number;
   autoSnapshotTimer?: boolean;
+  broadcasterOnlyWs?: boolean;
+  partialMeshThreshold?: number;
+  partialMeshDegree?: number;
 }
 
 export interface CreateRoomOptions {
@@ -102,7 +107,14 @@ export interface AuthorizeUrlOptions {
 
 export class LobbyRoom {
   #room: RoomSummary;
-  #ws: WebSocketInterface;
+  #ws: WebSocketInterface | null;
+  #wsBaseUrl: string;
+  #token: string;
+  #roomCode?: string;
+  #WebSocketCtor: new (
+    url: string,
+    protocols?: string | string[]
+  ) => WebSocketInterface;
   #clientId: string;
   #userId: number;
   #kid: string;
@@ -121,6 +133,9 @@ export class LobbyRoom {
   #snapshotIntervalMs: number;
   #snapshotEventThreshold: number;
   #autoSnapshotTimer: boolean;
+  #broadcasterOnlyWs: boolean;
+  #detached: boolean = false;
+  #reconnecting: boolean = false;
 
   #reqCounter: number = 0;
   #pendingRequests: Map<
@@ -135,6 +150,13 @@ export class LobbyRoom {
 
   constructor(params: {
     ws: WebSocketInterface;
+    wsBaseUrl: string;
+    token: string;
+    roomCode?: string;
+    WebSocket: new (
+      url: string,
+      protocols?: string | string[]
+    ) => WebSocketInterface;
     welcome: WelcomePayload;
     joined: RoomJoinedPayload;
     kid: string;
@@ -146,8 +168,15 @@ export class LobbyRoom {
     snapshotIntervalMs: number;
     snapshotEventThreshold: number;
     autoSnapshotTimer: boolean;
+    broadcasterOnlyWs: boolean;
+    partialMeshThreshold?: number;
+    partialMeshDegree?: number;
   }) {
     this.#ws = params.ws;
+    this.#wsBaseUrl = params.wsBaseUrl;
+    this.#token = params.token;
+    this.#roomCode = params.roomCode;
+    this.#WebSocketCtor = params.WebSocket;
     this.#room = params.joined.room;
     this.#clientId = params.welcome.clientId;
     this.#userId = params.welcome.userId;
@@ -164,6 +193,7 @@ export class LobbyRoom {
     this.#snapshotIntervalMs = params.snapshotIntervalMs;
     this.#snapshotEventThreshold = params.snapshotEventThreshold;
     this.#autoSnapshotTimer = params.autoSnapshotTimer;
+    this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
 
     const selfEntry = params.joined.peers.find(
       (p) => p.clientId === this.#clientId
@@ -178,6 +208,8 @@ export class LobbyRoom {
       localPrivateKey: this.#privateKey,
       RTCPeerConnection: params.RTCPeerConnection,
       crypto: this.#crypto,
+      partialMeshThreshold: params.partialMeshThreshold,
+      partialMeshDegree: params.partialMeshDegree,
       sendSignal: (type, targetClientId, data) => {
         this.#sendWs<SignalPayload>({
           v: PROTOCOL_VERSION,
@@ -186,15 +218,37 @@ export class LobbyRoom {
           payload: { targetClientId, data },
         });
       },
+      sendRelay: (targetClientId, channel, data) => {
+        this.#sendWs<RelayPayload>({
+          v: PROTOCOL_VERSION,
+          type: 'signal.relay',
+          roomId: this.#room.id,
+          payload: { targetClientId, channel, data },
+        });
+      },
     });
 
-    this.#ws.addEventListener('message', (event) => {
-      this.#handleWsMessage(event.data as string);
+    this.#attachWsListeners(this.#ws);
+
+    this.#mesh.onPeerDisconnected((disconnectedClientId) => {
+      if (
+        !this.#left &&
+        this.#detached &&
+        disconnectedClientId === this.#broadcasterClientId
+      ) {
+        void this.#reconnectForFailover();
+      }
     });
 
     for (const peer of params.joined.peers) {
       this.#mesh.addPeer(peer);
     }
+  }
+
+  #attachWsListeners(ws: WebSocketInterface): void {
+    ws.addEventListener('message', (event) => {
+      this.#handleWsMessage(event.data as string);
+    });
   }
 
   get room(): RoomSummary {
@@ -217,6 +271,10 @@ export class LobbyRoom {
     return this.#broadcasterClientId === this.#clientId;
   }
 
+  get isServerWsConnected(): boolean {
+    return Boolean(this.#ws && this.#ws.readyState === 1);
+  }
+
   get epoch(): number {
     return this.#epoch;
   }
@@ -234,6 +292,117 @@ export class LobbyRoom {
   ): () => void {
     this.#broadcasterListeners.add(listener);
     return () => this.#broadcasterListeners.delete(listener);
+  }
+
+  /**
+   * Detaches this non-broadcaster peer's WebSocket connection to the lobby server
+   * while remaining active in the peer-to-peer WebRTC mesh. Automatically reconnects
+   * if the current broadcaster disconnects.
+   */
+  detachServerWs(): void {
+    if (this.#left || this.isBroadcaster || !this.#ws || this.#detached) {
+      return;
+    }
+    this.#detached = true;
+    const ws = this.#ws;
+    this.#ws = null;
+    if (ws.readyState === 1) {
+      ws.send(
+        JSON.stringify({
+          v: PROTOCOL_VERSION,
+          type: 'room.detach',
+          roomId: this.#room.id,
+        })
+      );
+      ws.close(1000, 'Detached to P2P mesh');
+    }
+  }
+
+  async #reconnectForFailover(): Promise<void> {
+    if (this.#left || this.#reconnecting || !this.#detached) {
+      return;
+    }
+    this.#reconnecting = true;
+    try {
+      const wsUrl = `${this.#wsBaseUrl}/ws?v=${PROTOCOL_VERSION}&token=${encodeURIComponent(this.#token)}&clientId=${encodeURIComponent(this.#clientId)}`;
+      const ws = new this.#WebSocketCtor(wsUrl);
+
+      await new Promise<WelcomePayload>((resolve, reject) => {
+        const onMessage = (event: MessageEvent) => {
+          const msg = JSON.parse(event.data as string) as WireMessage;
+          if (msg.type === 'welcome') {
+            ws.removeEventListener('message', onMessage);
+            ws.removeEventListener('close', onClose);
+            resolve(msg.payload as WelcomePayload);
+          }
+        };
+        const onClose = (event: { code?: number; reason?: string }) => {
+          ws.removeEventListener('message', onMessage);
+          reject(
+            new Error(
+              `Reconnect failed (code=${event.code}, reason=${event.reason})`
+            )
+          );
+        };
+        ws.addEventListener('message', onMessage);
+        ws.addEventListener('close', onClose, { once: true });
+      });
+
+      const joined = await new Promise<RoomJoinedPayload>((resolve, reject) => {
+        const onMessage = (event: MessageEvent) => {
+          const msg = JSON.parse(event.data as string) as WireMessage;
+          if (msg.id !== 'failover-join') return;
+          ws.removeEventListener('message', onMessage);
+          ws.removeEventListener('close', onClose);
+          if (msg.type === 'error') {
+            const err = msg.payload as ErrorPayload;
+            reject(
+              new Error(`Failover rejoin failed (${err.code}): ${err.message}`)
+            );
+            return;
+          }
+          resolve(msg.payload as RoomJoinedPayload);
+        };
+        const onClose = () => {
+          ws.removeEventListener('message', onMessage);
+          reject(new Error('WebSocket closed during failover rejoin'));
+        };
+        ws.addEventListener('message', onMessage);
+        ws.addEventListener('close', onClose, { once: true });
+        ws.send(
+          JSON.stringify({
+            v: PROTOCOL_VERSION,
+            type: 'room.join',
+            id: 'failover-join',
+            roomId: this.#room.id,
+            payload: this.#roomCode ? { code: this.#roomCode } : {},
+          })
+        );
+      });
+
+      if (this.#left) {
+        ws.close(1000, 'Left room');
+        return;
+      }
+
+      this.#ws = ws;
+      this.#detached = false;
+      this.#attachWsListeners(ws);
+
+      this.#broadcasterClientId = joined.broadcasterClientId;
+      this.#epoch = joined.epoch;
+      for (const peer of joined.peers) {
+        this.#mesh.addPeer(peer);
+      }
+      if (this.#state) {
+        this.#state.onBroadcasterChanged(this.#broadcasterClientId);
+      }
+      for (const listener of this.#broadcasterListeners) {
+        listener(this.#broadcasterClientId, this.#epoch);
+      }
+    } finally {
+      this.#reconnecting = false;
+    }
   }
 
   defineState<S extends StateSchema>(schema: S): SharedState<S> {
@@ -275,6 +444,12 @@ export class LobbyRoom {
 
   async waitForMesh(targetClientIds?: string[]): Promise<void> {
     await this.#mesh.waitForPeers(targetClientIds);
+    if (this.#broadcasterOnlyWs && !this.isBroadcaster) {
+      if (this.#state) {
+        await this.#state.ready;
+      }
+      this.detachServerWs();
+    }
   }
 
   async syncTime(): Promise<{ rttMs: number; offsetMs: number }> {
@@ -309,7 +484,7 @@ export class LobbyRoom {
       this.#state = null;
     }
     this.#mesh.close();
-    if (this.#ws.readyState === 1) {
+    if (this.#ws && this.#ws.readyState === 1) {
       this.#sendWs({
         v: PROTOCOL_VERSION,
         type: 'room.leave',
@@ -317,6 +492,7 @@ export class LobbyRoom {
       });
       this.#ws.close(1000, 'Left room');
     }
+    this.#ws = null;
     for (const pending of this.#pendingRequests.values()) {
       pending.reject(new Error('Left room'));
     }
@@ -324,7 +500,7 @@ export class LobbyRoom {
   }
 
   #sendWs<T>(msg: WireMessage<T>): void {
-    if (this.#ws.readyState !== 1) {
+    if (!this.#ws || this.#ws.readyState !== 1) {
       return;
     }
     this.#ws.send(JSON.stringify(msg));
@@ -333,6 +509,10 @@ export class LobbyRoom {
   #sendWsRequest<T>(msg: WireMessage<T>): Promise<WireMessage> {
     const id = `r-${++this.#reqCounter}`;
     return new Promise<WireMessage>((resolve, reject) => {
+      if (!this.#ws || this.#ws.readyState !== 1) {
+        reject(new Error('Server WebSocket is not connected'));
+        return;
+      }
       this.#pendingRequests.set(id, { resolve, reject });
       this.#sendWs({ ...msg, id });
     });
@@ -411,6 +591,17 @@ export class LobbyRoom {
         }
         return;
       }
+      case 'signal.relay': {
+        const relay = msg.payload as RelayPayload;
+        if (relay.fromClientId) {
+          this.#mesh.handleRelayMessage(
+            relay.fromClientId,
+            relay.channel,
+            relay.data
+          );
+        }
+        return;
+      }
       case 'broadcaster.assigned': {
         const assigned = msg.payload as BroadcasterAssignedPayload;
         this.#broadcasterClientId = assigned.broadcasterClientId;
@@ -441,6 +632,9 @@ export class LobbyClient {
   #snapshotIntervalMs: number;
   #snapshotEventThreshold: number;
   #autoSnapshotTimer: boolean;
+  #broadcasterOnlyWs: boolean;
+  #partialMeshThreshold?: number;
+  #partialMeshDegree?: number;
 
   #session: AuthTokenResponse | null = null;
   #privateKey: CryptoKey | null = null;
@@ -463,6 +657,9 @@ export class LobbyClient {
     this.#snapshotIntervalMs = config.snapshotIntervalMs ?? 30_000;
     this.#snapshotEventThreshold = config.snapshotEventThreshold ?? 25;
     this.#autoSnapshotTimer = config.autoSnapshotTimer ?? false;
+    this.#broadcasterOnlyWs = config.broadcasterOnlyWs ?? false;
+    this.#partialMeshThreshold = config.partialMeshThreshold;
+    this.#partialMeshDegree = config.partialMeshDegree;
   }
 
   get session(): AuthTokenResponse | null {
@@ -715,6 +912,10 @@ export class LobbyClient {
 
     return new LobbyRoom({
       ws,
+      wsBaseUrl: this.#serverUrl.replace(/^http/, 'ws'),
+      token: session.token,
+      roomCode: options.code,
+      WebSocket: this.#WebSocket,
       welcome,
       joined,
       kid: session.key.kid,
@@ -726,6 +927,9 @@ export class LobbyClient {
       snapshotIntervalMs: this.#snapshotIntervalMs,
       snapshotEventThreshold: this.#snapshotEventThreshold,
       autoSnapshotTimer: this.#autoSnapshotTimer,
+      broadcasterOnlyWs: this.#broadcasterOnlyWs,
+      partialMeshThreshold: this.#partialMeshThreshold,
+      partialMeshDegree: this.#partialMeshDegree,
     });
   }
 }

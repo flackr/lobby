@@ -22,6 +22,8 @@ const MESH_CHANNELS: readonly {
   { name: 'transient', init: { ordered: false, maxRetransmits: 0 } },
 ];
 
+const MAX_SEEN_FORWARD_IDS = 2000;
+
 export interface PeerMeshConfig {
   roomId: number;
   localClientId: string;
@@ -35,6 +37,13 @@ export interface PeerMeshConfig {
     targetClientId: string,
     data: RTCSessionDescriptionInit | RTCIceCandidateInit
   ) => void;
+  sendRelay?: (
+    targetClientId: string,
+    channel: MeshChannelName,
+    data: unknown
+  ) => void;
+  partialMeshThreshold?: number;
+  partialMeshDegree?: number;
 }
 
 interface AuthHelloMessage {
@@ -57,6 +66,15 @@ interface AuthProofMessage {
   envelope: SignedEnvelope<AuthProofPayload>;
 }
 
+interface ForwardEnvelope {
+  __meshForward: true;
+  msgId: string;
+  originClientId: string;
+  targetClientId?: string;
+  ttl: number;
+  data: unknown;
+}
+
 interface PeerConnectionRecord {
   entry: PeerDirectoryEntry;
   pc: RTCPeerConnectionInterface;
@@ -65,9 +83,10 @@ interface PeerConnectionRecord {
   localNonce: string;
   helloSent: boolean;
   verified: boolean;
+  viaRelay: boolean;
   ready: boolean;
   closed: boolean;
-  outboundQueue: { channel: MeshChannelName; payload: string }[];
+  outboundQueue: { channel: MeshChannelName; data: unknown }[];
   inboundBuffer: { channel: MeshChannelName; data: unknown }[];
 }
 
@@ -80,13 +99,65 @@ export type MeshMessageListener = (
 export type MeshPeerListener = (entry: PeerDirectoryEntry) => void;
 export type MeshPeerLeftListener = (clientId: string) => void;
 
+/**
+ * Computes a deterministic, symmetric, k-connected neighbor set for `localClientId`
+ * among all sorted room peer IDs (ring + opposite/step chords).
+ */
+export function computePartialMeshNeighbors(
+  allClientIds: string[],
+  localClientId: string,
+  targetDegree: number
+): Set<string> {
+  const sorted = Array.from(new Set(allClientIds)).sort();
+  const n = sorted.length;
+  const idx = sorted.indexOf(localClientId);
+  const neighbors = new Set<string>();
+  if (idx === -1 || n <= 1) {
+    return neighbors;
+  }
+
+  const maxNeighbors = Math.min(Math.max(1, targetDegree), n - 1);
+  if (maxNeighbors >= n - 1) {
+    for (const id of sorted) {
+      if (id !== localClientId) neighbors.add(id);
+    }
+    return neighbors;
+  }
+
+  const addSymmetricOffset = (offset: number) => {
+    const plus = sorted[(idx + offset) % n];
+    const minus = sorted[(idx - offset + n) % n];
+    if (plus !== localClientId) neighbors.add(plus);
+    if (minus !== localClientId) neighbors.add(minus);
+  };
+
+  // Ring edges (offset 1) guarantee 2-connectivity.
+  addSymmetricOffset(1);
+
+  // Add symmetric opposite chord when targetDegree >= 3 for low diameter.
+  if (maxNeighbors >= 3 && n >= 4) {
+    addSymmetricOffset(Math.floor(n / 2));
+  }
+
+  // Fill remaining symmetric chords until degree >= maxNeighbors.
+  for (let d = 2; d < Math.floor(n / 2) && neighbors.size < maxNeighbors; d++) {
+    addSymmetricOffset(d);
+  }
+
+  return neighbors;
+}
+
 export class PeerMesh {
   #config: PeerMeshConfig;
+  #directory: Map<string, PeerDirectoryEntry> = new Map();
   #peers: Map<string, PeerConnectionRecord> = new Map();
   #messageListeners: Set<MeshMessageListener> = new Set();
   #peerReadyListeners: Set<MeshPeerListener> = new Set();
   #peerLeftListeners: Set<MeshPeerLeftListener> = new Set();
+  #peerDisconnectedListeners: Set<MeshPeerLeftListener> = new Set();
   #authFailedListeners: Set<(clientId: string) => void> = new Set();
+  #seenForwardIds: Set<string> = new Set();
+  #forwardCounter: number = 0;
   #closed: boolean = false;
 
   constructor(config: PeerMeshConfig) {
@@ -108,13 +179,26 @@ export class PeerMesh {
     return () => this.#peerLeftListeners.delete(listener);
   }
 
+  onPeerDisconnected(listener: MeshPeerLeftListener): () => void {
+    this.#peerDisconnectedListeners.add(listener);
+    return () => this.#peerDisconnectedListeners.delete(listener);
+  }
+
   onAuthFailed(listener: (clientId: string) => void): () => void {
     this.#authFailedListeners.add(listener);
     return () => this.#authFailedListeners.delete(listener);
   }
 
   getPeerEntry(clientId: string): PeerDirectoryEntry | undefined {
-    return this.#peers.get(clientId)?.entry;
+    return this.#directory.get(clientId);
+  }
+
+  getAllPeerEntries(): PeerDirectoryEntry[] {
+    return Array.from(this.#directory.values());
+  }
+
+  getDirectPeerIds(): string[] {
+    return Array.from(this.#peers.keys());
   }
 
   getReadyPeerIds(): string[] {
@@ -132,16 +216,76 @@ export class PeerMesh {
     return Boolean(rec && rec.ready && !rec.closed);
   }
 
+  isPeerRelayed(clientId: string): boolean {
+    const rec = this.#peers.get(clientId);
+    return Boolean(rec && rec.viaRelay);
+  }
+
+  #isPartialMeshMode(): boolean {
+    const threshold = this.#config.partialMeshThreshold;
+    if (threshold === undefined || !Number.isFinite(threshold)) {
+      return false;
+    }
+    return this.#directory.size + 1 > threshold;
+  }
+
+  #getDesiredNeighbors(): Set<string> {
+    const allIds = [...this.#directory.keys(), this.#config.localClientId];
+    return this.#isPartialMeshMode()
+      ? computePartialMeshNeighbors(
+          allIds,
+          this.#config.localClientId,
+          this.#config.partialMeshDegree ?? 3
+        )
+      : new Set(this.#directory.keys());
+  }
+
+  #reconcileConnections(): void {
+    if (this.#closed) return;
+
+    const desiredNeighbors = this.#getDesiredNeighbors();
+
+    // Close direct connections that are no longer desired neighbors in partial mesh mode.
+    for (const clientId of Array.from(this.#peers.keys())) {
+      if (!desiredNeighbors.has(clientId)) {
+        const rec = this.#peers.get(clientId)!;
+        this.#peers.delete(clientId);
+        if (!rec.closed) {
+          rec.closed = true;
+          rec.pc.close();
+        }
+      }
+    }
+
+    // Open direct connections to desired neighbors we aren't connected to yet.
+    for (const clientId of desiredNeighbors) {
+      if (this.#peers.has(clientId)) continue;
+      const entry = this.#directory.get(clientId);
+      if (!entry) continue;
+      const isOfferer = this.#config.localClientId < entry.clientId;
+      const record = this.#createPeerRecord(entry);
+      if (isOfferer) {
+        void this.#initiateOffer(record);
+      }
+    }
+  }
+
   /**
-   * Resolves once all currently tracked peers (or the specified peer IDs)
-   * have open data channels and completed Web Crypto authentication.
+   * Resolves once all currently active target neighbor links (or specified peer IDs
+   * in full mesh mode) have open authenticated channels or relay fallback ready.
    */
   async waitForPeers(targetClientIds?: string[]): Promise<void> {
-    const targets = targetClientIds
-      ? targetClientIds.filter((id) => id !== this.#config.localClientId)
-      : Array.from(this.#peers.keys());
+    const getTargets = () => {
+      if (this.#isPartialMeshMode() || !targetClientIds) {
+        return Array.from(this.#peers.keys());
+      }
+      return targetClientIds.filter((id) => id !== this.#config.localClientId);
+    };
 
-    const allReady = () => targets.every((id) => this.isPeerReady(id));
+    const allReady = () => {
+      const targets = getTargets();
+      return targets.every((id) => this.isPeerReady(id));
+    };
     if (allReady()) {
       return;
     }
@@ -163,29 +307,30 @@ export class PeerMesh {
     if (this.#closed || entry.clientId === this.#config.localClientId) {
       return;
     }
-    if (this.#peers.has(entry.clientId)) {
-      this.#peers.get(entry.clientId)!.entry = entry;
+    this.#directory.set(entry.clientId, entry);
+    const existing = this.#peers.get(entry.clientId);
+    if (existing) {
+      existing.entry = entry;
       return;
     }
-    const isOfferer = this.#config.localClientId < entry.clientId;
-    const record = this.#createPeerRecord(entry);
-    if (isOfferer) {
-      void this.#initiateOffer(record);
-    }
+    this.#reconcileConnections();
   }
 
   removePeer(clientId: string): void {
+    this.#directory.delete(clientId);
     const record = this.#peers.get(clientId);
-    if (!record) {
-      return;
-    }
-    this.#peers.delete(clientId);
-    if (!record.closed) {
-      record.closed = true;
-      record.pc.close();
+    if (record) {
+      this.#peers.delete(clientId);
+      if (!record.closed) {
+        record.closed = true;
+        record.pc.close();
+      }
     }
     for (const listener of this.#peerLeftListeners) {
       listener(clientId);
+    }
+    if (!this.#closed && this.#isPartialMeshMode()) {
+      this.#reconcileConnections();
     }
   }
 
@@ -197,8 +342,17 @@ export class PeerMesh {
     if (this.#closed) {
       return;
     }
-    const record = this.#peers.get(fromClientId);
-    if (!record || record.closed) {
+    if (!this.#getDesiredNeighbors().has(fromClientId)) {
+      return;
+    }
+    let record = this.#peers.get(fromClientId);
+    if (!record) {
+      // If an offer arrives slightly before peer directory reconciliation catches up.
+      const entry = this.#directory.get(fromClientId);
+      if (!entry) return;
+      record = this.#createPeerRecord(entry);
+    }
+    if (record.closed) {
       return;
     }
 
@@ -227,25 +381,85 @@ export class PeerMesh {
     }
   }
 
+  handleRelayMessage(
+    fromClientId: string,
+    channel: MeshChannelName,
+    data: unknown
+  ): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#deliverOrForward(fromClientId, channel, data);
+  }
+
+  #sendDirect(
+    record: PeerConnectionRecord,
+    channel: MeshChannelName,
+    data: unknown
+  ): void {
+    if (record.closed) return;
+    if (!record.ready) {
+      if (channel !== 'transient') {
+        record.outboundQueue.push({ channel, data });
+      }
+      return;
+    }
+    if (record.viaRelay && this.#config.sendRelay) {
+      this.#config.sendRelay(record.entry.clientId, channel, data);
+      return;
+    }
+    const dc = record.channels[channel];
+    if (dc && dc.readyState === 'open') {
+      dc.send(JSON.stringify(data));
+    }
+  }
+
+  #nextForwardEnvelope(
+    data: unknown,
+    targetClientId?: string
+  ): ForwardEnvelope {
+    const msgId = `${this.#config.localClientId}:f${++this.#forwardCounter}`;
+    this.#recordSeenForwardId(msgId);
+    const ttl = Math.max(
+      6,
+      Math.ceil(Math.log2(Math.max(2, this.#directory.size + 1))) + 4
+    );
+    return {
+      __meshForward: true,
+      msgId,
+      originClientId: this.#config.localClientId,
+      ...(targetClientId ? { targetClientId } : {}),
+      ttl,
+      data,
+    };
+  }
+
+  #recordSeenForwardId(msgId: string): void {
+    this.#seenForwardIds.add(msgId);
+    if (this.#seenForwardIds.size > MAX_SEEN_FORWARD_IDS) {
+      const oldest = this.#seenForwardIds.values().next().value;
+      if (oldest !== undefined) {
+        this.#seenForwardIds.delete(oldest);
+      }
+    }
+  }
+
   sendTo(
     targetClientId: string,
     channel: MeshChannelName,
     message: unknown
   ): void {
-    const record = this.#peers.get(targetClientId);
-    if (!record || record.closed) {
+    const direct = this.#peers.get(targetClientId);
+    if (direct && !direct.closed) {
+      this.#sendDirect(direct, channel, message);
       return;
     }
-    const serialized = JSON.stringify(message);
-    if (!record.ready) {
-      if (channel !== 'transient') {
-        record.outboundQueue.push({ channel, payload: serialized });
+    // Partial mesh multi-hop routing to a non-adjacent peer.
+    if (this.#directory.has(targetClientId) && this.#peers.size > 0) {
+      const envelope = this.#nextForwardEnvelope(message, targetClientId);
+      for (const rec of this.#peers.values()) {
+        this.#sendDirect(rec, channel, envelope);
       }
-      return;
-    }
-    const dc = record.channels[channel];
-    if (dc && dc.readyState === 'open') {
-      dc.send(serialized);
     }
   }
 
@@ -254,9 +468,18 @@ export class PeerMesh {
     message: unknown,
     excludeClientId?: string
   ): void {
-    for (const clientId of this.#peers.keys()) {
+    if (this.#isPartialMeshMode()) {
+      const envelope = this.#nextForwardEnvelope(message);
+      for (const [clientId, rec] of this.#peers) {
+        if (clientId === excludeClientId) continue;
+        this.#sendDirect(rec, channel, envelope);
+      }
+      return;
+    }
+
+    for (const [clientId, rec] of this.#peers) {
       if (clientId === excludeClientId) continue;
-      this.sendTo(clientId, channel, message);
+      this.#sendDirect(rec, channel, message);
     }
   }
 
@@ -265,13 +488,65 @@ export class PeerMesh {
       return;
     }
     this.#closed = true;
-    for (const clientId of Array.from(this.#peers.keys())) {
-      this.removePeer(clientId);
+    for (const rec of this.#peers.values()) {
+      if (!rec.closed) {
+        rec.closed = true;
+        rec.pc.close();
+      }
     }
+    this.#peers.clear();
+    this.#directory.clear();
     this.#messageListeners.clear();
     this.#peerReadyListeners.clear();
     this.#peerLeftListeners.clear();
+    this.#peerDisconnectedListeners.clear();
     this.#authFailedListeners.clear();
+  }
+
+  #deliverOrForward(
+    hopClientId: string,
+    channel: MeshChannelName,
+    parsed: unknown
+  ): void {
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      '__meshForward' in parsed &&
+      (parsed as ForwardEnvelope).__meshForward === true
+    ) {
+      const fwd = parsed as ForwardEnvelope;
+      if (this.#seenForwardIds.has(fwd.msgId)) {
+        return;
+      }
+      this.#recordSeenForwardId(fwd.msgId);
+
+      const isForUs =
+        !fwd.targetClientId || fwd.targetClientId === this.#config.localClientId;
+      if (isForUs) {
+        for (const listener of this.#messageListeners) {
+          listener(fwd.originClientId, channel, fwd.data);
+        }
+      }
+
+      const shouldForward =
+        (!fwd.targetClientId ||
+          fwd.targetClientId !== this.#config.localClientId) &&
+        fwd.ttl > 1;
+      if (shouldForward) {
+        const nextHop: ForwardEnvelope = { ...fwd, ttl: fwd.ttl - 1 };
+        for (const [peerId, peerRec] of this.#peers) {
+          if (peerId === hopClientId || peerId === fwd.originClientId) {
+            continue;
+          }
+          this.#sendDirect(peerRec, channel, nextHop);
+        }
+      }
+      return;
+    }
+
+    for (const listener of this.#messageListeners) {
+      listener(hopClientId, channel, parsed);
+    }
   }
 
   #createPeerRecord(entry: PeerDirectoryEntry): PeerConnectionRecord {
@@ -285,6 +560,7 @@ export class PeerMesh {
       localNonce: bytesToBase64Url(nonceBytes),
       helloSent: false,
       verified: false,
+      viaRelay: false,
       ready: false,
       closed: false,
       outboundQueue: [],
@@ -299,6 +575,31 @@ export class PeerMesh {
           entry.clientId,
           event.candidate.toJSON()
         );
+      }
+    });
+
+    pc.addEventListener('connectionstatechange', () => {
+      if (record.closed || this.#closed) {
+        return;
+      }
+      if (pc.connectionState === 'failed' && this.#config.sendRelay) {
+        // Direct WebRTC failed (e.g. symmetric NAT) -> fall back to server WebSocket relay.
+        record.viaRelay = true;
+        record.verified = true;
+        this.#promotePeerReady(record);
+        return;
+      }
+      if (pc.connectionState === 'closed' && !record.viaRelay) {
+        record.closed = true;
+        this.#peers.delete(entry.clientId);
+        // Do not delete from #directory here: in partial-mesh mode, a non-neighbor
+        // link may be pruned while the peer remains in the room.
+        for (const listener of this.#peerDisconnectedListeners) {
+          listener(entry.clientId);
+        }
+        for (const listener of this.#peerLeftListeners) {
+          listener(entry.clientId);
+        }
       }
     });
 
@@ -361,9 +662,7 @@ export class PeerMesh {
       let parsed: unknown;
       try {
         const raw =
-          typeof event.data === 'string'
-            ? event.data
-            : String(event.data);
+          typeof event.data === 'string' ? event.data : String(event.data);
         parsed = JSON.parse(raw);
       } catch {
         return;
@@ -389,9 +688,7 @@ export class PeerMesh {
         return;
       }
 
-      for (const listener of this.#messageListeners) {
-        listener(record.entry.clientId, name, parsed);
-      }
+      this.#deliverOrForward(record.entry.clientId, name, parsed);
     });
 
     if (channel.readyState === 'open') {
@@ -510,28 +807,27 @@ export class PeerMesh {
     if (!orderedOpen || !eventualOpen || !transientOpen) {
       return;
     }
+    this.#promotePeerReady(record);
+  }
 
+  #promotePeerReady(record: PeerConnectionRecord): void {
+    if (record.ready || record.closed) {
+      return;
+    }
     record.ready = true;
 
-    // Flush queued outbound messages.
     const outbound = record.outboundQueue.splice(0);
     for (const item of outbound) {
-      const dc = record.channels[item.channel];
-      if (dc && dc.readyState === 'open') {
-        dc.send(item.payload);
-      }
+      this.#sendDirect(record, item.channel, item.data);
     }
 
     for (const listener of this.#peerReadyListeners) {
       listener(record.entry);
     }
 
-    // Deliver any buffered inbound messages that arrived before auth finished.
     const inbound = record.inboundBuffer.splice(0);
     for (const item of inbound) {
-      for (const listener of this.#messageListeners) {
-        listener(record.entry.clientId, item.channel, item.data);
-      }
+      this.#deliverOrForward(record.entry.clientId, item.channel, item.data);
     }
   }
 }

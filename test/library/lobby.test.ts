@@ -401,6 +401,11 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     // Subsequent live mutation reaches all 3 peers.
     await cathyState.set('board', ['P2P_MOVE_2']);
     await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceState.flush(),
+      bobState.flush(),
+      cathyState.flush(),
+    ]);
     expect(aliceState.get('board')).toEqual(['P2P_MOVE_2']);
     expect(bobState.get('board')).toEqual(['P2P_MOVE_2']);
 
