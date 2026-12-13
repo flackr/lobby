@@ -1,0 +1,614 @@
+import { randomBytes } from 'crypto';
+import type { PGInterface } from './types.ts';
+import type {
+  ApprovalLevel,
+  PersistenceMode,
+  RoomEventRecord,
+  RoomJoinResult,
+  RoomMember,
+  RoomSummary,
+  RoomVisibility,
+  Session,
+} from '../common/types.ts';
+import {
+  VALID_APPROVAL_LEVELS,
+  VALID_PERSISTENCE_MODES,
+  VALID_ROOM_VISIBILITIES,
+} from '../common/types.ts';
+
+export interface RoomsHandlerConfig {
+  db: PGInterface;
+  defaultBaseUrlApproval: ApprovalLevel;
+}
+
+export interface CreateRoomInput {
+  name: string;
+  description?: string | null;
+  visibility?: RoomVisibility;
+  persistenceMode?: PersistenceMode;
+  url?: string | null;
+  baseUrl?: string | null;
+  code?: string | null;
+}
+
+export interface UpdateRoomInput {
+  name?: string;
+  description?: string | null;
+  visibility?: RoomVisibility;
+}
+
+export interface RoomActionResult<T = RoomSummary> {
+  resultCode: number;
+  message: string;
+  data?: T;
+}
+
+const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+const ROOM_CODE_LENGTH = 6;
+
+function generateRoomCode(): string {
+  const bytes = randomBytes(ROOM_CODE_LENGTH);
+  let code = '';
+  for (let i = 0; i < ROOM_CODE_LENGTH; i++) {
+    code += ROOM_CODE_ALPHABET[bytes[i] % ROOM_CODE_ALPHABET.length];
+  }
+  return code;
+}
+
+function normalizeUrlBase(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const pathname =
+      parsed.pathname === '/'
+        ? '/'
+        : parsed.pathname.endsWith('/')
+          ? parsed.pathname.slice(0, -1)
+          : parsed.pathname;
+    return pathname === '/' ? parsed.origin : `${parsed.origin}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+export class RoomsHandler {
+  #config: RoomsHandlerConfig;
+
+  constructor(config: RoomsHandlerConfig) {
+    this.#config = config;
+  }
+
+  async getEffectiveApprovalLevel(baseUrl: string): Promise<ApprovalLevel> {
+    const result = await this.#config.db.query<{
+      approval_level: ApprovalLevel;
+    }>(`SELECT approval_level FROM base_url_policies WHERE base_url = $1;`, [
+      baseUrl,
+    ]);
+    if (result.rows.length > 0) {
+      return result.rows[0].approval_level;
+    }
+    return this.#config.defaultBaseUrlApproval;
+  }
+
+  async setBaseUrlPolicy(
+    baseUrl: string,
+    approvalLevel: ApprovalLevel,
+    notes: string | null = null
+  ): Promise<void> {
+    if (!VALID_APPROVAL_LEVELS.includes(approvalLevel)) {
+      throw new Error(`Invalid approval level: ${approvalLevel}`);
+    }
+    await this.#config.db.query(
+      `INSERT INTO base_url_policies (base_url, approval_level, notes, updated_at)
+       VALUES ($1, $2, $3, now())
+       ON CONFLICT (base_url) DO UPDATE
+       SET approval_level = EXCLUDED.approval_level,
+           notes = EXCLUDED.notes,
+           updated_at = now();`,
+      [baseUrl, approvalLevel, notes]
+    );
+  }
+
+  async createRoom(
+    session: Session,
+    input: CreateRoomInput
+  ): Promise<RoomActionResult<RoomSummary>> {
+    const name = (input.name || '').trim();
+    if (name.length === 0 || name.length > 255) {
+      return {
+        resultCode: 400,
+        message: 'Invalid room name',
+      };
+    }
+
+    const visibility: RoomVisibility = input.visibility || 'public';
+    if (!VALID_ROOM_VISIBILITIES.includes(visibility)) {
+      return {
+        resultCode: 400,
+        message: 'Invalid room visibility',
+      };
+    }
+
+    const persistenceMode: PersistenceMode =
+      input.persistenceMode || 'p2p_only';
+    if (!VALID_PERSISTENCE_MODES.includes(persistenceMode)) {
+      return {
+        resultCode: 400,
+        message: 'Invalid persistence mode',
+      };
+    }
+
+    // Resolve and validate base_url scope.
+    let baseUrl: string | null = null;
+    if (session.url) {
+      if (input.baseUrl && normalizeUrlBase(input.baseUrl) !== session.url) {
+        return {
+          resultCode: 403,
+          message:
+            'Forbidden: Cannot create room outside authorized base_url scope',
+        };
+      }
+      baseUrl = session.url;
+    } else if (input.baseUrl) {
+      baseUrl = normalizeUrlBase(input.baseUrl);
+    } else if (input.url) {
+      try {
+        baseUrl = new URL(input.url).origin;
+      } catch {
+        baseUrl = null;
+      }
+    }
+
+    if (!baseUrl) {
+      return {
+        resultCode: 400,
+        message: 'Missing or invalid base_url',
+      };
+    }
+
+    const roomUrl = input.url || baseUrl;
+    const approval = await this.getEffectiveApprovalLevel(baseUrl);
+    if (approval === 'denied') {
+      return {
+        resultCode: 403,
+        message: 'Forbidden: Room creation is not approved for this base_url',
+      };
+    }
+    if (persistenceMode === 'persisted' && approval !== 'persisted') {
+      return {
+        resultCode: 403,
+        message:
+          'Forbidden: Server-persisted rooms are not approved for this base_url',
+      };
+    }
+
+    const code =
+      input.code && input.code.trim().length > 0
+        ? input.code.trim().toUpperCase()
+        : generateRoomCode();
+    if (code.length > 100 || !/^[A-Z0-9_-]+$/.test(code)) {
+      return {
+        resultCode: 400,
+        message: 'Invalid room code',
+      };
+    }
+
+    const userResult = await this.#config.db.query<{ alias: string }>(
+      `SELECT alias FROM users WHERE id = $1;`,
+      [session.user_id]
+    );
+    if (userResult.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+
+    let room: RoomSummary;
+    try {
+      const insertResult = await this.#config.db.query<RoomSummary>(
+        `INSERT INTO rooms (code, creator_user_id, url, base_url, name, description, visibility, persistence_mode)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING id, code, creator_user_id, url, base_url, name, description,
+                   visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
+        [
+          code,
+          session.user_id,
+          roomUrl,
+          baseUrl,
+          name,
+          input.description ?? null,
+          visibility,
+          persistenceMode,
+        ]
+      );
+      room = insertResult.rows[0];
+    } catch {
+      return {
+        resultCode: 409,
+        message: 'Room code already exists for this base_url',
+      };
+    }
+
+    // Automatically add the creator as an active room member.
+    await this.#config.db.query(
+      `INSERT INTO room_users (room_id, user_id, alias)
+       VALUES ($1, $2, $3);`,
+      [room.id, session.user_id, userResult.rows[0].alias]
+    );
+
+    return {
+      resultCode: 200,
+      message: 'Room created.',
+      data: room,
+    };
+  }
+
+  async listRooms(session: Session): Promise<RoomSummary[]> {
+    const baseFilter = session.url ? `r.base_url = $2 AND` : '';
+    const params = session.url
+      ? [session.user_id, session.url]
+      : [session.user_id];
+
+    const result = await this.#config.db.query<RoomSummary>(
+      `SELECT r.id, r.code, r.creator_user_id, r.url, r.base_url, r.name,
+              r.description, r.visibility, r.persistence_mode,
+              r.broadcaster_epoch, r.created_at, r.updated_at, r.closed_at
+       FROM rooms r
+       WHERE ${baseFilter}
+         r.closed_at IS NULL
+         AND (
+           r.visibility = 'public'
+           OR r.creator_user_id = $1
+           OR (
+             r.visibility = 'friends'
+             AND EXISTS (
+               SELECT 1 FROM user_friends uf
+               WHERE uf.user_id = r.creator_user_id
+                 AND uf.friend_user_id = $1
+             )
+           )
+           OR EXISTS (
+             SELECT 1 FROM room_users ru
+             WHERE ru.room_id = r.id
+               AND ru.user_id = $1
+               AND ru.left_at IS NULL
+           )
+         )
+       ORDER BY r.updated_at DESC, r.id DESC;`,
+      params
+    );
+    return result.rows;
+  }
+
+  async joinRoom(
+    session: Session,
+    target: { roomId?: number; code?: string | null }
+  ): Promise<RoomActionResult<RoomJoinResult>> {
+    let room: RoomSummary | null = null;
+    const suppliedCode =
+      target.code && target.code.trim().length > 0
+        ? target.code.trim().toUpperCase()
+        : null;
+
+    if (target.roomId !== undefined && Number.isInteger(target.roomId)) {
+      const res = await this.#config.db.query<RoomSummary>(
+        `SELECT id, code, creator_user_id, url, base_url, name, description,
+                visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+         FROM rooms
+         WHERE id = $1;`,
+        [target.roomId]
+      );
+      room = res.rows[0] ?? null;
+    } else if (suppliedCode) {
+      if (session.url) {
+        const res = await this.#config.db.query<RoomSummary>(
+          `SELECT id, code, creator_user_id, url, base_url, name, description,
+                  visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+           FROM rooms
+           WHERE base_url = $1 AND UPPER(code) = $2;`,
+          [session.url, suppliedCode]
+        );
+        room = res.rows[0] ?? null;
+      } else {
+        const res = await this.#config.db.query<RoomSummary>(
+          `SELECT id, code, creator_user_id, url, base_url, name, description,
+                  visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+           FROM rooms
+           WHERE UPPER(code) = $1
+           ORDER BY updated_at DESC
+           LIMIT 1;`,
+          [suppliedCode]
+        );
+        room = res.rows[0] ?? null;
+      }
+    } else {
+      return {
+        resultCode: 400,
+        message: 'Missing roomId or code',
+      };
+    }
+
+    if (!room) {
+      return {
+        resultCode: 404,
+        message: 'Room not found',
+      };
+    }
+
+    if (session.url && room.base_url !== session.url) {
+      return {
+        resultCode: 404,
+        message: 'Room not found',
+      };
+    }
+
+    if (room.closed_at !== null) {
+      return {
+        resultCode: 410,
+        message: 'Room is closed',
+      };
+    }
+
+    const codeMatches =
+      suppliedCode !== null &&
+      room.code !== null &&
+      room.code.toUpperCase() === suppliedCode;
+
+    let allowed =
+      room.visibility === 'public' ||
+      room.creator_user_id === session.user_id ||
+      codeMatches;
+
+    if (!allowed && room.visibility === 'friends') {
+      const friendCheck = await this.#config.db.query(
+        `SELECT 1 FROM user_friends
+         WHERE user_id = $1 AND friend_user_id = $2;`,
+        [room.creator_user_id, session.user_id]
+      );
+      allowed = friendCheck.rows.length > 0;
+    }
+
+    if (!allowed) {
+      // Existing active members may also rejoin.
+      const memberCheck = await this.#config.db.query(
+        `SELECT 1 FROM room_users
+         WHERE room_id = $1 AND user_id = $2 AND left_at IS NULL;`,
+        [room.id, session.user_id]
+      );
+      allowed = memberCheck.rows.length > 0;
+    }
+
+    if (!allowed) {
+      return {
+        resultCode: 403,
+        message: 'Forbidden: You do not have permission to join this room',
+      };
+    }
+
+    const userRes = await this.#config.db.query<{ alias: string }>(
+      `SELECT alias FROM users WHERE id = $1;`,
+      [session.user_id]
+    );
+    if (userRes.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+
+    await this.#config.db.query(
+      `INSERT INTO room_users (room_id, user_id, joined_at, left_at, alias)
+       VALUES ($1, $2, now(), NULL, $3)
+       ON CONFLICT (room_id, user_id) DO UPDATE
+       SET joined_at = now(), left_at = NULL, alias = EXCLUDED.alias;`,
+      [room.id, session.user_id, userRes.rows[0].alias]
+    );
+
+    const membersRes = await this.#config.db.query<RoomMember>(
+      `SELECT ru.room_id, ru.user_id, u.username, ru.alias, ru.joined_at, ru.left_at
+       FROM room_users ru
+       JOIN users u ON u.id = ru.user_id
+       WHERE ru.room_id = $1 AND ru.left_at IS NULL
+       ORDER BY ru.joined_at ASC;`,
+      [room.id]
+    );
+
+    let snapshot: RoomEventRecord | null = null;
+    let events: RoomEventRecord[] = [];
+    if (room.persistence_mode === 'persisted') {
+      const snapshotRes = await this.#config.db.query<RoomEventRecord>(
+        `SELECT id, room_id, user_id, event_type, event_data, event_timestamp, created_at
+         FROM room_events
+         WHERE room_id = $1 AND event_type = 'snapshot'
+         ORDER BY id DESC
+         LIMIT 1;`,
+        [room.id]
+      );
+      snapshot = snapshotRes.rows[0] ?? null;
+
+      const eventsRes = snapshot
+        ? await this.#config.db.query<RoomEventRecord>(
+            `SELECT id, room_id, user_id, event_type, event_data, event_timestamp, created_at
+             FROM room_events
+             WHERE room_id = $1 AND id > $2
+             ORDER BY id ASC;`,
+            [room.id, snapshot.id]
+          )
+        : await this.#config.db.query<RoomEventRecord>(
+            `SELECT id, room_id, user_id, event_type, event_data, event_timestamp, created_at
+             FROM room_events
+             WHERE room_id = $1
+             ORDER BY id ASC;`,
+            [room.id]
+          );
+      events = eventsRes.rows;
+    }
+
+    return {
+      resultCode: 200,
+      message: 'Joined room.',
+      data: {
+        room,
+        members: membersRes.rows,
+        snapshot,
+        events,
+      },
+    };
+  }
+
+  async leaveRoom(
+    session: Session,
+    roomId: number
+  ): Promise<RoomActionResult<null>> {
+    const roomRes = await this.#config.db.query<{
+      id: number;
+      base_url: string | null;
+    }>(`SELECT id, base_url FROM rooms WHERE id = $1;`, [roomId]);
+    if (
+      roomRes.rows.length === 0 ||
+      (session.url && roomRes.rows[0].base_url !== session.url)
+    ) {
+      return {
+        resultCode: 404,
+        message: 'Room not found',
+      };
+    }
+
+    const updateRes = await this.#config.db.query<{ user_id: number }>(
+      `UPDATE room_users
+       SET left_at = now()
+       WHERE room_id = $1 AND user_id = $2 AND left_at IS NULL
+       RETURNING user_id;`,
+      [roomId, session.user_id]
+    );
+    if (updateRes.affectedRows === 0) {
+      return {
+        resultCode: 404,
+        message: 'Not an active member of this room',
+      };
+    }
+
+    return {
+      resultCode: 200,
+      message: 'Left room.',
+    };
+  }
+
+  async updateRoom(
+    session: Session,
+    roomId: number,
+    input: UpdateRoomInput
+  ): Promise<RoomActionResult<RoomSummary>> {
+    const roomRes = await this.#config.db.query<RoomSummary>(
+      `SELECT id, code, creator_user_id, url, base_url, name, description,
+              visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+       FROM rooms
+       WHERE id = $1;`,
+      [roomId]
+    );
+    const room = roomRes.rows[0];
+    if (!room || (session.url && room.base_url !== session.url)) {
+      return {
+        resultCode: 404,
+        message: 'Room not found',
+      };
+    }
+    if (room.creator_user_id !== session.user_id) {
+      return {
+        resultCode: 403,
+        message: 'Forbidden: Only the room creator can modify this room',
+      };
+    }
+    if (room.closed_at !== null) {
+      return {
+        resultCode: 410,
+        message: 'Room is closed',
+      };
+    }
+
+    const nextName =
+      input.name !== undefined ? input.name.trim() : room.name;
+    if (nextName.length === 0 || nextName.length > 255) {
+      return {
+        resultCode: 400,
+        message: 'Invalid room name',
+      };
+    }
+
+    const nextVisibility = input.visibility ?? room.visibility;
+    if (!VALID_ROOM_VISIBILITIES.includes(nextVisibility)) {
+      return {
+        resultCode: 400,
+        message: 'Invalid room visibility',
+      };
+    }
+
+    const nextDescription =
+      input.description !== undefined ? input.description : room.description;
+
+    const updated = await this.#config.db.query<RoomSummary>(
+      `UPDATE rooms
+       SET name = $1, description = $2, visibility = $3, updated_at = now()
+       WHERE id = $4
+       RETURNING id, code, creator_user_id, url, base_url, name, description,
+                 visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
+      [nextName, nextDescription, nextVisibility, roomId]
+    );
+
+    return {
+      resultCode: 200,
+      message: 'Room updated.',
+      data: updated.rows[0],
+    };
+  }
+
+  async closeRoom(
+    session: Session,
+    roomId: number
+  ): Promise<RoomActionResult<RoomSummary>> {
+    const roomRes = await this.#config.db.query<RoomSummary>(
+      `SELECT id, code, creator_user_id, url, base_url, name, description,
+              visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+       FROM rooms
+       WHERE id = $1;`,
+      [roomId]
+    );
+    const room = roomRes.rows[0];
+    if (!room || (session.url && room.base_url !== session.url)) {
+      return {
+        resultCode: 404,
+        message: 'Room not found',
+      };
+    }
+    if (room.creator_user_id !== session.user_id) {
+      return {
+        resultCode: 403,
+        message: 'Forbidden: Only the room creator can close this room',
+      };
+    }
+
+    const closed = await this.#config.db.query<RoomSummary>(
+      `UPDATE rooms
+       SET closed_at = COALESCE(closed_at, now()), updated_at = now()
+       WHERE id = $1
+       RETURNING id, code, creator_user_id, url, base_url, name, description,
+                 visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
+      [roomId]
+    );
+    await this.#config.db.query(
+      `UPDATE room_users
+       SET left_at = now()
+       WHERE room_id = $1 AND left_at IS NULL;`,
+      [roomId]
+    );
+
+    return {
+      resultCode: 200,
+      message: 'Room closed.',
+      data: closed.rows[0],
+    };
+  }
+}

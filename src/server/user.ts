@@ -74,19 +74,6 @@ export type TokenExchangeResult = {
   data?: AuthTokenResponse;
 };
 
-export interface ScopedRoomSummary {
-  id: number;
-  code: string | null;
-  creator_user_id: number;
-  url: string;
-  base_url: string | null;
-  name: string;
-  description: string | null;
-  visibility: 'public' | 'friends' | 'private';
-  created_at: Date;
-  updated_at: Date;
-}
-
 export type AuthenticationHandlerConfig = {
   db: PGInterface;
   clock: ClockAPI;
@@ -930,27 +917,6 @@ Enjoy!`;
         serverTime: Number(authCode.server_time),
       },
     };
-  }
-
-  async listRoomsForSession(session: Session): Promise<ScopedRoomSummary[]> {
-    if (session.url) {
-      const result = await this.#config.db.query<ScopedRoomSummary>(
-        `SELECT id, code, creator_user_id, url, base_url, name, description, visibility, created_at, updated_at
-         FROM rooms
-         WHERE base_url = $1 AND (visibility = 'public' OR creator_user_id = $2)
-         ORDER BY updated_at DESC;`,
-        [session.url, session.user_id]
-      );
-      return result.rows;
-    }
-    const result = await this.#config.db.query<ScopedRoomSummary>(
-      `SELECT id, code, creator_user_id, url, base_url, name, description, visibility, created_at, updated_at
-       FROM rooms
-       WHERE visibility = 'public' OR creator_user_id = $1
-       ORDER BY updated_at DESC;`,
-      [session.user_id]
-    );
-    return result.rows;
   }
 
   async logoutSession(session: Session, id: number): Promise<boolean> {

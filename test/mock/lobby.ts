@@ -5,6 +5,7 @@ import type { PGInterface } from '../../src/server/types.ts';
 import { MockEnvironment } from "./environment.ts";
 import { MockTransport } from "./transport.ts";
 import { Server, type LimitsConfig } from '../../src/server/server.ts';
+import type { ApprovalLevel } from '../../src/common/types.ts';
 
 const clock = new MockClock({ autoAdvance: true });
 const lobbyDb = new MockDB({
@@ -22,6 +23,7 @@ export type LobbyServerOptions = {
   emailFrom?: string;
   keyEncryptionSecret?: string;
   allowedOrigins?: string[];
+  defaultBaseUrlApproval?: ApprovalLevel;
   limits?: Partial<LimitsConfig>;
 };
 
@@ -41,6 +43,7 @@ const createLobbyServer = (
       keyEncryptionSecret:
         options.keyEncryptionSecret || 'test-lobby-key-encryption-secret',
       safeNames: true,
+      defaultBaseUrlApproval: options.defaultBaseUrlApproval,
       db: lobbyDb,
       clock: environment.clock.api(),
       transport: transport,

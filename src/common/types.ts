@@ -2,11 +2,33 @@ export type KeyAlgorithm = 'ECDSA-P256';
 
 export type AuthScope = 'profile' | 'rooms' | 'rooms:read' | 'friends:read';
 
+export type ApprovalLevel = 'denied' | 'p2p_only' | 'persisted';
+export type PersistenceMode = 'p2p_only' | 'persisted';
+export type RoomVisibility = 'public' | 'friends' | 'private';
+export type RoomEventType = 'joined' | 'left' | 'snapshot' | 'action' | 'message';
+
 export const VALID_AUTH_SCOPES: readonly AuthScope[] = [
   'profile',
   'rooms',
   'rooms:read',
   'friends:read',
+];
+
+export const VALID_APPROVAL_LEVELS: readonly ApprovalLevel[] = [
+  'denied',
+  'p2p_only',
+  'persisted',
+];
+
+export const VALID_PERSISTENCE_MODES: readonly PersistenceMode[] = [
+  'p2p_only',
+  'persisted',
+];
+
+export const VALID_ROOM_VISIBILITIES: readonly RoomVisibility[] = [
+  'public',
+  'friends',
+  'private',
 ];
 
 export interface User {
@@ -71,4 +93,53 @@ export interface SignedEnvelope<T = unknown> {
   kid: string;
   payload: T;
   signature: string;
+}
+
+export interface FriendEntry {
+  user_id: number;
+  username: string;
+  alias: string;
+  created_at: Date;
+}
+
+export interface RoomSummary {
+  id: number;
+  code: string | null;
+  creator_user_id: number;
+  url: string;
+  base_url: string | null;
+  name: string;
+  description: string | null;
+  visibility: RoomVisibility;
+  persistence_mode: PersistenceMode;
+  broadcaster_epoch: number;
+  created_at: Date;
+  updated_at: Date;
+  closed_at: Date | null;
+}
+
+export interface RoomMember {
+  room_id: number;
+  user_id: number;
+  username: string;
+  alias: string;
+  joined_at: Date;
+  left_at: Date | null;
+}
+
+export interface RoomEventRecord {
+  id: string | number;
+  room_id: number;
+  user_id: number | null;
+  event_type: RoomEventType;
+  event_data: unknown;
+  event_timestamp: Date;
+  created_at: Date;
+}
+
+export interface RoomJoinResult {
+  room: RoomSummary;
+  members: RoomMember[];
+  snapshot: RoomEventRecord | null;
+  events: RoomEventRecord[];
 }

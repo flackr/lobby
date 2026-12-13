@@ -14,7 +14,14 @@ import {
   type RegistrationData,
   type VerificationData,
 } from './user.ts';
-import type { KeyAlgorithm } from '../common/types.ts';
+import { FriendsHandler } from './friends.ts';
+import { RoomsHandler } from './rooms.ts';
+import type {
+  ApprovalLevel,
+  KeyAlgorithm,
+  PersistenceMode,
+  RoomVisibility,
+} from '../common/types.ts';
 
 // Default backlog size for http server listen calls.
 const BACKLOG = 511;
@@ -67,6 +74,7 @@ interface ServerConfig {
   keyEncryptionSecret: string;
   crypto: Crypto;
   safeNames: boolean;
+  defaultBaseUrlApproval: ApprovalLevel;
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
   allowedOrigins?: string[];
@@ -87,6 +95,7 @@ const defaultConfig: Partial<ServerConfig> = {
   clock: defaultClockAPI,
   crypto: globalThis.crypto,
   safeNames: false,
+  defaultBaseUrlApproval: 'p2p_only',
   limits: {
     authCodeMinutes: 5,
     verificationCodeMinutes: 30,
@@ -136,6 +145,8 @@ export class Server {
   #server: ServerInterface;
   #serve: serveStatic.RequestHandler<http.ServerResponse<http.IncomingMessage>>;
   #authHandler: AuthenticationHandler;
+  #friendsHandler: FriendsHandler;
+  #roomsHandler: RoomsHandler;
 
   constructor(config: Partial<ServerConfig>) {
     for (const key of requiredConfig) {
@@ -162,6 +173,15 @@ export class Server {
       keyEncryptionSecret: this.#config.keyEncryptionSecret,
       crypto: this.#config.crypto,
     });
+    this.#friendsHandler = new FriendsHandler(this.#config.db);
+    this.#roomsHandler = new RoomsHandler({
+      db: this.#config.db,
+      defaultBaseUrlApproval: this.#config.defaultBaseUrlApproval,
+    });
+  }
+
+  get rooms(): RoomsHandler {
+    return this.#roomsHandler;
   }
 
   listen(): Promise<ServerAddress> {
@@ -235,7 +255,7 @@ export class Server {
 
   #corsHeaders(req: http.IncomingMessage): { [key: string]: number | string } {
     const headers: { [key: string]: number | string } = {
-      'Access-Control-Allow-Methods': 'OPTIONS, POST, GET',
+      'Access-Control-Allow-Methods': 'OPTIONS, POST, GET, DELETE, PATCH',
       'Access-Control-Allow-Headers': 'Authorization, Content-Type',
       'Access-Control-Max-Age': 2592000, // 30 days
     };
@@ -259,7 +279,7 @@ export class Server {
       res.end();
       return;
     }
-    if (!['POST', 'GET'].includes(req.method)) {
+    if (!['POST', 'GET', 'DELETE', 'PATCH'].includes(req.method)) {
       res.writeHead(405, { ...headers, 'Content-Type': 'text/plain' });
       res.end(`${req.method} is not allowed for the request.`);
       return;
@@ -524,18 +544,146 @@ export class Server {
         });
         res.end(JSON.stringify(userInfo));
         return;
+      } else if (req.url == '/api/friends' && req.method == 'GET') {
+        if (!hasScope(session, 'friends:read')) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({ message: 'Forbidden: Missing friends:read scope' })
+          );
+          return;
+        }
+        const friends = await this.#friendsHandler.listFriends(session);
+        res.writeHead(200, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ friends }));
+        return;
+      } else if (req.url == '/api/friends' && req.method == 'POST') {
+        if (!isFirstPartySession(session)) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              message: 'Forbidden: First-party session required',
+            })
+          );
+          return;
+        }
+        let body: Record<string, string>;
+        try {
+          body = await this.#parseBody(req);
+        } catch (err) {
+          console.error(err);
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
+          res.end(String(err));
+          return;
+        }
+        const rawUserId = body.userId || body.user_id;
+        const parsedUserId =
+          rawUserId !== undefined && /^\d+$/.test(rawUserId)
+            ? parseInt(rawUserId, 10)
+            : undefined;
+        const result = await this.#friendsHandler.addFriend(session, {
+          userId: parsedUserId,
+          username: body.username,
+        });
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify(
+            result.friend
+              ? { message: result.message, friend: result.friend }
+              : { message: result.message }
+          )
+        );
+        return;
       } else if (req.url == '/api/rooms' && req.method == 'GET') {
         if (!hasScope(session, 'rooms:read')) {
           res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ message: 'Forbidden: Missing rooms scope' }));
           return;
         }
-        const rooms = await this.#authHandler.listRoomsForSession(session);
+        const rooms = await this.#roomsHandler.listRooms(session);
         res.writeHead(200, {
           ...headers,
           'Content-Type': 'application/json',
         });
         res.end(JSON.stringify({ rooms }));
+        return;
+      } else if (req.url == '/api/rooms' && req.method == 'POST') {
+        if (!hasScope(session, 'rooms')) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden: Missing rooms scope' }));
+          return;
+        }
+        let body: Record<string, string>;
+        try {
+          body = await this.#parseBody(req);
+        } catch (err) {
+          console.error(err);
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
+          res.end(String(err));
+          return;
+        }
+        const result = await this.#roomsHandler.createRoom(session, {
+          name: body.name || '',
+          description: body.description ?? null,
+          visibility: (body.visibility as RoomVisibility) || undefined,
+          persistenceMode:
+            ((body.persistence_mode || body.persistenceMode) as PersistenceMode) ||
+            undefined,
+          url: body.url || null,
+          baseUrl: body.base_url || body.baseUrl || null,
+          code: body.code || null,
+        });
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify(
+            result.data
+              ? { message: result.message, room: result.data }
+              : { message: result.message }
+          )
+        );
+        return;
+      } else if (req.url == '/api/rooms/join-by-code' && req.method == 'POST') {
+        if (!hasScope(session, 'rooms')) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden: Missing rooms scope' }));
+          return;
+        }
+        let body: Record<string, string>;
+        try {
+          body = await this.#parseBody(req);
+        } catch (err) {
+          console.error(err);
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
+          res.end(String(err));
+          return;
+        }
+        const result = await this.#roomsHandler.joinRoom(session, {
+          code: body.code || '',
+        });
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify(result.data ? result.data : { message: result.message })
+        );
         return;
       } else if (req.url == '/api/keys/revoke' && req.method == 'POST') {
         if (!isFirstPartySession(session)) {
@@ -564,6 +712,105 @@ export class Server {
         });
         res.end(JSON.stringify({ result: revoked ? 'ok' : 'not_found' }));
         return;
+      } else if (req.method == 'DELETE') {
+        const friendMatch = req.url.match(/^\/api\/friends\/(\d+)$/);
+        if (friendMatch) {
+          if (!isFirstPartySession(session)) {
+            res.writeHead(403, {
+              ...headers,
+              'Content-Type': 'application/json',
+            });
+            res.end(
+              JSON.stringify({
+                message: 'Forbidden: First-party session required',
+              })
+            );
+            return;
+          }
+          const friendId = parseInt(friendMatch[1], 10);
+          const removed = await this.#friendsHandler.removeFriend(
+            session,
+            friendId
+          );
+          res.writeHead(removed ? 200 : 404, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ result: removed ? 'ok' : 'not_found' }));
+          return;
+        }
+        const closeRoomMatch = req.url.match(/^\/api\/rooms\/(\d+)$/);
+        if (closeRoomMatch) {
+          if (!hasScope(session, 'rooms')) {
+            res.writeHead(403, {
+              ...headers,
+              'Content-Type': 'application/json',
+            });
+            res.end(
+              JSON.stringify({ message: 'Forbidden: Missing rooms scope' })
+            );
+            return;
+          }
+          const roomId = parseInt(closeRoomMatch[1], 10);
+          const result = await this.#roomsHandler.closeRoom(session, roomId);
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify(
+              result.data
+                ? { message: result.message, room: result.data }
+                : { message: result.message }
+            )
+          );
+          return;
+        }
+      } else if (req.method == 'PATCH') {
+        const updateRoomMatch = req.url.match(/^\/api\/rooms\/(\d+)$/);
+        if (updateRoomMatch) {
+          if (!hasScope(session, 'rooms')) {
+            res.writeHead(403, {
+              ...headers,
+              'Content-Type': 'application/json',
+            });
+            res.end(
+              JSON.stringify({ message: 'Forbidden: Missing rooms scope' })
+            );
+            return;
+          }
+          let body: Record<string, string>;
+          try {
+            body = await this.#parseBody(req);
+          } catch (err) {
+            console.error(err);
+            res.writeHead(err.httpCode || 400, {
+              ...headers,
+              'Content-Type': 'text/plain',
+            });
+            res.end(String(err));
+            return;
+          }
+          const roomId = parseInt(updateRoomMatch[1], 10);
+          const result = await this.#roomsHandler.updateRoom(session, roomId, {
+            name: body.name !== undefined ? body.name : undefined,
+            description:
+              body.description !== undefined ? body.description : undefined,
+            visibility: (body.visibility as RoomVisibility) || undefined,
+          });
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify(
+              result.data
+                ? { message: result.message, room: result.data }
+                : { message: result.message }
+            )
+          );
+          return;
+        }
       } else if (req.method == 'GET') {
         const userKeysMatch = req.url.match(/^\/api\/users\/(\d+)\/keys$/);
         if (userKeysMatch) {
@@ -574,6 +821,69 @@ export class Server {
             'Content-Type': 'application/json',
           });
           res.end(JSON.stringify({ userId: targetUserId, keys }));
+          return;
+        }
+      }
+      if (req.method == 'POST') {
+        const joinRoomMatch = req.url.match(/^\/api\/rooms\/(\d+)\/join$/);
+        if (joinRoomMatch) {
+          if (!hasScope(session, 'rooms')) {
+            res.writeHead(403, {
+              ...headers,
+              'Content-Type': 'application/json',
+            });
+            res.end(
+              JSON.stringify({ message: 'Forbidden: Missing rooms scope' })
+            );
+            return;
+          }
+          let body: Record<string, string> = {};
+          try {
+            body = await this.#parseBody(req);
+          } catch (err) {
+            console.error(err);
+            res.writeHead(err.httpCode || 400, {
+              ...headers,
+              'Content-Type': 'text/plain',
+            });
+            res.end(String(err));
+            return;
+          }
+          const roomId = parseInt(joinRoomMatch[1], 10);
+          const result = await this.#roomsHandler.joinRoom(session, {
+            roomId,
+            code: body.code || null,
+          });
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify(
+              result.data ? result.data : { message: result.message }
+            )
+          );
+          return;
+        }
+        const leaveRoomMatch = req.url.match(/^\/api\/rooms\/(\d+)\/leave$/);
+        if (leaveRoomMatch) {
+          if (!hasScope(session, 'rooms')) {
+            res.writeHead(403, {
+              ...headers,
+              'Content-Type': 'application/json',
+            });
+            res.end(
+              JSON.stringify({ message: 'Forbidden: Missing rooms scope' })
+            );
+            return;
+          }
+          const roomId = parseInt(leaveRoomMatch[1], 10);
+          const result = await this.#roomsHandler.leaveRoom(session, roomId);
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: result.message }));
           return;
         }
       }

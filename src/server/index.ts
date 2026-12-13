@@ -3,6 +3,10 @@ import nodemailer from 'nodemailer';
 import 'dotenv/config';
 
 import { Server } from './server.ts';
+import {
+  VALID_APPROVAL_LEVELS,
+  type ApprovalLevel,
+} from '../common/types.ts';
 const { Pool } = pg;
 
 const dbConfig = {
@@ -36,6 +40,14 @@ async function run() {
   const pool = new Pool(dbConfig);
   //await pool.connect();
   console.log('Connected to PostgreSQL database.');
+  const envApproval = process.env.DEFAULT_BASE_URL_APPROVAL as
+    | ApprovalLevel
+    | undefined;
+  const defaultBaseUrlApproval =
+    envApproval && VALID_APPROVAL_LEVELS.includes(envApproval)
+      ? envApproval
+      : undefined;
+
   const server = new Server({
     port: parseInt(process.env.PORT),
     emailFrom: process.env.EMAIL_FROM,
@@ -43,6 +55,7 @@ async function run() {
     db: pool,
     transport: transport,
     safeNames: process.env.SAFE_NAMES == 'yes',
+    defaultBaseUrlApproval,
     allowedOrigins: process.env.ALLOWED_ORIGINS
       ? process.env.ALLOWED_ORIGINS.split(',')
           .map((origin) => origin.trim())

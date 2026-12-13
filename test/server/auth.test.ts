@@ -3,8 +3,11 @@ import { describe, expect, test } from '@jest/globals';
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { bytesToBase64Url, generateUserKeyPair } from '../../src/common/crypto.ts';
-import type { AuthTokenResponse, UserInfo } from '../../src/common/types.ts';
-import type { ScopedRoomSummary } from '../../src/server/user.ts';
+import type {
+  AuthTokenResponse,
+  RoomSummary,
+  UserInfo,
+} from '../../src/common/types.ts';
 
 async function computePkceChallenge(verifier: string): Promise<string> {
   const digest = await globalThis.crypto.subtle.digest(
@@ -258,8 +261,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
       headers: { Authorization: `Bearer ${tokenA.token}` },
     });
     expect(resp.status).toBe(200);
-    const roomsA = ((await resp.json()) as { rooms: ScopedRoomSummary[] })
-      .rooms;
+    const roomsA = ((await resp.json()) as { rooms: RoomSummary[] }).rooms;
     expect(roomsA.map((r) => r.name)).toEqual(['Game A Match']);
 
     // Game B token sees ONLY Game B's rooms (and lacks `profile` scope).
@@ -267,8 +269,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
       headers: { Authorization: `Bearer ${tokenB.token}` },
     });
     expect(resp.status).toBe(200);
-    const roomsB = ((await resp.json()) as { rooms: ScopedRoomSummary[] })
-      .rooms;
+    const roomsB = ((await resp.json()) as { rooms: RoomSummary[] }).rooms;
     expect(roomsB.map((r) => r.name)).toEqual(['Game B Match']);
 
     resp = await gameBClient.fetch(`${address}/api/userinfo`, {

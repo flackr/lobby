@@ -1,4 +1,4 @@
-import type { Session, UserInfo } from '../common/types.ts';
+import type { FriendEntry, Session, UserInfo } from '../common/types.ts';
 import { generateUserKeyPair } from '../common/crypto.ts';
 
 interface PendingAuthRequest {
@@ -236,6 +236,7 @@ function hashChangeHandler() {
       break;
     case 'friends':
       showView('friends-screen');
+      void loadAndRenderFriends();
       break;
     case 'authorize':
       showView('authorize-screen');
@@ -424,27 +425,34 @@ function initializeUI() {
     deliverAuthResult(req, params);
   });
 
-  // Friends list (wired to server API in Phase 3)
+  // Friends list
   document
     .querySelector('.add-friend-container button')
     ?.addEventListener('click', (event) => {
       event.preventDefault();
-      addFriend();
+      void addFriend();
     });
-  renderFriends();
 }
 
 document.addEventListener('DOMContentLoaded', () => {
   initializeUI();
 });
 
-// --- Friend List State and Logic (placeholder until Phase 3) ---
-let friends = [
-  { id: 1, name: 'Alice Johnson' },
-  { id: 2, name: 'Bob Smith' },
-  { id: 3, name: 'Charlie Brown' },
-];
-let nextFriendId = 4;
+// --- Friend List State and Logic ---
+let friends: FriendEntry[] = [];
+
+async function loadAndRenderFriends() {
+  const response = await fetch('/api/friends');
+  if (!response.ok) {
+    if (response.status === 401) {
+      window.location.hash = '#login';
+    }
+    return;
+  }
+  const data = (await response.json()) as { friends: FriendEntry[] };
+  friends = data.friends;
+  renderFriends();
+}
 
 function renderFriends() {
   const listElement = document.getElementById('friends-list');
@@ -461,33 +469,45 @@ function renderFriends() {
   friends.forEach((friend) => {
     const listItem = document.createElement('li');
     listItem.className = 'friend-item';
-    listItem.innerHTML = `
-      <span class="friend-name">${friend.name}</span>
-      <button class="remove-friend-btn">
-        Remove
-      </button>
-    `;
-    listItem
-      .querySelector('.remove-friend-btn')
-      ?.addEventListener('click', () => {
-        removeFriend(friend.id);
-      });
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'friend-name';
+    nameSpan.textContent = `${friend.alias} (@${friend.username})`;
+    const removeBtn = document.createElement('button');
+    removeBtn.className = 'remove-friend-btn';
+    removeBtn.textContent = 'Remove';
+    removeBtn.addEventListener('click', () => {
+      void removeFriend(friend.user_id);
+    });
+    listItem.appendChild(nameSpan);
+    listItem.appendChild(removeBtn);
     listElement.appendChild(listItem);
   });
 }
 
-function addFriend() {
+async function addFriend() {
   const input = document.getElementById('new-friend-name') as HTMLInputElement;
-  const name = input.value.trim();
+  const value = input.value.trim();
+  if (!value) return;
 
-  if (name) {
-    friends.push({ id: nextFriendId++, name: name });
+  const payload = /^\d+$/.test(value)
+    ? { userId: value }
+    : { username: value };
+  const response = await fetch('/api/friends', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (response.ok) {
     input.value = '';
-    renderFriends();
+    await loadAndRenderFriends();
   }
 }
 
-function removeFriend(id: number) {
-  friends = friends.filter((friend) => friend.id !== id);
-  renderFriends();
+async function removeFriend(userId: number) {
+  const response = await fetch(`/api/friends/${userId}`, {
+    method: 'DELETE',
+  });
+  if (response.ok) {
+    await loadAndRenderFriends();
+  }
 }

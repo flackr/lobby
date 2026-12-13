@@ -185,12 +185,56 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 4,
+    description:
+      'Add user_friends, base_url_policies, and room persistence/epoch columns',
+    up: async (client: PGInterface) => {
+      await client.query(`
+        CREATE TABLE user_friends (
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            friend_user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+            PRIMARY KEY (user_id, friend_user_id),
+            CHECK (user_id <> friend_user_id)
+        );
+      `);
+      await client.query(
+        `CREATE INDEX idx_user_friends_friend_user_id ON user_friends (friend_user_id);`
+      );
+      await client.query(
+        `CREATE TYPE APPROVAL_LEVEL AS ENUM('denied', 'p2p_only', 'persisted');`
+      );
+      await client.query(`
+        CREATE TABLE base_url_policies (
+            base_url TEXT PRIMARY KEY,
+            approval_level APPROVAL_LEVEL NOT NULL,
+            notes TEXT NULL,
+            updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now()
+        );
+      `);
+      await client.query(
+        `CREATE TYPE PERSISTENCE_MODE AS ENUM('p2p_only', 'persisted');`
+      );
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN persistence_mode PERSISTENCE_MODE NOT NULL DEFAULT 'p2p_only';`
+      );
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN broadcaster_epoch INTEGER NOT NULL DEFAULT 0;`
+      );
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN closed_at TIMESTAMP WITH TIME ZONE NULL;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {
   const sqlTables = [
     'verification_emails',
     'safe_names',
+    'user_friends',
+    'base_url_policies',
     'auth_codes',
     'user_keys',
     'users',
@@ -201,7 +245,12 @@ export async function cleanupDatabase(client: PGInterface) {
     'database_migrations',
     'daily_statistics',
   ];
-  const sqlTypes = ['VISIBILITY', 'EVENT_TYPE'];
+  const sqlTypes = [
+    'VISIBILITY',
+    'EVENT_TYPE',
+    'APPROVAL_LEVEL',
+    'PERSISTENCE_MODE',
+  ];
   const sqlCommands = [
     ...sqlTables.map(
       (tableName) => `DROP TABLE IF EXISTS "${tableName}" CASCADE ;`
