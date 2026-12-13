@@ -58,12 +58,25 @@ export type ClockAPI = {
 
 export const defaultClockAPI: ClockAPI = {
   performance: {
-    now: performance.now,
+    now: () => globalThis.performance.now(),
   },
-  setTimeout: global.setTimeout,
-  clearTimeout: global.clearTimeout,
-  setInterval: global.setInterval,
-  clearInterval: global.clearInterval,
-  requestAnimationFrame: global.requestAnimationFrame || global.setTimeout,
-  cancelAnimationFrame: global.cancelAnimationFrame || global.clearTimeout,
-}
+  setTimeout: (callback: () => void, delay: number) =>
+    globalThis.setTimeout(callback, delay) as unknown as number,
+  clearTimeout: (id: number) =>
+    globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
+  setInterval: (callback: () => void, interval: number) =>
+    globalThis.setInterval(callback, interval) as unknown as number,
+  clearInterval: (id: number) =>
+    globalThis.clearInterval(id as unknown as ReturnType<typeof setInterval>),
+  requestAnimationFrame: (callback: (time: number) => void) =>
+    typeof globalThis.requestAnimationFrame === 'function'
+      ? globalThis.requestAnimationFrame(callback)
+      : (globalThis.setTimeout(
+          () => callback(globalThis.performance.now()),
+          16
+        ) as unknown as number),
+  cancelAnimationFrame: (id: number) =>
+    typeof globalThis.cancelAnimationFrame === 'function'
+      ? globalThis.cancelAnimationFrame(id)
+      : globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
+};

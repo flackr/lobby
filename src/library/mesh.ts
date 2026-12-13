@@ -151,6 +151,8 @@ export class PeerMesh {
   #config: PeerMeshConfig;
   #directory: Map<string, PeerDirectoryEntry> = new Map();
   #peers: Map<string, PeerConnectionRecord> = new Map();
+  #pendingOffers: Map<string, RTCSessionDescriptionInit> = new Map();
+  #pendingEarlyIce: Map<string, RTCIceCandidateInit[]> = new Map();
   #messageListeners: Set<MeshMessageListener> = new Set();
   #peerReadyListeners: Set<MeshPeerListener> = new Set();
   #peerLeftListeners: Set<MeshPeerLeftListener> = new Set();
@@ -264,8 +266,19 @@ export class PeerMesh {
       if (!entry) continue;
       const isOfferer = this.#config.localClientId < entry.clientId;
       const record = this.#createPeerRecord(entry);
+      const earlyIce = this.#pendingEarlyIce.get(clientId);
+      if (earlyIce) {
+        this.#pendingEarlyIce.delete(clientId);
+        record.pendingIceCandidates.push(...earlyIce);
+      }
       if (isOfferer) {
         void this.#initiateOffer(record);
+      } else {
+        const pendingOffer = this.#pendingOffers.get(clientId);
+        if (pendingOffer) {
+          this.#pendingOffers.delete(clientId);
+          void this.#acceptOffer(record, pendingOffer);
+        }
       }
     }
   }
@@ -318,6 +331,8 @@ export class PeerMesh {
 
   removePeer(clientId: string): void {
     this.#directory.delete(clientId);
+    this.#pendingOffers.delete(clientId);
+    this.#pendingEarlyIce.delete(clientId);
     const record = this.#peers.get(clientId);
     if (record) {
       this.#peers.delete(clientId);
@@ -343,11 +358,20 @@ export class PeerMesh {
       return;
     }
     if (!this.#getDesiredNeighbors().has(fromClientId)) {
+      if (type === 'signal.offer') {
+        this.#pendingOffers.set(
+          fromClientId,
+          data as RTCSessionDescriptionInit
+        );
+      } else if (type === 'signal.ice') {
+        const list = this.#pendingEarlyIce.get(fromClientId) || [];
+        list.push(data as RTCIceCandidateInit);
+        this.#pendingEarlyIce.set(fromClientId, list);
+      }
       return;
     }
     let record = this.#peers.get(fromClientId);
     if (!record) {
-      // If an offer arrives slightly before peer directory reconciliation catches up.
       const entry = this.#directory.get(fromClientId);
       if (!entry) return;
       record = this.#createPeerRecord(entry);
@@ -357,11 +381,7 @@ export class PeerMesh {
     }
 
     if (type === 'signal.offer') {
-      await record.pc.setRemoteDescription(data as RTCSessionDescriptionInit);
-      await this.#flushPendingIce(record);
-      const answer = await record.pc.createAnswer();
-      await record.pc.setLocalDescription(answer);
-      this.#config.sendSignal('signal.answer', fromClientId, answer);
+      await this.#acceptOffer(record, data as RTCSessionDescriptionInit);
       return;
     }
 
@@ -379,6 +399,18 @@ export class PeerMesh {
         record.pendingIceCandidates.push(candidate);
       }
     }
+  }
+
+  async #acceptOffer(
+    record: PeerConnectionRecord,
+    offer: RTCSessionDescriptionInit
+  ): Promise<void> {
+    if (record.closed) return;
+    await record.pc.setRemoteDescription(offer);
+    await this.#flushPendingIce(record);
+    const answer = await record.pc.createAnswer();
+    await record.pc.setLocalDescription(answer);
+    this.#config.sendSignal('signal.answer', record.entry.clientId, answer);
   }
 
   handleRelayMessage(
