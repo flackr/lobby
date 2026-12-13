@@ -137,12 +137,33 @@ export const migrations: Migration[] = [
       }
     },
   },
+  {
+    version: 2,
+    description: 'Add user_keys table for Web Crypto identities',
+    up: async (client: PGInterface) => {
+      await client.query(`
+        CREATE TABLE user_keys (
+            kid TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            algorithm VARCHAR(32) NOT NULL,
+            public_key_jwk JSONB NOT NULL,
+            encrypted_private_key TEXT NOT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+            revoked_at TIMESTAMP WITH TIME ZONE NULL
+        );
+      `);
+      await client.query(
+        `CREATE INDEX idx_user_keys_user_id ON user_keys (user_id, created_at DESC);`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {
   const sqlTables = [
     'verification_emails',
     'safe_names',
+    'user_keys',
     'users',
     'sessions',
     'rooms',

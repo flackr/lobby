@@ -39,6 +39,7 @@ async function run() {
   const server = new Server({
     port: parseInt(process.env.PORT),
     emailFrom: process.env.EMAIL_FROM,
+    keyEncryptionSecret: process.env.KEY_ENCRYPTION_SECRET,
     db: pool,
     transport: transport,
     safeNames: process.env.SAFE_NAMES == 'yes',

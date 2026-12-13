@@ -3,7 +3,18 @@ import { describe, expect, test } from '@jest/globals';
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import type { RegistrationData } from '../../src/server/user.ts';
-import type { UserInfo } from '../../src/common/types.ts';
+import type {
+  UserInfo,
+  UserKeyBundle,
+  UserPublicKey,
+} from '../../src/common/types.ts';
+import {
+  generateUserKeyPair,
+  importPrivateKey,
+  importPublicKey,
+  signEnvelope,
+  verifyEnvelope,
+} from '../../src/common/crypto.ts';
 
 describe('user management', () => {
   const tryCreate = async (
@@ -11,17 +22,27 @@ describe('user management', () => {
     address: string,
     fields: Partial<RegistrationData>
   ) => {
+    const generatedKeys =
+      fields.publicKeyJwk === undefined && fields.privateKeyJwk === undefined
+        ? await generateUserKeyPair()
+        : null;
     const data: RegistrationData = {
       username: 'user',
       password: 'supersecret',
       alias: 'Bob',
       email: null,
+      algorithm: generatedKeys?.algorithm,
+      publicKeyJwk: generatedKeys ? generatedKeys.publicKeyJwk : null,
+      privateKeyJwk: generatedKeys ? generatedKeys.privateKeyJwk : null,
       ...fields,
     };
     const formData = new FormData();
-    for (const entry of Object.entries(data)) {
-      if (entry[1] !== null) {
-        formData.set(entry[0], entry[1] as string);
+    for (const [key, value] of Object.entries(data)) {
+      if (value !== null && value !== undefined) {
+        formData.set(
+          key,
+          typeof value === 'string' ? value : JSON.stringify(value)
+        );
       }
     }
     const response = await client.fetch(`${address}/api/register`, {
@@ -433,6 +454,174 @@ describe('user management', () => {
         })
       ).status
     ).toBe(200);
+    await server.close();
+  });
+
+  test('Syncs client-generated Web Crypto keys across devices and isolates private keys', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const deviceA = world.createClient();
+    const deviceB = world.createClient();
+    const peerClient = world.createClient();
+
+    // Device A generates a key pair locally and submits it during registration.
+    const clientKeys = await generateUserKeyPair();
+    let response = await tryCreate(deviceA, address, {
+      username: 'crypto-user-1',
+      password: 'supersecret',
+      alias: 'Alice',
+      publicKeyJwk: clientKeys.publicKeyJwk,
+      privateKeyJwk: clientKeys.privateKeyJwk,
+    });
+    expect(response.status).toBe(200);
+    const registerBody = (await response.json()) as {
+      message: string;
+      key: UserKeyBundle;
+    };
+    expect(registerBody.key.kid).toBeTruthy();
+    expect(registerBody.key.publicKeyJwk.x).toBe(clientKeys.publicKeyJwk.x);
+    expect(registerBody.key.privateKeyJwk).toEqual(clientKeys.privateKeyJwk);
+
+    // Fetch userId for crypto-user-1.
+    response = await deviceA.fetch(`${address}/api/userinfo`);
+    expect(response.status).toBe(200);
+    const userInfoA = (await response.json()) as UserInfo;
+    expect(userInfoA.activeKey).toEqual(registerBody.key);
+    const userIdA = userInfoA.user.id;
+
+    // Device B logs into the same account and receives the exact same key bundle.
+    response = await tryLogin(
+      deviceB,
+      address,
+      'crypto-user-1',
+      'supersecret'
+    );
+    expect(response.status).toBe(200);
+    const loginBody = (await response.json()) as {
+      message: string;
+      key: UserKeyBundle;
+    };
+    expect(loginBody.key).toEqual(registerBody.key);
+
+    // Register a separate peer user who fetches user A's public keys.
+    response = await tryCreate(peerClient, address, {
+      username: 'crypto-peer-2',
+      password: 'supersecret',
+      alias: 'Bob',
+    });
+    expect(response.status).toBe(200);
+
+    response = await peerClient.fetch(`${address}/api/users/${userIdA}/keys`);
+    expect(response.status).toBe(200);
+    const publicKeysBody = (await response.json()) as {
+      userId: number;
+      keys: (UserPublicKey & Record<string, unknown>)[];
+    };
+    expect(publicKeysBody.userId).toBe(userIdA);
+    expect(publicKeysBody.keys.length).toBe(1);
+    const fetchedPubKey = publicKeysBody.keys[0];
+    expect(fetchedPubKey.kid).toBe(registerBody.key.kid);
+    expect(fetchedPubKey.revoked_at).toBeNull();
+    // Private key material must NEVER be exposed to other users.
+    expect(fetchedPubKey.encrypted_private_key).toBeUndefined();
+    expect(fetchedPubKey.privateKeyJwk).toBeUndefined();
+    expect(fetchedPubKey.public_key_jwk.d).toBeUndefined();
+
+    // Device B signs an action using the synced private key; peer verifies with public key.
+    const privB = await importPrivateKey(loginBody.key.privateKeyJwk);
+    const pubFromServer = await importPublicKey(fetchedPubKey.public_key_jwk);
+    const signed = await signEnvelope(
+      userIdA,
+      loginBody.key.kid,
+      { move: 'e2e4' },
+      privB
+    );
+    expect(await verifyEnvelope(signed, pubFromServer, userIdA)).toBe(true);
+    // Tampering fails verification.
+    expect(
+      await verifyEnvelope(
+        { ...signed, payload: { move: 'e2e5' } },
+        pubFromServer,
+        userIdA
+      )
+    ).toBe(false);
+
+    // Another user cannot revoke user A's key.
+    const revokeForm = new FormData();
+    revokeForm.set('kid', registerBody.key.kid);
+    response = await peerClient.fetch(`${address}/api/keys/revoke`, {
+      method: 'POST',
+      body: revokeForm,
+    });
+    expect(response.status).toBe(404);
+
+    // User A revokes their own key -> revoked_at is set and activeKey becomes null.
+    response = await deviceA.fetch(`${address}/api/keys/revoke`, {
+      method: 'POST',
+      body: revokeForm,
+    });
+    expect(response.status).toBe(200);
+
+    response = await peerClient.fetch(`${address}/api/users/${userIdA}/keys`);
+    const afterRevoke = (await response.json()) as {
+      userId: number;
+      keys: UserPublicKey[];
+    };
+    expect(afterRevoke.keys[0].revoked_at).not.toBeNull();
+
+    response = await deviceA.fetch(`${address}/api/userinfo`);
+    const userInfoAfterRevoke = (await response.json()) as UserInfo;
+    expect(userInfoAfterRevoke.activeKey).toBeNull();
+
+    await server.close();
+  });
+
+  test('Rejects registration with missing, malformed, or mismatched key pairs', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const client = world.createClient();
+    const pairA = await generateUserKeyPair();
+    const pairB = await generateUserKeyPair();
+
+    // Missing keys.
+    expect(
+      (
+        await tryCreate(client, address, {
+          username: 'bad-keys-1',
+          publicKeyJwk: null,
+          privateKeyJwk: null,
+        })
+      ).status
+    ).toBe(400);
+
+    // Mismatched public and private keys.
+    expect(
+      (
+        await tryCreate(client, address, {
+          username: 'bad-keys-2',
+          publicKeyJwk: pairA.publicKeyJwk,
+          privateKeyJwk: pairB.privateKeyJwk,
+        })
+      ).status
+    ).toBe(400);
+
+    // Private key passed as public key (`d` present in publicKeyJwk).
+    expect(
+      (
+        await tryCreate(client, address, {
+          username: 'bad-keys-3',
+          publicKeyJwk: pairA.privateKeyJwk,
+          privateKeyJwk: pairA.privateKeyJwk,
+        })
+      ).status
+    ).toBe(400);
+
     await server.close();
   });
 });

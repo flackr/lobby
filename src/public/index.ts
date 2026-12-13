@@ -1,4 +1,5 @@
-import type { UserInfo } from "../common/types.ts";
+import type { UserInfo } from '../common/types.ts';
+import { generateUserKeyPair } from '../common/crypto.ts';
 
 /**
  * Hides all screens and shows only the specified one.
@@ -70,9 +71,14 @@ function initializeUI() {
     messageElement.textContent = '';
     messageElement.classList.remove('error');
     registerForm.classList.add('loading');
+    const keyPair = await generateUserKeyPair();
+    const formData = new FormData(registerForm);
+    formData.set('algorithm', keyPair.algorithm);
+    formData.set('publicKeyJwk', JSON.stringify(keyPair.publicKeyJwk));
+    formData.set('privateKeyJwk', JSON.stringify(keyPair.privateKeyJwk));
     let response = await fetch('/api/register', {
       method: 'POST',
-      body: new FormData(registerForm)
+      body: formData
     });
 
     if (response.ok) {
@@ -92,6 +98,25 @@ function initializeUI() {
 
     // window.location.hash = '#profile';
   });
+
+  const guestForm = document.querySelector('#guest-form') as HTMLFormElement | null;
+  if (guestForm) {
+    guestForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const keyPair = await generateUserKeyPair();
+      const formData = new FormData(guestForm);
+      formData.set('algorithm', keyPair.algorithm);
+      formData.set('publicKeyJwk', JSON.stringify(keyPair.publicKeyJwk));
+      formData.set('privateKeyJwk', JSON.stringify(keyPair.privateKeyJwk));
+      const response = await fetch('/api/register', {
+        method: 'POST',
+        body: formData,
+      });
+      if (response.ok) {
+        window.location.hash = '#profile';
+      }
+    });
+  }
   document.querySelector('#show-profile').addEventListener('click', (event) => {
     event.preventDefault();
     window.location.hash = '#profile';

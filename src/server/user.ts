@@ -3,24 +3,41 @@ import type { ClockAPI } from '../common/interfaces.ts';
 import type { PGInterface } from './types.ts';
 import type { TransportInterface, LimitsConfig } from './server.ts';
 import { randomBytes } from 'crypto';
-import type { UserInfo, User, Session } from '../common/types.ts';
+import type {
+  KeyAlgorithm,
+  UserInfo,
+  User,
+  Session,
+  UserKeyBundle,
+  UserPublicKey,
+} from '../common/types.ts';
 import type { VerificationEmail } from './db.ts';
+import {
+  DEFAULT_KEY_ALGORITHM,
+  sanitizePublicJwk,
+  validateKeyPairMatch,
+} from '../common/crypto.ts';
+import { decryptPrivateKey, encryptPrivateKey } from './crypto.ts';
 
 export type RegistrationData = {
   username: string | null;
   password: string | null;
   alias: string;
   email: string | null;
+  algorithm?: KeyAlgorithm;
+  publicKeyJwk: JsonWebKey | null;
+  privateKeyJwk: JsonWebKey | null;
 };
 export type LoginData = {
   username: string;
   password: string;
-}
+};
 export type RegistrationResult = {
   resultCode: number;
   message: string;
   sessionId?: string;
-}
+  key?: UserKeyBundle | null;
+};
 export type VerificationData = {
   code: string;
   email: string;
@@ -33,6 +50,18 @@ export type AuthenticationHandlerConfig = {
   emailFrom: string;
   safeNames: boolean;
   limits: LimitsConfig;
+  keyEncryptionSecret: string;
+  crypto: Crypto;
+};
+
+interface UserKeyRow {
+  kid: string;
+  user_id: number;
+  algorithm: KeyAlgorithm;
+  public_key_jwk: JsonWebKey;
+  encrypted_private_key: string;
+  created_at: Date;
+  revoked_at: Date | null;
 }
 
 const SALT_ROUNDS = 12;
@@ -40,6 +69,10 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 
 function generateSessionId() {
   return randomBytes(32).toString('hex');
+}
+
+function generateKeyId() {
+  return randomBytes(16).toString('hex');
 }
 
 function pruneTimestamps(
@@ -136,7 +169,15 @@ export class AuthenticationHandler {
   }
 
   async registerUser(address: string, data: RegistrationData): Promise<RegistrationResult> {
-    const { username, password, email, alias } = data;
+    const {
+      username,
+      password,
+      email,
+      alias,
+      publicKeyJwk,
+      privateKeyJwk,
+      algorithm = DEFAULT_KEY_ALGORITHM,
+    } = data;
 
     const result = await this.#config.db.query<{created: number}>(
       `SELECT COUNT(id) AS created FROM users
@@ -177,6 +218,24 @@ export class AuthenticationHandler {
         message: 'Invalid alias',
       };
     }
+    if (algorithm !== DEFAULT_KEY_ALGORITHM) {
+      return {
+        resultCode: 400,
+        message: 'Unsupported key algorithm',
+      };
+    }
+    if (
+      !(await validateKeyPairMatch(
+        publicKeyJwk,
+        privateKeyJwk,
+        this.#config.crypto.subtle
+      ))
+    ) {
+      return {
+        resultCode: 400,
+        message: 'Invalid cryptographic key pair',
+      };
+    }
 
     // Check for safe name if enabled.
     if (this.#config.safeNames) {
@@ -203,6 +262,14 @@ export class AuthenticationHandler {
       }
     }
 
+    const sanitizedPublicKey = sanitizePublicJwk(publicKeyJwk!);
+    const encryptedPrivateKey = await encryptPrivateKey(
+      privateKeyJwk!,
+      this.#config.keyEncryptionSecret,
+      this.#config.crypto
+    );
+    const kid = generateKeyId();
+
     const hash = password ? await bcrypt.hash(password, SALT_ROUNDS) : null;
     const fields = [
       ['verification_email', email],
@@ -223,6 +290,18 @@ export class AuthenticationHandler {
       };
     }
     const userId = user.rows[0].id;
+    await this.#config.db.query(
+      `INSERT INTO user_keys (kid, user_id, algorithm, public_key_jwk, encrypted_private_key)
+       VALUES ($1, $2, $3, $4::jsonb, $5);`,
+      [
+        kid,
+        userId,
+        algorithm,
+        JSON.stringify(sanitizedPublicKey),
+        encryptedPrivateKey,
+      ]
+    );
+
     const sessionId = generateSessionId();
     const session = await this.#config.db.query<Session>(
       `INSERT INTO sessions (session_key, user_id, created_at, active_ip_address, updated_at)
@@ -245,7 +324,13 @@ export class AuthenticationHandler {
     return {
       resultCode: 200,
       message: 'Registration successful.',
-      sessionId: sessionId
+      sessionId: sessionId,
+      key: {
+        kid,
+        algorithm,
+        publicKeyJwk: sanitizedPublicKey,
+        privateKeyJwk: privateKeyJwk!,
+      },
     };
   }
 
@@ -431,11 +516,64 @@ Enjoy!`;
         message: 'Failed to initialize session',
       };
     }
+    const key = await this.#getActiveKeyBundle(user.id);
     return {
       resultCode: 200,
       message: 'Login successful.',
-      sessionId: sessionId
+      sessionId: sessionId,
+      key,
     };
+  }
+
+  async #getActiveKeyBundle(userId: number): Promise<UserKeyBundle | null> {
+    const keyResult = await this.#config.db.query<UserKeyRow>(
+      `SELECT kid, user_id, algorithm, public_key_jwk, encrypted_private_key, created_at, revoked_at
+       FROM user_keys
+       WHERE user_id = $1 AND revoked_at IS NULL
+       ORDER BY created_at DESC
+       LIMIT 1;`,
+      [userId]
+    );
+    if (keyResult.rows.length === 0) {
+      return null;
+    }
+    const row = keyResult.rows[0];
+    const privateKeyJwk = await decryptPrivateKey(
+      row.encrypted_private_key,
+      this.#config.keyEncryptionSecret,
+      this.#config.crypto
+    );
+    return {
+      kid: row.kid,
+      algorithm: row.algorithm,
+      publicKeyJwk: row.public_key_jwk,
+      privateKeyJwk,
+    };
+  }
+
+  async getUserPublicKeys(userId: number): Promise<UserPublicKey[]> {
+    const result = await this.#config.db.query<UserPublicKey>(
+      `SELECT kid, user_id, algorithm, public_key_jwk, created_at, revoked_at
+       FROM user_keys
+       WHERE user_id = $1
+       ORDER BY created_at DESC;`,
+      [userId]
+    );
+    return result.rows;
+  }
+
+  async revokeUserKey(session: Session, kid: string): Promise<boolean> {
+    if (!kid) {
+      return false;
+    }
+    const result = await this.#config.db.query<{ kid: string }>(
+      `UPDATE user_keys
+       SET revoked_at = now()
+       WHERE kid = $1 AND user_id = $2 AND revoked_at IS NULL
+       RETURNING kid;`,
+      [kid, session.user_id]
+    );
+    return result.affectedRows > 0;
   }
 
   async logoutSession(session: Session, id: number): Promise<void> {
@@ -462,10 +600,12 @@ Enjoy!`;
        ORDER BY updated_at DESC;`,
       [session.user_id]
     );
+    const activeKey = await this.#getActiveKeyBundle(session.user_id);
 
     return {
       user: userData.rows[0],
       sessions: sessions.rows,
+      activeKey,
     };
   }
 

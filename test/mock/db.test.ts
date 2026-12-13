@@ -4,6 +4,7 @@ import { PGlite } from '@electric-sql/pglite';
 import {
   cleanupDatabase,
   initializeDatabase,
+  migrations,
   runMigrations,
 } from '../../src/server/db.ts';
 import { MockDB } from './db.ts';
@@ -86,8 +87,9 @@ describe('database', () => {
     const clock = new MockClock();
     const db = new MockDB({ clock });
 
+    const expectedBaseVersions = migrations.map((m) => m.version);
     const firstRun = await initializeDatabase(db);
-    expect(firstRun).toEqual([1]);
+    expect(firstRun).toEqual(expectedBaseVersions);
 
     // Running initializeDatabase again should be a no-op.
     const secondRun = await initializeDatabase(db);
@@ -97,25 +99,25 @@ describe('database', () => {
     const appliedOrder: number[] = [];
     const customMigrations = [
       {
-        version: 3,
+        version: 101,
         description: 'Add second test table',
         up: async (client) => {
-          appliedOrder.push(3);
-          await client.query(`CREATE TABLE migration_test_3 (id INTEGER);`);
+          appliedOrder.push(101);
+          await client.query(`CREATE TABLE migration_test_101 (id INTEGER);`);
         },
       },
       {
-        version: 2,
+        version: 100,
         description: 'Add first test table',
         up: async (client) => {
-          appliedOrder.push(2);
-          await client.query(`CREATE TABLE migration_test_2 (id INTEGER);`);
+          appliedOrder.push(100);
+          await client.query(`CREATE TABLE migration_test_100 (id INTEGER);`);
         },
       },
     ];
     const incrementalRun = await runMigrations(db, customMigrations);
-    expect(incrementalRun).toEqual([2, 3]);
-    expect(appliedOrder).toEqual([2, 3]);
+    expect(incrementalRun).toEqual([100, 101]);
+    expect(appliedOrder).toEqual([100, 101]);
 
     // Re-running custom migrations is also idempotent.
     expect(await runMigrations(db, customMigrations)).toEqual([]);
@@ -123,7 +125,11 @@ describe('database', () => {
     const rows = await db.query<{ version_number: number }>(
       `SELECT version_number FROM database_migrations ORDER BY version_number ASC;`
     );
-    expect(rows.rows.map((r) => r.version_number)).toEqual([1, 2, 3]);
+    expect(rows.rows.map((r) => r.version_number)).toEqual([
+      ...expectedBaseVersions,
+      100,
+      101,
+    ]);
 
     await db.close();
   });

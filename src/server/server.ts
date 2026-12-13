@@ -7,8 +7,12 @@ import { defaultClockAPI } from '../common/interfaces.ts';
 import type { WebSocketInterface, ClockAPI } from '../common/interfaces.ts';
 import type { PGInterface } from './types.ts';
 
-import { AuthenticationHandler, type RegistrationData, type VerificationData }  from './user.ts';
-// import type { User } from './user';
+import {
+  AuthenticationHandler,
+  type RegistrationData,
+  type VerificationData,
+} from './user.ts';
+import type { KeyAlgorithm } from '../common/types.ts';
 
 // Default backlog size for http server listen calls.
 const BACKLOG = 511;
@@ -58,6 +62,8 @@ interface ServerConfig {
   clock: ClockAPI;
   port: number;
   emailFrom: string;
+  keyEncryptionSecret: string;
+  crypto: Crypto;
   safeNames: boolean;
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
@@ -68,9 +74,16 @@ interface ServerConfig {
   WebSocketServer?: typeof ws.Server;
 }
 
-const requiredConfig = ['db', 'transport', 'port', 'emailFrom'];
+const requiredConfig = [
+  'db',
+  'transport',
+  'port',
+  'emailFrom',
+  'keyEncryptionSecret',
+];
 const defaultConfig: Partial<ServerConfig> = {
   clock: defaultClockAPI,
+  crypto: globalThis.crypto,
   safeNames: false,
   limits: {
     verificationCodeMinutes: 30,
@@ -142,6 +155,8 @@ export class Server {
       emailFrom: this.#config.emailFrom,
       safeNames: this.#config.safeNames,
       limits: this.#config.limits,
+      keyEncryptionSecret: this.#config.keyEncryptionSecret,
+      crypto: this.#config.crypto,
     });
   }
 
@@ -200,6 +215,8 @@ export class Server {
         username: '',
         email: '',
         password: '',
+        publicKeyJwk: null,
+        privateKeyJwk: null,
       };
       try {
         const fields = (await form.parse(req))[0];
@@ -207,11 +224,23 @@ export class Server {
           if (!fields[name]) return null;
           return fields[name][0];
         };
+        const parseJsonField = (name: string): JsonWebKey | null => {
+          const raw = optfield(name);
+          if (!raw) return null;
+          try {
+            return JSON.parse(raw) as JsonWebKey;
+          } catch {
+            return null;
+          }
+        };
         data = {
           username: optfield('username'),
           password: optfield('password'),
           email: optfield('email'),
           alias: fields.alias ? fields.alias[0] : '',
+          algorithm: (optfield('algorithm') as KeyAlgorithm) || undefined,
+          publicKeyJwk: parseJsonField('publicKeyJwk'),
+          privateKeyJwk: parseJsonField('privateKeyJwk'),
         };
       } catch (err) {
         console.error(err);
@@ -231,7 +260,12 @@ export class Server {
         ...headers,
         'Content-Type': 'application/json',
       });
-      res.end(JSON.stringify({ message: result.message }));
+      res.end(
+        JSON.stringify({
+          message: result.message,
+          ...(result.key ? { key: result.key } : {}),
+        })
+      );
       return;
     } else if (req.url == '/api/login' && req.method == 'POST') {
       const form = formidable({});
@@ -263,7 +297,12 @@ export class Server {
         ...headers,
         'Content-Type': 'application/json',
       });
-      res.end(JSON.stringify({ message: result.message }));
+      res.end(
+        JSON.stringify({
+          message: result.message,
+          ...(result.key !== undefined ? { key: result.key } : {}),
+        })
+      );
       return;
     } else if (req.url.startsWith('/api/')) {
       // These remaining API endpoints require that the user is logged in.
@@ -334,7 +373,42 @@ export class Server {
         });
         res.end(JSON.stringify(userInfo));
         return;
-      } else if (req.url == '/api/logout' && req.method == 'POST') {
+      } else if (req.url == '/api/keys/revoke' && req.method == 'POST') {
+        const form = formidable({});
+        let kid = '';
+        try {
+          const fields = (await form.parse(req))[0];
+          kid = fields.kid ? fields.kid[0] : '';
+        } catch (err) {
+          console.error(err);
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
+          res.end(String(err));
+          return;
+        }
+        const revoked = await this.#authHandler.revokeUserKey(session, kid);
+        res.writeHead(revoked ? 200 : 404, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ result: revoked ? 'ok' : 'not_found' }));
+        return;
+      } else if (req.method == 'GET') {
+        const userKeysMatch = req.url.match(/^\/api\/users\/(\d+)\/keys$/);
+        if (userKeysMatch) {
+          const targetUserId = parseInt(userKeysMatch[1], 10);
+          const keys = await this.#authHandler.getUserPublicKeys(targetUserId);
+          res.writeHead(200, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ userId: targetUserId, keys }));
+          return;
+        }
+      }
+      if (req.url == '/api/logout' && req.method == 'POST') {
         // Check if a session id was provided to log out instead of the current session.
         const form = formidable({});
         let logoutSessionId: number = session.id;

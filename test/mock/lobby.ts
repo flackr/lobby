@@ -20,6 +20,7 @@ const lobbyDb = new MockDB({
 
 export type LobbyServerOptions = {
   emailFrom?: string;
+  keyEncryptionSecret?: string;
   allowedOrigins?: string[];
   limits?: Partial<LimitsConfig>;
 };
@@ -37,6 +38,8 @@ const createLobbyServer = (
       hostname,
       port: 8000,
       emailFrom: sender,
+      keyEncryptionSecret:
+        options.keyEncryptionSecret || 'test-lobby-key-encryption-secret',
       safeNames: true,
       db: lobbyDb,
       clock: environment.clock.api(),
