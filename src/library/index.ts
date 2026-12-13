@@ -22,6 +22,7 @@ import {
   type CommittedEventItem,
   type ErrorPayload,
   type EventsCommittedPayload,
+  type LiveStatsSnapshot,
   type PeerDirectoryEntry,
   type PeerLeftPayload,
   type PongPayload,
@@ -29,6 +30,7 @@ import {
   type RoomJoinedPayload,
   type SignalPayload,
   type SnapshotCommittedPayload,
+  type StatsReportPayload,
   type WelcomePayload,
   type WireMessage,
 } from '../common/protocol.ts';
@@ -93,6 +95,7 @@ export type {
   SharedStateRoot,
   SerializedSharedState,
   AuthTokenResponse,
+  LiveStatsSnapshot,
   RoomSummary,
   RoomVisibility,
   PersistenceMode,
@@ -123,6 +126,8 @@ export interface LobbyClientConfig {
   snapshotIntervalMs?: number;
   snapshotEventThreshold?: number;
   autoSnapshotTimer?: boolean;
+  statsReportIntervalMs?: number;
+  autoStatsReporting?: boolean;
   broadcasterOnlyWs?: boolean;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
@@ -222,6 +227,11 @@ export class LobbyRoom {
   #broadcasterClientId: string | null;
   #epoch: number;
   #broadcasterOnlyWs: boolean;
+  #statsReportIntervalMs: number;
+  #autoStatsReporting: boolean;
+  #statsTimerId: number | null = null;
+  #pendingP2pMessages: number = 0;
+  #pendingP2pBytes: number = 0;
   #detached: boolean = false;
   #reconnecting: boolean = false;
 
@@ -256,6 +266,8 @@ export class LobbyRoom {
     snapshotIntervalMs: number;
     snapshotEventThreshold: number;
     autoSnapshotTimer: boolean;
+    statsReportIntervalMs: number;
+    autoStatsReporting: boolean;
     broadcasterOnlyWs: boolean;
     partialMeshThreshold?: number;
     partialMeshDegree?: number;
@@ -283,6 +295,8 @@ export class LobbyRoom {
     this.#broadcasterClientId = params.joined.broadcasterClientId;
     this.#epoch = params.joined.epoch;
     this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
+    this.#statsReportIntervalMs = params.statsReportIntervalMs;
+    this.#autoStatsReporting = params.autoStatsReporting;
 
     const selfEntry = params.joined.peers.find(
       (p) => p.clientId === this.#clientId
@@ -328,6 +342,32 @@ export class LobbyRoom {
 
     params.detachEarlyBuffer?.();
     this.#attachWsListeners(this.#ws);
+
+    this.#mesh.onMessage((_fromClientId, _channel, data) => {
+      if (
+        !this.#left &&
+        data &&
+        typeof data === 'object' &&
+        '__lobbyStats' in data &&
+        (data as { __lobbyStats?: string }).__lobbyStats === 'p2p'
+      ) {
+        const report = data as { messages?: number; bytes?: number };
+        const msgs =
+          typeof report.messages === 'number' &&
+          Number.isFinite(report.messages) &&
+          report.messages > 0
+            ? Math.floor(report.messages)
+            : 0;
+        const bytes =
+          typeof report.bytes === 'number' &&
+          Number.isFinite(report.bytes) &&
+          report.bytes > 0
+            ? Math.floor(report.bytes)
+            : 0;
+        this.#pendingP2pMessages += msgs;
+        this.#pendingP2pBytes += bytes;
+      }
+    });
 
     this.#mesh.onPeerDisconnected((disconnectedClientId) => {
       if (
@@ -376,6 +416,12 @@ export class LobbyRoom {
       for (const raw of params.earlyMessages) {
         this.#handleWsMessage(raw);
       }
+    }
+
+    if (this.#autoStatsReporting && this.#statsReportIntervalMs > 0) {
+      this.#statsTimerId = this.#clock.setInterval(() => {
+        this.reportStatsNow();
+      }, this.#statsReportIntervalMs);
     }
   }
 
@@ -592,11 +638,59 @@ export class LobbyRoom {
     await this.#state.commitSnapshot();
   }
 
+  /**
+   * Flushes local P2P traffic counters: non-broadcasters forward their delta to the
+   * designated broadcaster over WebRTC, and the broadcaster reports the aggregated
+   * room P2P totals to the Lobby server over its WebSocket.
+   */
+  reportStatsNow(): void {
+    if (this.#left) {
+      return;
+    }
+    const localDelta = this.#mesh.consumeP2pTrafficDelta();
+    if (this.isBroadcaster) {
+      const p2pMessages = this.#pendingP2pMessages + localDelta.messages;
+      const p2pBytes = this.#pendingP2pBytes + localDelta.bytes;
+      this.#pendingP2pMessages = 0;
+      this.#pendingP2pBytes = 0;
+      if ((p2pMessages > 0 || p2pBytes > 0) && this.#ws && this.#ws.readyState === 1) {
+        this.#sendWs<StatsReportPayload>({
+          v: PROTOCOL_VERSION,
+          type: 'stats.report',
+          roomId: this.#room.id,
+          payload: {
+            epoch: this.#epoch,
+            intervalMs: this.#statsReportIntervalMs,
+            p2pMessages,
+            p2pBytes,
+            activePeers: this.#mesh.getAllPeerEntries().length + 1,
+          },
+        });
+      }
+      return;
+    }
+
+    if (
+      (localDelta.messages > 0 || localDelta.bytes > 0) &&
+      this.#broadcasterClientId
+    ) {
+      this.#mesh.sendTo(this.#broadcasterClientId, 'transient', {
+        __lobbyStats: 'p2p',
+        messages: localDelta.messages,
+        bytes: localDelta.bytes,
+      });
+    }
+  }
+
   async leave(): Promise<void> {
     if (this.#left) {
       return;
     }
     this.#left = true;
+    if (this.#statsTimerId !== null) {
+      this.#clock.clearInterval(this.#statsTimerId);
+      this.#statsTimerId = null;
+    }
     this.#state.destroy();
     this.#voice.destroy();
     this.#mesh.close();
@@ -748,6 +842,8 @@ export class LobbyClient {
   #snapshotIntervalMs: number;
   #snapshotEventThreshold: number;
   #autoSnapshotTimer: boolean;
+  #statsReportIntervalMs: number;
+  #autoStatsReporting: boolean;
   #broadcasterOnlyWs: boolean;
   #partialMeshThreshold?: number;
   #partialMeshDegree?: number;
@@ -779,6 +875,9 @@ export class LobbyClient {
     this.#snapshotIntervalMs = config.snapshotIntervalMs ?? 30_000;
     this.#snapshotEventThreshold = config.snapshotEventThreshold ?? 25;
     this.#autoSnapshotTimer = config.autoSnapshotTimer ?? false;
+    this.#statsReportIntervalMs = config.statsReportIntervalMs ?? 2_000;
+    this.#autoStatsReporting =
+      config.autoStatsReporting ?? typeof window !== 'undefined';
     this.#broadcasterOnlyWs = config.broadcasterOnlyWs ?? false;
     this.#partialMeshThreshold = config.partialMeshThreshold;
     this.#partialMeshDegree = config.partialMeshDegree;
@@ -1358,6 +1457,8 @@ export class LobbyClient {
       snapshotIntervalMs: this.#snapshotIntervalMs,
       snapshotEventThreshold: this.#snapshotEventThreshold,
       autoSnapshotTimer: this.#autoSnapshotTimer,
+      statsReportIntervalMs: this.#statsReportIntervalMs,
+      autoStatsReporting: this.#autoStatsReporting,
       broadcasterOnlyWs: this.#broadcasterOnlyWs,
       partialMeshThreshold: this.#partialMeshThreshold,
       partialMeshDegree: this.#partialMeshDegree,

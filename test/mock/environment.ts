@@ -475,13 +475,9 @@ export class MockClient {
           socket.addEventListener('close', () => {
             this.#sockets.delete(socket);
           });
-          for (const listener of this.#listeners.connection) {
-            listener(socket, upgradeReq);
-          }
-          if (socket.readyState !== WebSocket.OPEN) {
-            return;
-          }
-          socket.dispatchInternal('open', new Event('open'));
+          // Schedule client-side handshake completion before invoking server
+          // connection listeners so any synchronous socket.send() inside a
+          // connection listener is delivered after the client transitions to OPEN.
           client.#environment.clock.api().setTimeout(() => {
             if (
               socket.readyState !== WebSocket.OPEN ||
@@ -492,6 +488,13 @@ export class MockClient {
             req._setOther(socket, client);
             (req as MockWebSocket).dispatchInternal('open', new Event('open'));
           }, client.latencyTo(otherClient));
+          for (const listener of this.#listeners.connection) {
+            listener(socket, upgradeReq);
+          }
+          if (socket.readyState !== WebSocket.OPEN) {
+            return;
+          }
+          socket.dispatchInternal('open', new Event('open'));
         }, otherClient.latencyTo(client));
       }
     }

@@ -147,6 +147,25 @@ export function computePartialMeshNeighbors(
   return neighbors;
 }
 
+function isStatsTelemetryData(data: unknown): boolean {
+  if (!data || typeof data !== 'object') {
+    return false;
+  }
+  if ('__lobbyStats' in data) {
+    return true;
+  }
+  if (
+    '__meshForward' in data &&
+    (data as ForwardEnvelope).__meshForward === true &&
+    (data as ForwardEnvelope).data &&
+    typeof (data as ForwardEnvelope).data === 'object' &&
+    '__lobbyStats' in ((data as ForwardEnvelope).data as Record<string, unknown>)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export class PeerMesh {
   #config: PeerMeshConfig;
   #directory: Map<string, PeerDirectoryEntry> = new Map();
@@ -160,6 +179,9 @@ export class PeerMesh {
   #authFailedListeners: Set<(clientId: string) => void> = new Set();
   #seenForwardIds: Set<string> = new Set();
   #forwardCounter: number = 0;
+  #p2pSentMessages: number = 0;
+  #p2pSentBytes: number = 0;
+  #encoder: TextEncoder = new TextEncoder();
   #closed: boolean = false;
 
   constructor(config: PeerMeshConfig) {
@@ -221,6 +243,20 @@ export class PeerMesh {
   isPeerRelayed(clientId: string): boolean {
     const rec = this.#peers.get(clientId);
     return Boolean(rec && rec.viaRelay);
+  }
+
+  /**
+   * Returns and resets the direct WebRTC data-channel messages and UTF-8 bytes
+   * sent by this peer since the previous call (excluding internal telemetry).
+   */
+  consumeP2pTrafficDelta(): { messages: number; bytes: number } {
+    const delta = {
+      messages: this.#p2pSentMessages,
+      bytes: this.#p2pSentBytes,
+    };
+    this.#p2pSentMessages = 0;
+    this.#p2pSentBytes = 0;
+    return delta;
   }
 
   #isPartialMeshMode(): boolean {
@@ -442,7 +478,12 @@ export class PeerMesh {
     }
     const dc = record.channels[channel];
     if (dc && dc.readyState === 'open') {
-      dc.send(JSON.stringify(data));
+      const serialized = JSON.stringify(data);
+      dc.send(serialized);
+      if (!isStatsTelemetryData(data)) {
+        this.#p2pSentMessages += 1;
+        this.#p2pSentBytes += this.#encoder.encode(serialized).byteLength;
+      }
     }
   }
 

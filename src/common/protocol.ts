@@ -117,6 +117,30 @@ export interface SnapshotCommittedPayload {
   snapshotEventId: string | number;
 }
 
+export interface StatsReportPayload {
+  epoch: number;
+  intervalMs: number;
+  p2pMessages: number;
+  p2pBytes: number;
+  activePeers?: number;
+}
+
+export interface LiveStatsSnapshot {
+  timestamp: number;
+  uptimeMs: number;
+  activeGames: number;
+  activePlayers: number;
+  connectedClients: number;
+  serverMessagesTotal: number;
+  serverBytesTotal: number;
+  serverMessagesPerSec: number;
+  serverBytesPerSec: number;
+  p2pMessagesTotal: number;
+  p2pBytesTotal: number;
+  p2pMessagesPerSec: number;
+  p2pBytesPerSec: number;
+}
+
 export interface ErrorPayload {
   code: number;
   message: string;

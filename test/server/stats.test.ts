@@ -1,0 +1,303 @@
+import { beforeAll, describe, expect, test } from '@jest/globals';
+
+import { generateUserKeyPair } from '../../src/common/crypto.ts';
+import {
+  PROTOCOL_VERSION,
+  type LiveStatsSnapshot,
+  type WireMessage,
+} from '../../src/common/protocol.ts';
+import type { UserInfo } from '../../src/common/types.ts';
+import { LobbyClient } from '../../src/library/index.ts';
+import { initializeDatabase } from '../../src/server/db.ts';
+import { Server } from '../../src/server/server.ts';
+import { MockClock } from '../mock/clock.ts';
+import { MockDB } from '../mock/db.ts';
+import { MockEnvironment } from '../mock/environment.ts';
+import { clock, createLobbyServer, lobbyDb } from '../mock/lobby.ts';
+import { MockTransport } from '../mock/transport.ts';
+
+async function createAuthedSdk(
+  world: MockEnvironment,
+  address: string,
+  baseUrl: string,
+  username: string,
+  alias: string,
+  options: {
+    latency?: number;
+    autoStatsReporting?: boolean;
+    statsReportIntervalMs?: number;
+  } = {}
+) {
+  const uiClient = world.createClient();
+  const netClient = world.createClient({ latency: options.latency ?? 10 });
+
+  const keys = await generateUserKeyPair();
+  const formData = new FormData();
+  formData.set('username', username);
+  formData.set('password', 'supersecret');
+  formData.set('alias', alias);
+  formData.set('algorithm', keys.algorithm);
+  formData.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+  formData.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+  const regResp = await uiClient.fetch(`${address}/api/register`, {
+    method: 'POST',
+    body: formData,
+  });
+  expect(regResp.status).toBe(200);
+
+  const sdk = new LobbyClient({
+    serverUrl: address,
+    fetch: netClient.fetch.bind(netClient),
+    WebSocket: netClient.WebSocket,
+    RTCPeerConnection: netClient.RTCPeerConnection,
+    clock: world.clock.api(),
+    autoStatsReporting: options.autoStatsReporting ?? false,
+    statsReportIntervalMs: options.statsReportIntervalMs ?? 2_000,
+  });
+
+  const redirectUri = `${baseUrl}/cb`;
+  const authResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      redirect_uri: redirectUri,
+      base_url: baseUrl,
+      scope: 'profile rooms',
+    }),
+  });
+  expect(authResp.status).toBe(200);
+  const { code } = (await authResp.json()) as { code: string };
+  await sdk.exchangeAuthCode({ code, redirectUri });
+
+  return { uiClient, netClient, sdk };
+}
+
+describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => {
+  beforeAll(async () => {
+    await lobbyDb.initialized;
+  }, 15_000);
+
+  test('serves hidden /stats HTML, /api/stats JSON, and streams live active games/players, server traffic, and broadcaster-aggregated P2P traffic', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      // Disable periodic interval timer on autoAdvance: true clock; test event-driven pushes here.
+      statsStreamIntervalMs: 0,
+      statsRateWindowMs: 5_000,
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://stats-demo.example';
+
+    // 1. Hidden /stats page and /api/stats JSON endpoint respond without requiring auth.
+    const viewer = world.createClient({ latency: 5 });
+    const htmlResp = await viewer.fetch(`${address}/stats`);
+    expect(htmlResp.status).toBe(200);
+    expect(htmlResp.headers.get('content-type')).toContain('text/html');
+    const html = await htmlResp.text();
+    expect(html).toContain('Lobby Live Activity');
+    expect(html).toContain('/ws?stream=stats');
+
+    const initialApiResp = await viewer.fetch(`${address}/api/stats`);
+    expect(initialApiResp.status).toBe(200);
+    const initialStats = (await initialApiResp.json()) as LiveStatsSnapshot;
+    expect(initialStats.activeGames).toBe(0);
+    expect(initialStats.activePlayers).toBe(0);
+
+    // 2. Connect a live /ws?stream=stats WebSocket viewer.
+    const streamUpdates: LiveStatsSnapshot[] = [];
+    const statsWs = new viewer.WebSocket(
+      `${address.replace(/^http/, 'ws')}/ws?stream=stats`
+    );
+    statsWs.addEventListener('message', (event) => {
+      const msg = JSON.parse(event.data as string) as WireMessage<LiveStatsSnapshot>;
+      if (msg.type === 'stats.update' && msg.payload) {
+        streamUpdates.push(msg.payload);
+      }
+    });
+    await clock.advanceUntilIdle();
+    expect(streamUpdates.length).toBeGreaterThanOrEqual(1);
+    expect(streamUpdates[0].activeGames).toBe(0);
+
+    // 3. Two players join a room -> activeGames=1, activePlayers=2, server traffic increases!
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'stats-alice',
+      'Alice'
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'stats-bob',
+      'Bob'
+    );
+
+    // Verify session updated_at advances deterministically with activity (powers "Last active" UI).
+    const userInfo1 = (await (
+      await alice.uiClient.fetch(`${address}/api/userinfo`)
+    ).json()) as UserInfo;
+    const firstUpdatedAt = new Date(userInfo1.sessions[0].updated_at).getTime();
+    await clock.advanceBy(120_000);
+    const userInfo2 = (await (
+      await alice.uiClient.fetch(`${address}/api/userinfo`)
+    ).json()) as UserInfo;
+    const secondUpdatedAt = new Date(
+      userInfo2.sessions[0].updated_at
+    ).getTime();
+    expect(secondUpdatedAt - firstUpdatedAt).toBe(120_000);
+
+    const created = await alice.sdk.createRoom({
+      name: 'Telemetry Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId];
+    await Promise.all([
+      aliceRoom.waitForMesh(ids),
+      bobRoom.waitForMesh(ids),
+    ]);
+    await Promise.all([aliceRoom.state.ready, bobRoom.state.ready]);
+    await clock.advanceUntilIdle();
+
+    const afterJoin = streamUpdates[streamUpdates.length - 1];
+    expect(afterJoin.activeGames).toBe(1);
+    expect(afterJoin.activePlayers).toBe(2);
+    expect(afterJoin.serverMessagesTotal).toBeGreaterThan(0);
+    expect(afterJoin.serverBytesTotal).toBeGreaterThan(0);
+
+    // 4. Exchange P2P messages over WebRTC data channels.
+    await aliceRoom.state.ordered.messages.push({ text: 'hello from alice' });
+    await bobRoom.state.ordered.messages.push({ text: 'hello from bob' });
+    await aliceRoom.state.scores.alice.add(10);
+    await bobRoom.state.scores.bob.add(5);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceRoom.state.flush(), bobRoom.state.flush()]);
+
+    // Non-broadcaster (Bob) forwards its P2P delta to broadcaster (Alice) over WebRTC,
+    // then broadcaster (Alice) reports the aggregated room total over its server WS!
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    bobRoom.reportStatsNow();
+    await clock.advanceUntilIdle();
+    aliceRoom.reportStatsNow();
+    await clock.advanceUntilIdle();
+
+    const afterP2pReport = streamUpdates[streamUpdates.length - 1];
+    expect(afterP2pReport.p2pMessagesTotal).toBeGreaterThanOrEqual(4);
+    expect(afterP2pReport.p2pBytesTotal).toBeGreaterThan(100);
+    expect(afterP2pReport.p2pMessagesPerSec).toBeGreaterThan(0);
+    expect(afterP2pReport.p2pBytesPerSec).toBeGreaterThan(0);
+
+    // 5. Non-broadcaster attempting to spoof stats.report directly to server WS is ignored.
+    const beforeSpoofTotal = afterP2pReport.p2pMessagesTotal;
+    const spoofWs = new bob.netClient.WebSocket(
+      `${address.replace(/^http/, 'ws')}/ws?v=${PROTOCOL_VERSION}&token=${encodeURIComponent(bob.sdk.session!.token)}`
+    );
+    await new Promise<void>((resolve) => {
+      spoofWs.addEventListener('message', (ev) => {
+        const m = JSON.parse(ev.data as string) as WireMessage;
+        if (m.type === 'welcome') resolve();
+      });
+    });
+    spoofWs.send(
+      JSON.stringify({
+        v: PROTOCOL_VERSION,
+        type: 'stats.report',
+        roomId: created.id,
+        payload: {
+          epoch: aliceRoom.epoch,
+          intervalMs: 2000,
+          p2pMessages: 9999,
+          p2pBytes: 999999,
+        },
+      })
+    );
+    await clock.advanceUntilIdle();
+    expect(server.signaling.getLiveStats().p2pMessagesTotal).toBe(
+      beforeSpoofTotal
+    );
+    spoofWs.close();
+
+    // 6. Both players leave -> activeGames and activePlayers drop to 0;
+    //    advancing past the 5s rate window decays rates back to 0 while keeping totals.
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await clock.advanceUntilIdle();
+    const afterLeave = streamUpdates[streamUpdates.length - 1];
+    expect(afterLeave.activeGames).toBe(0);
+    expect(afterLeave.activePlayers).toBe(0);
+
+    await clock.advanceBy(6_000);
+    const decayed = server.signaling.getLiveStats();
+    expect(decayed.serverMessagesPerSec).toBe(0);
+    expect(decayed.p2pMessagesPerSec).toBe(0);
+    expect(decayed.p2pMessagesTotal).toBe(beforeSpoofTotal);
+
+    statsWs.close();
+    await server.close();
+  });
+
+  test('streams periodic 1s updates on /ws?stream=stats and periodic broadcaster stats.report on manual MockClock', async () => {
+    const manualClock = new MockClock({ autoAdvance: false });
+    const db = new MockDB({
+      clock: manualClock,
+      setup: async (pg) => {
+        await initializeDatabase(pg);
+        await pg.query(
+          `INSERT INTO safe_names (name) VALUES ('alice'), ('bob') ON CONFLICT DO NOTHING;`
+        );
+      },
+    });
+    await db.initialized;
+
+    const world = new MockEnvironment(manualClock);
+    const serverHost = world.createClient({ address: 'stats-cron.example' });
+    const server = new Server({
+      hostname: 'stats-cron.example',
+      port: 8000,
+      emailFrom: 'no-reply@stats-cron.example',
+      keyEncryptionSecret: 'stats-secret',
+      db,
+      clock: manualClock.api(),
+      transport: new MockTransport(),
+      createServer: serverHost.createServer,
+      WebSocketServer: serverHost.WebSocketServer,
+      bcryptSaltRounds: 4,
+      statsStreamIntervalMs: 1_000,
+    });
+    const address = await server.listen();
+
+    const viewer = world.createClient({ latency: 0 });
+    const updates: LiveStatsSnapshot[] = [];
+    const statsWs = new viewer.WebSocket(
+      `${address.replace(/^http/, 'ws')}/ws?stream=stats`
+    );
+    statsWs.addEventListener('message', (event) => {
+      const msg = JSON.parse(event.data as string) as WireMessage<LiveStatsSnapshot>;
+      if (msg.type === 'stats.update' && msg.payload) {
+        updates.push(msg.payload);
+      }
+    });
+
+    // Advance 10ms to complete WS handshake and receive initial snapshot.
+    await manualClock.advanceBy(10);
+    expect(updates.length).toBe(1);
+
+    // Advance 3 seconds -> receives 3 periodic 1s streamed snapshots!
+    await manualClock.advanceBy(3_000);
+    expect(updates.length).toBe(4);
+    expect(updates[3].uptimeMs).toBeGreaterThanOrEqual(3_000);
+
+    // Closing the stats viewer stops the server's stream timer cleanly.
+    statsWs.close();
+    await manualClock.advanceBy(10);
+    const countAfterClose = updates.length;
+    await manualClock.advanceBy(3_000);
+    expect(updates.length).toBe(countAfterClose);
+
+    await server.close();
+    await db.close();
+  }, 15_000);
+});

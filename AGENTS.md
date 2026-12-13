@@ -68,7 +68,8 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   │   ├── crypto.ts            # Server AES-256-GCM encryption/decryption for user private keys at rest
 │   │   ├── friends.ts           # FriendsHandler (unidirectional friends API)
 │   │   ├── rooms.ts             # RoomsHandler (base_url approval policies, room CRUD, visibility, join hydration)
-│   │   ├── signaling.ts         # SignalingHandler (versioned WS signaling, broadcaster epochs, event/snapshot commits, relay)
+│   │   ├── signaling.ts         # SignalingHandler (versioned WS signaling, broadcaster epochs, event/snapshot commits, relay, live stats)
+│   │   ├── stats_page.ts        # Self-contained live telemetry dashboard HTML served at hidden /stats URL
 │   │   ├── maintenance.ts       # MaintenanceHandler (ClockAPI-driven cleanup jobs and daily_statistics rollups)
 │   │   ├── db.ts                # Versioned PostgreSQL migrations (`runMigrations`, `initializeDatabase`, `cleanupDatabase`)
 │   │   └── types.ts             # PGInterface (common query interface for pg.Pool and PGlite)

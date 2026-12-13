@@ -134,6 +134,35 @@ async function renderProfileScreen() {
   renderSessions(userInfo.sessions);
 }
 
+function formatLastActive(value: Date | string | null | undefined): {
+  label: string;
+  tooltip: string;
+} {
+  if (!value) {
+    return { label: 'Unknown', tooltip: '' };
+  }
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return { label: 'Unknown', tooltip: '' };
+  }
+  const diffSec = Math.max(0, Math.floor((Date.now() - date.getTime()) / 1000));
+  let relative: string;
+  if (diffSec < 60) {
+    relative = 'Just now';
+  } else if (diffSec < 3600) {
+    relative = `${Math.floor(diffSec / 60)}m ago`;
+  } else if (diffSec < 86400) {
+    relative = `${Math.floor(diffSec / 3600)}h ago`;
+  } else {
+    relative = `${Math.floor(diffSec / 86400)}d ago`;
+  }
+  const formatted = date.toLocaleString();
+  return {
+    label: `${relative} (${formatted})`,
+    tooltip: date.toISOString(),
+  };
+}
+
 function renderSessions(sessions: Session[]) {
   const listEl = document.getElementById('session-list');
   if (!listEl) return;
@@ -159,7 +188,11 @@ function renderSessions(sessions: Session[]) {
     title.textContent = titleText;
     const subtitle = document.createElement('p');
     subtitle.className = 'subtitle';
-    subtitle.textContent = `IP: ${session.active_ip_address}`;
+    const lastActive = formatLastActive(session.updated_at || session.created_at);
+    subtitle.textContent = `IP: ${session.active_ip_address} · Last active: ${lastActive.label}`;
+    if (lastActive.tooltip) {
+      subtitle.title = lastActive.tooltip;
+    }
     info.appendChild(title);
     info.appendChild(subtitle);
 

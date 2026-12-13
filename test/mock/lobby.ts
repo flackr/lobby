@@ -25,6 +25,8 @@ export type LobbyServerOptions = {
   allowedOrigins?: string[];
   defaultBaseUrlApproval?: ApprovalLevel;
   limits?: Partial<LimitsConfig>;
+  statsStreamIntervalMs?: number;
+  statsRateWindowMs?: number;
 };
 
 const createLobbyServer = (
@@ -51,6 +53,8 @@ const createLobbyServer = (
       createServer: clientServer.createServer,
       WebSocketServer: clientServer.WebSocketServer,
       allowedOrigins: options.allowedOrigins,
+      statsStreamIntervalMs: options.statsStreamIntervalMs ?? 0,
+      statsRateWindowMs: options.statsRateWindowMs,
       /* Small limits to speed up limit testing */
       limits: {
         authCodeMinutes: 5,

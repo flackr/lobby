@@ -341,5 +341,42 @@ describe('mock environment', () => {
       expect(world.clock.now()).toBe(300);
       await new Promise(resolve => server.close(resolve));
     });
+
+    test('Delivers messages sent synchronously inside WebSocket connection handler', async () => {
+      const world = new MockEnvironment();
+      const hostname = 'test.com';
+      const clientServer = world.createClient({ address: hostname });
+      const server = clientServer.createServer((_req, res) => {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('');
+      });
+      const wss = new clientServer.WebSocketServer({ server });
+      wss.on('connection', (ws) => {
+        ws.send('immediate-greeting');
+      });
+      await new Promise((resolve) => {
+        server.listen(8001, hostname, BACKLOG, resolve.bind(null, server));
+      });
+
+      const client = world.createClient({ latency: 50 });
+      const ws = new client.WebSocket(`ws://${hostname}:8001`);
+      const events: string[] = [];
+      const greeting = new Promise<string>((resolve) => {
+        ws.addEventListener('open', () => {
+          events.push('open');
+        });
+        ws.addEventListener('message', (event) => {
+          events.push(`message:${String(event.data)}`);
+          resolve(String(event.data));
+        });
+      });
+
+      expect(await greeting).toBe('immediate-greeting');
+      expect(events).toEqual(['open', 'message:immediate-greeting']);
+      expect(world.clock.now()).toBe(50);
+
+      ws.close();
+      await new Promise((resolve) => server.close(resolve));
+    });
   });
 });

@@ -17,6 +17,7 @@ import {
 import { FriendsHandler } from './friends.ts';
 import { RoomsHandler } from './rooms.ts';
 import { SignalingHandler } from './signaling.ts';
+import { renderStatsPage } from './stats_page.ts';
 import { MaintenanceHandler } from './maintenance.ts';
 import type {
   ApprovalLevel,
@@ -90,6 +91,8 @@ interface ServerConfig {
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
   maintenanceIntervalMs?: number;
+  statsStreamIntervalMs?: number;
+  statsRateWindowMs?: number;
   allowedOrigins?: string[];
   hostname?: string;
   basePath?: string;
@@ -218,6 +221,9 @@ export class Server {
       crypto: this.#config.crypto,
       authHandler: this.#authHandler,
       roomsHandler: this.#roomsHandler,
+      clock: this.#config.clock,
+      statsStreamIntervalMs: this.#config.statsStreamIntervalMs,
+      statsRateWindowMs: this.#config.statsRateWindowMs,
     });
     this.#maintenanceHandler = new MaintenanceHandler({
       db: this.#config.db,
@@ -246,6 +252,10 @@ export class Server {
     return this.#maintenanceHandler;
   }
 
+  get signaling(): SignalingHandler {
+    return this.#signalingHandler;
+  }
+
   listen(): Promise<ServerAddress> {
     return new Promise((resolve) => {
       const port = this.#config.port || DEFAULT_PORT;
@@ -259,6 +269,7 @@ export class Server {
 
   close(): Promise<Error> {
     this.#maintenanceHandler.stop();
+    this.#signalingHandler.stop();
     return new Promise((resolve) => {
       const closeHttp = () => {
         this.#server.close(resolve);
@@ -388,6 +399,23 @@ export class Server {
     if (!['POST', 'GET', 'DELETE', 'PATCH'].includes(req.method)) {
       res.writeHead(405, { ...headers, 'Content-Type': 'text/plain' });
       res.end(`${req.method} is not allowed for the request.`);
+      return;
+    }
+    const reqPath = (req.url || '/').split('?')[0];
+    if (reqPath === '/stats' && req.method === 'GET') {
+      res.writeHead(200, {
+        ...headers,
+        'Content-Type': 'text/html; charset=utf-8',
+      });
+      res.end(renderStatsPage());
+      return;
+    }
+    if (reqPath === '/api/stats' && req.method === 'GET') {
+      res.writeHead(200, {
+        ...headers,
+        'Content-Type': 'application/json',
+      });
+      res.end(JSON.stringify(this.#signalingHandler.getLiveStats()));
       return;
     }
     if (req.url == '/api/register' && req.method == 'POST') {
