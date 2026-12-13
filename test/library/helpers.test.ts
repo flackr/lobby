@@ -3,12 +3,7 @@ import { beforeAll, describe, expect, test } from '@jest/globals';
 import { MockEnvironment } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
-import {
-  LobbyClient,
-  State,
-  type StateSchema,
-  type StorageLike,
-} from '../../src/library/index.ts';
+import { LobbyClient, type StorageLike } from '../../src/library/index.ts';
 
 function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
@@ -251,12 +246,12 @@ describe('SDK convenience auth helpers & chat example schema', () => {
     const address = await server.listen();
     const baseUrl = 'https://chat-example-test.example';
 
-    const chatSchema = {
-      messages: State.orderedList<{ alias: string; text: string }>([]),
-      topic: State.lww<string>('General'),
-      reactions: State.counterMap(),
-      presence: State.transient<{ alias: string; typing: boolean }>(),
-    } satisfies StateSchema;
+    const chatDefaults = {
+      messages: [] as { alias: string; text: string }[],
+      topic: 'General',
+      reactions: {} as Record<string, number>,
+      presence: {} as Record<string, { alias: string; typing: boolean }>,
+    };
 
     const makeChatter = async (
       username: string,
@@ -320,53 +315,58 @@ describe('SDK convenience auth helpers & chat example schema', () => {
 
     const aliceRoom = await aliceSdk.joinRoom({ roomId: created.id });
     const bobRoom = await bobSdk.joinRoom({ code: created.code! });
-    const aliceChat = aliceRoom.defineState(chatSchema);
-    const bobChat = bobRoom.defineState(chatSchema);
+    const aliceChat = aliceRoom.defineState(chatDefaults);
+    const bobChat = bobRoom.defineState(chatDefaults);
     await Promise.all([aliceChat.ready, bobChat.ready]);
     await Promise.all([
       aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
       bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
     ]);
 
-    // Concurrent chat messages from Alice and Bob -> orderedList.push preserves BOTH in identical order!
+    // Concurrent chat messages from Alice and Bob -> ordered push preserves BOTH in identical order!
     await Promise.all([
-      aliceChat.push('messages', { alias: 'Alice', text: 'Hi Bob!' }),
-      bobChat.push('messages', { alias: 'Bob', text: 'Hi Alice!' }),
-      aliceChat.push('messages', { alias: 'Alice', text: 'Ready to play?' }),
+      aliceChat.ordered.messages.push({ alias: 'Alice', text: 'Hi Bob!' }),
+      bobChat.ordered.messages.push({ alias: 'Bob', text: 'Hi Alice!' }),
+      aliceChat.ordered.messages.push({
+        alias: 'Alice',
+        text: 'Ready to play?',
+      }),
     ]);
-    await aliceChat.set('topic', 'Lobby Launch Party');
+    await aliceChat.topic.set('Lobby Launch Party');
     await Promise.all([
-      aliceChat.add('reactions', '🔥', 1),
-      bobChat.add('reactions', '🔥', 1),
-      bobChat.add('reactions', '🎉', 1),
+      aliceChat.reactions.at('🔥').add(1),
+      bobChat.reactions.at('🔥').add(1),
+      bobChat.reactions.at('🎉').add(1),
     ]);
     await clock.advanceUntilIdle();
     await Promise.all([aliceChat.flush(), bobChat.flush()]);
 
     // All 3 messages preserved with identical ordering on both peers!
-    expect(aliceChat.get('messages').length).toBe(3);
-    expect(bobChat.get('messages')).toEqual(aliceChat.get('messages'));
-    expect(bobChat.get('topic')).toBe('Lobby Launch Party');
-    expect(aliceChat.get('reactions')).toEqual({ '🔥': 2, '🎉': 1 });
-    expect(bobChat.get('reactions')).toEqual({ '🔥': 2, '🎉': 1 });
+    expect(aliceChat.messages.get().length).toBe(3);
+    expect(bobChat.messages.get()).toEqual(aliceChat.messages.get());
+    expect(bobChat.topic.get()).toBe('Lobby Launch Party');
+    expect(aliceChat.reactions.get()).toEqual({ '🔥': 2, '🎉': 1 });
+    expect(bobChat.reactions.get()).toEqual({ '🔥': 2, '🎉': 1 });
 
     // Transient typing indicator arrives live on Bob.
     const bobSawTyping = new Promise<boolean>((resolve) => {
-      bobChat.on('change:presence', (p) => {
-        if (p[aliceRoom.clientId]?.typing) resolve(true);
+      bobChat.presence.on((node) => {
+        if (node.get()[aliceRoom.clientId]?.typing) resolve(true);
       });
     });
-    aliceChat.sendTransient('presence', { alias: 'Alice', typing: true });
+    await aliceChat.transient.presence
+      .at(aliceRoom.clientId)
+      .set({ alias: 'Alice', typing: true });
     expect(await bobSawTyping).toBe(true);
 
     // Late joiner Cathy joins -> receives all 3 persisted chat messages + topic + reactions!
     await aliceRoom.commitSnapshot();
     const cathyRoom = await cathySdk.joinRoom({ roomId: created.id });
-    const cathyChat = cathyRoom.defineState(chatSchema);
+    const cathyChat = cathyRoom.defineState(chatDefaults);
     await cathyChat.ready;
-    expect(cathyChat.get('messages')).toEqual(aliceChat.get('messages'));
-    expect(cathyChat.get('topic')).toBe('Lobby Launch Party');
-    expect(cathyChat.get('reactions')).toEqual({ '🔥': 2, '🎉': 1 });
+    expect(cathyChat.messages.get()).toEqual(aliceChat.messages.get());
+    expect(cathyChat.topic.get()).toBe('Lobby Launch Party');
+    expect(cathyChat.reactions.get()).toEqual({ '🔥': 2, '🎉': 1 });
 
     await Promise.all([
       aliceRoom.leave(),

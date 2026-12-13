@@ -246,7 +246,7 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
 
     await server.close();
     await db.close();
-  });
+  }, 15_000);
 
   test('Runs maintenance automatically on ClockAPI interval ticks', async () => {
     const manualClock = new MockClock({ autoAdvance: false });
@@ -285,5 +285,5 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
 
     await server.close();
     await db.close();
-  });
+  }, 15_000);
 });

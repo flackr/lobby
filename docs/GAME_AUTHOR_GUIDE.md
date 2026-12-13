@@ -17,7 +17,7 @@ Include the bundled SDK (`lobby.min.js`) from your Lobby server (which serves `d
 Or import directly in a TypeScript/ESM project:
 
 ```ts
-import { LobbyClient, State } from './src/library/index.ts';
+import { LobbyClient } from './src/library/index.ts';
 ```
 
 Initialize a client pointing at your Lobby server (pass `persistSession: true` so the player stays signed in across reloads):
@@ -104,54 +104,89 @@ The Lobby server operator sets a default and per-`base_url` approval policy (`de
 
 ---
 
-## 4. Define Shared State
+## 4. Shared Game State
 
-Declare your game's shared state with `room.defineState(schema)` using the consistency primitive that fits each field:
+Every joined room exposes a live shared dictionary at **`room.state`** (and you can optionally set default initial values with `room.defineState(defaults)`). Navigate to any key directly as a property (`state.messages`, `state.topic`)—or via `.at(key)` for dynamic keys like emojis, usernames, or client IDs—and call operations directly on that key:
 
-| Primitive | Mutator | Ordering & Consistency | Persisted? | Best For |
-| :--- | :--- | :--- | :--- | :--- |
-| `State.ordered(initial)` | `await state.set(field, value)` | Strict global broadcaster order (`seq`) | Yes (in `persisted` rooms) | Game phase, board state, turn index |
-| `State.orderedList(initial)` | `await state.push(field, item)` | Strict global broadcaster append (safe under concurrency) | Yes (in `persisted` rooms) | Chat messages, move log, event feed |
-| `State.lww(initial)` | `await state.set(field, value)` | Eventually consistent Last-Write-Wins (server-anchored HLC) | In snapshots | Room topic, banner, player status |
-| `State.counterMap()` | `await state.add(field, key, delta)` | Eventually consistent commutative sums (deduplicated) | In snapshots | Votes, emoji reactions, score tallies |
-| `State.transient()` | `state.sendTransient(field, value)` | Unreliable, unordered WebRTC channel (per-peer map) | **Never** | Typing indicators, mouse cursors, aiming |
+| Operation | Behavior |
+| :--- | :--- |
+| `.get()` | Reads the current plain JS value at this key (or the full dictionary at root `state.get()`). |
+| `.set(value, opts?)` | Sets/clobbers the target key (newest `(seq, hlc)` wins). |
+| `.push(item, opts?)` | Appends `item` to an array (auto-initializes `[]` if unset; rejects with `TypeError` if the target holds a non-array). |
+| `.add(delta, opts?)` | Adds `delta` to a number (auto-initializes `0` if unset; rejects with `TypeError` if the target holds a non-number; resets cleanly after a newer `.set()`). |
+| `.delete(opts?)` | Deletes the target key. |
+| `.on((node, change) => ...)` | Subscribes to changes at this key or any nested descendant; receives the subscribed `node` and a `change` descriptor (`op`, `path`, `relativePath`, `item`, `delta`, `value`, `source`, `seq`), and returns an `unsubscribe()` function. |
 
-### Example Schema (from `examples/chat/app.js`)
+### Consistency Tiers (`ordered`, `eventual`, `transient`)
+
+Every operation defaults to **`eventual`** and can target any of Lobby's three consistency tiers via a prefix (`state.ordered.*`, `state.eventual.*`, `state.transient.*`) or `{ consistency }` option:
+
+| Tier | Delivery & Persistence | Conflict Resolution | Best For |
+| :--- | :--- | :--- | :--- |
+| **`ordered`** | Sequenced by broadcaster (`seq`); persisted to PostgreSQL in `persisted` rooms | Strict global order; supersedes any older `eventual` or `transient` writes | Chat log, turns, board updates, match results |
+| **`eventual`** *(default)* | Direct signed P2P broadcast; included in snapshots | Causal `(baseSeq, hlc)` comparison; rejects updates based on stale ordered state | Room topic, emoji reactions, votes, scores |
+| **`transient`** | Unreliable, unordered WebRTC channel; **never** persisted or snapshotted | Causal `(baseSeq, hlc)` comparison; rejects stale/out-of-order packets | Typing indicators, mouse cursors, aiming |
+
+### Example (from `examples/chat/app.js`)
 
 ```js
+// room.state works immediately; defineState() optionally configures default values
 const state = room.defineState({
-  messages: lobby.State.orderedList([]),
-  topic: lobby.State.lww('General'),
-  reactions: lobby.State.counterMap(),
-  presence: lobby.State.transient(),
+  messages: [],
+  topic: 'General',
+  reactions: {},
+  presence: {},
 });
 
-// Subscribe to reactive updates (fires for local, remote, snapshot, and replay updates)
-state.on('change:messages', (messages) => renderMessages(messages));
-state.on('change:topic', (topic) => renderTopic(topic));
-state.on('change:reactions', (reactions) => renderReactions(reactions));
-state.on('change:presence', (presenceMap) => renderTyping(presenceMap));
+// Subscribe directly on keys: callbacks receive (node, change) and return an unsubscribe function.
+// Inspecting `change` avoids re-reading an entire array or dictionary when only one item/key changed:
+const unsubMessages = state.messages.on((node, change) => {
+  if (change.op === 'push' && change.relativePath.length === 0) {
+    appendMessage(change.item);
+  } else {
+    renderMessages(node.get() || []);
+  }
+});
+const unsubReactions = state.reactions.on((node, change) => {
+  if (change.relativePath.length === 1) {
+    const emoji = change.relativePath[0];
+    updateReactionCount(emoji, node.at(emoji).get());
+  } else {
+    renderReactions(node.get() || {});
+  }
+});
+const unsubTopic = state.topic.on((node) => renderTopic(node.get()));
+const unsubPresence = state.presence.on((node) => renderTyping(node.get()));
 
 // Wait for initial hydration (from PostgreSQL in persisted rooms, or broadcaster over WebRTC in p2p_only rooms)
 await state.ready;
+
+// Stop observing whenever a UI view unmounts or the player leaves:
+unsubMessages();
+unsubReactions();
+unsubTopic();
+unsubPresence();
 ```
 
-### Mutating State & Confirmation Promises
-
-All non-transient mutations return a **Promise** that resolves once confirmed:
+### Mutating State, Batching & Confirmation Promises
 
 ```js
-// Ordered append — resolves after broadcaster orders (and server persists in persisted rooms)
-await state.push('messages', { alias: 'Alice', text: 'Hello!' });
+// Ordered append — resolves once sequenced by the broadcaster (and persisted in persisted rooms)
+await state.ordered.messages.push({ alias: 'Alice', text: 'Hello!' });
 
-// LWW assignment — anchored to synchronized server time (HLC)
-await state.set('topic', 'Tournament Round 1');
+// Batching without awaiting each step preserves exact call order:
+state.ordered.roundEvents.set([]);
+state.ordered.roundEvents.push({ type: 'start' });
+state.ordered.roundEvents.push({ type: 'spawn', player: 'Alice' });
 
-// Commutative addition — converges identically regardless of arrival order
-await state.add('reactions', '🔥', 1);
+// Eventual assignment (default) applies locally right away so chained reads/writes work synchronously:
+state.players.set({});
+state.players.alice.set({ score: 0 });
+state.players.alice.score.add(10);
+console.log(state.players.alice.score.get()); // 10
 
-// Transient — fire-and-forget over unreliable WebRTC data channel
-state.sendTransient('presence', { alias: 'Alice', typing: true });
+// Transient — fire-and-forget over unreliable WebRTC data channel (game cleans up keys as needed)
+state.transient.presence.at(room.clientId).set({ alias: 'Alice', typing: true });
 ```
 
 ---

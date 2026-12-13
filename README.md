@@ -173,31 +173,42 @@ See the **[Game Author Guide (`docs/GAME_AUTHOR_GUIDE.md`)](docs/GAME_AUTHOR_GUI
 **Quick Example:**
 
 ```js
-const client = new lobby.LobbyClient({ serverUrl: 'http://localhost:8000' });
+const client = new lobby.LobbyClient({
+  serverUrl: 'http://localhost:8000',
+  persistSession: true,
+});
 
 // Authenticate via redirect (or client.authenticateWithPopup({ scopes: ['profile', 'rooms'] }))
-const auth = await client.handleRedirectCallback();
+const auth =
+  (await client.handleRedirectCallback()) || (await client.restoreSession());
 if (!auth) {
   await client.startRedirectAuth({ scopes: ['profile', 'rooms'] });
 }
 
 const room = await client.joinRoom({ code: 'ABC123' });
+// room.state is immediately available; defineState() optionally supplies default values
 const chat = room.defineState({
-  messages: lobby.State.orderedList([]),
-  topic: lobby.State.lww('General'),
-  reactions: lobby.State.counterMap(),
-  presence: lobby.State.transient(),
+  messages: [],
+  topic: 'General',
+  reactions: {},
+  presence: {},
 });
 
-chat.on('change:messages', (messages) => console.log('Messages:', messages));
-chat.on('change:reactions', (reactions) => console.log('Reactions:', reactions));
-chat.on('change:presence', (presence) => console.log('Typing:', presence));
+const stopMessages = chat.messages.on((node, change) => {
+  if (change.op === 'push') console.log('New message:', change.item);
+  else console.log('Messages:', node.get());
+});
+chat.reactions.on((node) => console.log('Reactions:', node.get()));
+chat.presence.on((node) => console.log('Typing:', node.get()));
 await chat.ready;
 
-await chat.push('messages', { alias: auth.user.alias, text: 'Hello!' });
-await chat.set('topic', 'Game Night');
-await chat.add('reactions', '🔥', 1);
-chat.sendTransient('presence', { alias: auth.user.alias, typing: false });
+await chat.ordered.messages.push({ alias: auth.user.alias, text: 'Hello!' });
+await chat.topic.set('Game Night');
+await chat.reactions.at('🔥').add(1);
+chat.transient.presence.at(room.clientId).set({ alias: auth.user.alias, typing: false });
+
+// Stop observing when done:
+stopMessages();
 ```
 
 ## Architecture Overview

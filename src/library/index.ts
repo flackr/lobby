@@ -42,10 +42,17 @@ import type {
 } from '../common/types.ts';
 import { computePartialMeshNeighbors, PeerMesh } from './mesh.ts';
 import {
+  compareVersion,
   SharedState,
-  State,
+  type ConsistencyMode,
+  type MutationOptions,
   type SerializedSharedState,
-  type StateSchema,
+  type SharedStateRoot,
+  type StateChange,
+  type StateChangeMeta,
+  type StateChangeOp,
+  type StateNode,
+  type VersionStamp,
 } from './sync.ts';
 import {
   computeSpatialMix,
@@ -64,8 +71,8 @@ import {
 } from './voice.ts';
 
 export {
-  State,
   SharedState,
+  compareVersion,
   ServerTimeSync,
   HybridLogicalClock,
   compareHlc,
@@ -76,7 +83,14 @@ export {
 };
 export type {
   HlcTimestamp,
-  StateSchema,
+  ConsistencyMode,
+  MutationOptions,
+  VersionStamp,
+  StateChange,
+  StateChangeOp,
+  StateChangeMeta,
+  StateNode,
+  SharedStateRoot,
   SerializedSharedState,
   AuthTokenResponse,
   RoomSummary,
@@ -207,11 +221,6 @@ export class LobbyRoom {
 
   #broadcasterClientId: string | null;
   #epoch: number;
-  #initialSnapshot: RoomJoinedPayload['snapshot'];
-  #initialEvents: RoomJoinedPayload['events'];
-  #snapshotIntervalMs: number;
-  #snapshotEventThreshold: number;
-  #autoSnapshotTimer: boolean;
   #broadcasterOnlyWs: boolean;
   #detached: boolean = false;
   #reconnecting: boolean = false;
@@ -221,7 +230,7 @@ export class LobbyRoom {
     string,
     { resolve: (msg: WireMessage) => void; reject: (err: Error) => void }
   > = new Map();
-  #state: SharedState<StateSchema> | null = null;
+  #state: SharedState;
   #broadcasterListeners: Set<
     (broadcasterClientId: string | null, epoch: number) => void
   > = new Set();
@@ -273,11 +282,6 @@ export class LobbyRoom {
     this.#hlc = new HybridLogicalClock(this.#clientId, this.#timeSync);
     this.#broadcasterClientId = params.joined.broadcasterClientId;
     this.#epoch = params.joined.epoch;
-    this.#initialSnapshot = params.joined.snapshot;
-    this.#initialEvents = params.joined.events;
-    this.#snapshotIntervalMs = params.snapshotIntervalMs;
-    this.#snapshotEventThreshold = params.snapshotEventThreshold;
-    this.#autoSnapshotTimer = params.autoSnapshotTimer;
     this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
 
     const selfEntry = params.joined.peers.find(
@@ -338,6 +342,36 @@ export class LobbyRoom {
     for (const peer of params.joined.peers) {
       this.#mesh.addPeer(peer);
     }
+
+    this.#state = new SharedState(
+      {
+        roomId: this.#room.id,
+        persistenceMode: this.#room.persistence_mode,
+        localClientId: this.#clientId,
+        localUserId: this.#userId,
+        localKid: this.#kid,
+        localPrivateKey: this.#privateKey,
+        localPublicKeys: this.#localPublicKeys,
+        clock: this.#clock,
+        crypto: this.#crypto,
+        hlc: this.#hlc,
+        mesh: this.#mesh,
+        getBroadcasterClientId: () => this.#broadcasterClientId,
+        getEpoch: () => this.#epoch,
+        commitEventsToServer: (epoch, events) =>
+          this.#commitEventsToServer(epoch, events),
+        commitSnapshotToServer: (epoch, lastSeq, serialized, watermark) =>
+          this.#commitSnapshotToServer(epoch, lastSeq, serialized, watermark),
+        snapshotIntervalMs: params.snapshotIntervalMs,
+        snapshotEventThreshold: params.snapshotEventThreshold,
+        autoSnapshotTimer: params.autoSnapshotTimer,
+      },
+      {
+        snapshot: params.joined.snapshot,
+        events: params.joined.events,
+      }
+    );
+
     if (params.earlyMessages) {
       for (const raw of params.earlyMessages) {
         this.#handleWsMessage(raw);
@@ -381,6 +415,10 @@ export class LobbyRoom {
 
   get mesh(): PeerMesh {
     return this.#mesh;
+  }
+
+  get state(): SharedStateRoot<Record<string, unknown>> {
+    return this.#state.proxy;
   }
 
   get voice(): VoiceChat {
@@ -513,49 +551,23 @@ export class LobbyRoom {
     }
   }
 
-  defineState<S extends StateSchema>(schema: S): SharedState<S> {
-    if (this.#state) {
-      this.#state.destroy();
+  /**
+   * Configures optional default values on the room's shared state dictionary
+   * and returns the typed state proxy.
+   */
+  defineState<T extends Record<string, unknown>>(
+    defaults?: T
+  ): SharedStateRoot<T> {
+    if (defaults) {
+      this.#state.setDefaults(defaults);
     }
-    const state = new SharedState<S>(
-      schema,
-      {
-        roomId: this.#room.id,
-        persistenceMode: this.#room.persistence_mode,
-        localClientId: this.#clientId,
-        localUserId: this.#userId,
-        localKid: this.#kid,
-        localPrivateKey: this.#privateKey,
-        localPublicKeys: this.#localPublicKeys,
-        clock: this.#clock,
-        crypto: this.#crypto,
-        hlc: this.#hlc,
-        mesh: this.#mesh,
-        getBroadcasterClientId: () => this.#broadcasterClientId,
-        getEpoch: () => this.#epoch,
-        commitEventsToServer: (epoch, events) =>
-          this.#commitEventsToServer(epoch, events),
-        commitSnapshotToServer: (epoch, lastSeq, serialized, watermark) =>
-          this.#commitSnapshotToServer(epoch, lastSeq, serialized, watermark),
-        snapshotIntervalMs: this.#snapshotIntervalMs,
-        snapshotEventThreshold: this.#snapshotEventThreshold,
-        autoSnapshotTimer: this.#autoSnapshotTimer,
-      },
-      {
-        snapshot: this.#initialSnapshot,
-        events: this.#initialEvents,
-      }
-    );
-    this.#state = state as unknown as SharedState<StateSchema>;
-    return state;
+    return this.#state.proxy as unknown as SharedStateRoot<T>;
   }
 
   async waitForMesh(targetClientIds?: string[]): Promise<void> {
     await this.#mesh.waitForPeers(targetClientIds);
     if (this.#broadcasterOnlyWs && !this.isBroadcaster) {
-      if (this.#state) {
-        await this.#state.ready;
-      }
+      await this.#state.ready;
       this.detachServerWs();
     }
   }
@@ -577,9 +589,7 @@ export class LobbyRoom {
   }
 
   async commitSnapshot(): Promise<void> {
-    if (this.#state) {
-      await this.#state.commitSnapshot();
-    }
+    await this.#state.commitSnapshot();
   }
 
   async leave(): Promise<void> {
@@ -587,10 +597,7 @@ export class LobbyRoom {
       return;
     }
     this.#left = true;
-    if (this.#state) {
-      this.#state.destroy();
-      this.#state = null;
-    }
+    this.#state.destroy();
     this.#voice.destroy();
     this.#mesh.close();
     if (this.#ws && this.#ws.readyState === 1) {

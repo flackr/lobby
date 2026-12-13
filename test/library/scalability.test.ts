@@ -3,19 +3,15 @@ import { beforeAll, describe, expect, test } from '@jest/globals';
 import { MockEnvironment } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
-import {
-  LobbyClient,
-  State,
-  type StateSchema,
-} from '../../src/library/index.ts';
+import { LobbyClient } from '../../src/library/index.ts';
 
-const gameSchema = {
-  phase: State.ordered<'lobby' | 'playing' | 'overtime'>('lobby'),
-  turn: State.ordered<number>(0),
-  motd: State.lww<string>('initial'),
-  votes: State.counterMap(),
-  cursors: State.transient<{ x: number; y: number }>(),
-} satisfies StateSchema;
+const gameDefaults = {
+  phase: 'lobby' as 'lobby' | 'playing' | 'overtime',
+  turn: 0,
+  motd: 'initial',
+  votes: {} as Record<string, number>,
+  cursors: {} as Record<string, { x: number; y: number }>,
+};
 
 async function createSdkPlayer(
   world: MockEnvironment,
@@ -123,9 +119,9 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
     const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
     const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
 
-    const aliceState = aliceRoom.defineState(gameSchema);
-    const bobState = bobRoom.defineState(gameSchema);
-    const cathyState = cathyRoom.defineState(gameSchema);
+    const aliceState = aliceRoom.defineState(gameDefaults);
+    const bobState = bobRoom.defineState(gameDefaults);
+    const cathyState = cathyRoom.defineState(gameDefaults);
     await Promise.all([aliceState.ready, bobState.ready, cathyState.ready]);
 
     const allIds = [aliceRoom.clientId, bobRoom.clientId, cathyRoom.clientId];
@@ -141,11 +137,11 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
     expect(bobRoom.isServerWsConnected).toBe(false);
     expect(cathyRoom.isServerWsConnected).toBe(false);
 
-    // Detached peers continue mutating ordered, LWW, and counterMap state over WebRTC.
-    await bobState.set('phase', 'playing');
-    await cathyState.set('turn', 1);
-    await bobState.add('votes', 'map_1', 1);
-    await cathyState.add('votes', 'map_1', 1);
+    // Detached peers continue mutating ordered and eventual state over WebRTC.
+    await bobState.ordered.phase.set('playing');
+    await cathyState.ordered.turn.set(1);
+    await bobState.votes.at('map_1').add(1);
+    await cathyState.votes.at('map_1').add(1);
     await clock.advanceUntilIdle();
     await Promise.all([
       aliceState.flush(),
@@ -153,9 +149,9 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
       cathyState.flush(),
     ]);
 
-    expect(aliceState.get('phase')).toBe('playing');
-    expect(bobState.get('turn')).toBe(1);
-    expect(cathyState.get('votes')).toEqual({ map_1: 2 });
+    expect(aliceState.phase.get()).toBe('playing');
+    expect(bobState.turn.get()).toBe(1);
+    expect(cathyState.votes.get()).toEqual({ map_1: 2 });
 
     // Broadcaster Alice drops -> detached Bob and Cathy detect WebRTC close,
     // automatically reconnect WS to server, and elect a new broadcaster at epoch >= 2!
@@ -179,12 +175,12 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
     expect(bobRoom.broadcasterClientId).toBe(cathyRoom.broadcasterClientId);
 
     // Subsequent ordered mutation commits cleanly under the newly elected broadcaster!
-    await cathyState.set('turn', 2);
+    await cathyState.ordered.turn.set(2);
     await clock.advanceUntilIdle();
     await Promise.all([bobState.flush(), cathyState.flush()]);
 
-    expect(bobState.get('turn')).toBe(2);
-    expect(cathyState.get('turn')).toBe(2);
+    expect(bobState.turn.get()).toBe(2);
+    expect(cathyState.turn.get()).toBe(2);
 
     await Promise.all([bobRoom.leave(), cathyRoom.leave()]);
     await server.close();
@@ -239,7 +235,7 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
     const states = [];
     for (const player of players) {
       const room = await player.sdk.joinRoom({ roomId: created.id });
-      const state = room.defineState(gameSchema);
+      const state = room.defineState(gameDefaults);
       rooms.push(room);
       states.push(state);
     }
@@ -263,23 +259,23 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
     );
     expect(remotePeerIdx).toBeGreaterThan(0);
 
-    // Multi-hop ordered mutations, LWW assignment, and additive votes from across the overlay.
-    await states[remotePeerIdx].set('phase', 'playing');
-    await states[remotePeerIdx].set('turn', 7);
-    await states[0].set('motd', 'first-partial');
+    // Multi-hop ordered mutations, eventual assignment, and additive votes from across the overlay.
+    await states[remotePeerIdx].ordered.phase.set('playing');
+    await states[remotePeerIdx].ordered.turn.set(7);
+    await states[0].motd.set('first-partial');
     await clock.advanceBy(50);
-    await states[remotePeerIdx].set('motd', 'multi-hop-lww-wins');
-    await Promise.all(states.map((s) => s.add('votes', 'arena', 1)));
+    await states[remotePeerIdx].motd.set('multi-hop-lww-wins');
+    await Promise.all(states.map((s) => s.votes.at('arena').add(1)));
 
     await clock.advanceUntilIdle();
     await Promise.all(states.map((s) => s.flush()));
 
     // All 8 peers converge to 100% identical state with verified originator signatures!
     for (const state of states) {
-      expect(state.get('phase')).toBe('playing');
-      expect(state.get('turn')).toBe(7);
-      expect(state.get('motd')).toBe('multi-hop-lww-wins');
-      expect(state.get('votes')).toEqual({ arena: 8 });
+      expect(state.phase.get()).toBe('playing');
+      expect(state.turn.get()).toBe(7);
+      expect(state.motd.get()).toBe('multi-hop-lww-wins');
+      expect(state.votes.get()).toEqual({ arena: 8 });
     }
 
     await Promise.all(rooms.map((r) => r.leave()));
@@ -322,8 +318,8 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
 
     const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
     const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
-    const aliceState = aliceRoom.defineState(gameSchema);
-    const bobState = bobRoom.defineState(gameSchema);
+    const aliceState = aliceRoom.defineState(gameDefaults);
+    const bobState = bobRoom.defineState(gameDefaults);
     await Promise.all([aliceState.ready, bobState.ready]);
 
     await Promise.all([
@@ -335,20 +331,20 @@ describe('Phase 6 scalability: broadcaster-only WS, partial mesh & relay fallbac
     expect(aliceRoom.mesh.isPeerRelayed(bobRoom.clientId)).toBe(true);
     expect(bobRoom.mesh.isPeerRelayed(aliceRoom.clientId)).toBe(true);
 
-    // Ordered, LWW, and additive counterMap state all work seamlessly over relay.
-    await bobState.set('phase', 'playing');
-    await aliceState.set('turn', 3);
-    await bobState.set('motd', 'relayed-over-ws');
-    await aliceState.add('votes', 'co-op', 1);
-    await bobState.add('votes', 'co-op', 2);
+    // Ordered and eventual state all work seamlessly over relay.
+    await bobState.ordered.phase.set('playing');
+    await aliceState.ordered.turn.set(3);
+    await bobState.motd.set('relayed-over-ws');
+    await aliceState.votes.at('co-op').add(1);
+    await bobState.votes.at('co-op').add(2);
     await clock.advanceUntilIdle();
     await Promise.all([aliceState.flush(), bobState.flush()]);
 
-    expect(aliceState.get('phase')).toBe('playing');
-    expect(bobState.get('turn')).toBe(3);
-    expect(aliceState.get('motd')).toBe('relayed-over-ws');
-    expect(aliceState.get('votes')).toEqual({ 'co-op': 3 });
-    expect(bobState.get('votes')).toEqual({ 'co-op': 3 });
+    expect(aliceState.phase.get()).toBe('playing');
+    expect(bobState.turn.get()).toBe(3);
+    expect(aliceState.motd.get()).toBe('relayed-over-ws');
+    expect(aliceState.votes.get()).toEqual({ 'co-op': 3 });
+    expect(bobState.votes.get()).toEqual({ 'co-op': 3 });
 
     await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
     await server.close();

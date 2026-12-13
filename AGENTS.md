@@ -49,7 +49,7 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   ├── GAME_AUTHOR_GUIDE.md     # Guide for game authors integrating the Lobby client SDK
 │   └── PLAN.md                  # Phased implementation roadmap and deterministic test targets
 ├── examples/
-│   └── chat/                    # Runnable P2P chat example using dist/lobby.min.js (orderedList, LWW, counterMap, transient)
+│   └── chat/                    # Runnable P2P chat & voice example using dist/lobby.min.js
 ├── src/
 │   ├── common/                  # Shared abstractions, types, and utilities (used by server, client, and tests)
 │   │   ├── interfaces.ts        # ClockAPI, WebSocketInterface, RTCPeerConnectionInterface, RTCDataChannelInterface
@@ -75,7 +75,7 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   ├── library/                 # Client SDK bundled for games -> dist/lobby.min.js (IIFE global `lobby`)
 │   │   ├── index.ts             # LobbyClient, LobbyRoom, auth/session/room helpers, public SDK exports
 │   │   ├── mesh.ts              # PeerMesh (authenticated full-mesh WebRTC + ordered/eventual/transient channels)
-│   │   ├── sync.ts              # SharedState, State schema builders (ordered, LWW, counterMap, transient), snapshots
+│   │   ├── sync.ts              # SharedState dictionary + Proxy API (ordered/eventual/transient with (seq, hlc) ordering)
 │   │   └── voice.ts             # VoiceChat (opt-in WebRTC voice, spatial audio pan/fade, PTT, VAD, per-peer levels)
 │   └── public/                  # Lobby web UI -> dist/bundle.min.js + copied HTML/CSS
 │       ├── index.html

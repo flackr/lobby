@@ -323,9 +323,9 @@
           </div>
         </div>
 
-        <!-- LWW shared field: editable room topic -->
+        <!-- Eventual set: editable room topic -->
         <form id="topic-form" class="row" style="margin-top: 1rem">
-          <span class="muted">Topic (LWW):</span>
+          <span class="muted">Topic:</span>
           <input
             id="topic-input"
             class="grow"
@@ -334,7 +334,7 @@
           <button type="submit" class="secondary">Update Topic</button>
         </form>
 
-        <!-- CounterMap shared field: additive emoji reactions -->
+        <!-- Eventual add: additive emoji reactions -->
         <div class="reactions">
           <button class="reaction-btn" data-emoji="👍">
             👍 <span data-count="👍">0</span>
@@ -347,10 +347,10 @@
           </button>
         </div>
 
-        <!-- OrderedList shared field: strictly ordered chat log -->
+        <!-- Ordered push: strictly ordered chat log -->
         <ul id="messages"></ul>
 
-        <!-- Transient shared field: live typing presence -->
+        <!-- Transient set: live typing presence -->
         <div id="typing-indicator" class="muted"></div>
 
         <form id="message-form" class="row">

@@ -268,24 +268,24 @@ const client = new LobbyClient({
 await client.authenticate({ mode: 'redirect', scopes: ['profile', 'rooms'] });
 const room = await client.joinRoom({ code: 'ABCD' });
 
-// Define a shared state schema with per-field consistency models
+// room.state is available immediately; defineState() sets optional initial defaults
 const game = room.defineState({
-  phase: State.ordered<'lobby' | 'playing' | 'done'>('lobby'),
-  board: State.ordered<BoardState>(initialBoard),
-  motd: State.lww<string>(''),              // Last-Write-Wins assignment
-  votes: State.counterMap(),                // Additive/commutative values
-  cursors: State.transient<Map<string, { x: number; y: number }>>(),
+  phase: 'lobby',
+  board: initialBoard,
+  motd: '',
+  votes: {},
+  cursors: {},
 });
 
-// Reactive notifications when state changes (local or remote)
-game.on('change:board', (board, meta) => renderBoard(board));
-game.on('change:votes', (votes) => renderVotes(votes));
-game.on('change:cursors', (cursors) => renderCursors(cursors));
+// Reactive notifications when state changes (local or remote); returns an unsubscribe function
+const unsubBoard = game.board.on((node, change) => renderBoard(node.get(), change));
+game.votes.on((node, change) => renderVotes(node.get(), change));
+game.cursors.on((node, change) => renderCursors(node.get(), change));
 
-// Mutations return promises that resolve when confirmed
-await game.set('phase', 'playing');         // Resolves when ordered & confirmed
-await game.add('votes', 'map_forest', 1);   // Resolves when merged/broadcast
-game.sendTransient('cursors', { x: 42, y: 108 });
+// Operations choose consistency explicitly (default: 'eventual'), with unified (seq, hlc) causal ordering
+await game.ordered.phase.set('playing');                        // Resolves when ordered & confirmed
+await game.votes.at('map_forest').add(1);                       // Eventual commutative add
+game.transient.cursors.at(room.clientId).set({ x: 42, y: 108 }); // Transient unreliable update
 ```
 
 ### Key SDK Properties

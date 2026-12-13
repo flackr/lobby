@@ -1,15 +1,16 @@
 /* global lobby */
 
-// Shared state schema demonstrating all four Lobby consistency primitives:
-//  - orderedList: strictly ordered chat messages (append-safe across concurrent senders)
-//  - lww:         last-write-wins room topic anchored to server time (HLC)
-//  - counterMap:  additive/commutative emoji reaction counters
-//  - transient:   ephemeral typing indicators sent over an unreliable WebRTC channel
-const CHAT_SCHEMA = {
-  messages: lobby.State.orderedList([]),
-  topic: lobby.State.lww('General'),
-  reactions: lobby.State.counterMap(),
-  presence: lobby.State.transient(),
+// Default initial values for the room's shared state dictionary.
+// Any key can be updated with ordered, eventual (default), or transient consistency:
+//  - state.ordered.messages.push(...)         strict broadcaster order + persisted
+//  - state.topic.set(...)                     eventual P2P update (latest HLC wins)
+//  - state.reactions.at(emoji).add(1)         eventual commutative addition
+//  - state.transient.presence.at(id).set(...) ephemeral unreliable WebRTC update
+const CHAT_DEFAULTS = {
+  messages: [],
+  topic: 'General',
+  reactions: {},
+  presence: {},
 };
 
 const serverUrlInput = document.getElementById('server-url');
@@ -31,6 +32,7 @@ let activeRoom = null;
 let activeState = null;
 let typingTimer = null;
 let copyResetTimer = null;
+let unsubState = [];
 let unsubVoice = [];
 // Per-peer UI spatial coordinates: { panX (-10..10), distance (0..20) }
 const peerSpatialUi = new Map();
@@ -157,21 +159,33 @@ async function refreshRoomList() {
   }
 }
 
+function appendMessage(msg) {
+  const listEl = document.getElementById('messages');
+  const li = document.createElement('li');
+  const author = document.createElement('span');
+  author.className = 'msg-author';
+  author.textContent = `${msg.alias}:`;
+  const body = document.createElement('span');
+  body.textContent = msg.text;
+  li.appendChild(author);
+  li.appendChild(body);
+  listEl.appendChild(li);
+  listEl.scrollTop = listEl.scrollHeight;
+}
+
 function renderMessages(messages) {
   const listEl = document.getElementById('messages');
   listEl.innerHTML = '';
   for (const msg of messages) {
-    const li = document.createElement('li');
-    const author = document.createElement('span');
-    author.className = 'msg-author';
-    author.textContent = `${msg.alias}:`;
-    const body = document.createElement('span');
-    body.textContent = msg.text;
-    li.appendChild(author);
-    li.appendChild(body);
-    listEl.appendChild(li);
+    appendMessage(msg);
   }
-  listEl.scrollTop = listEl.scrollHeight;
+}
+
+function updateReactionCount(emoji, count) {
+  const span = document.querySelector(`[data-count="${CSS.escape(emoji)}"]`);
+  if (span) {
+    span.textContent = String(count || 0);
+  }
 }
 
 function renderReactions(reactions) {
@@ -501,6 +515,10 @@ function renderParticipants() {
 }
 
 async function leaveActiveRoom() {
+  for (const unsub of unsubState) {
+    unsub();
+  }
+  unsubState = [];
   for (const unsub of unsubVoice) {
     unsub();
   }
@@ -520,16 +538,37 @@ async function enterRoom(joinOptions) {
     showLobbyError('');
     showVoiceError('');
     activeRoom = await client.joinRoom(joinOptions);
-    activeState = activeRoom.defineState(CHAT_SCHEMA);
+    activeState = activeRoom.defineState(CHAT_DEFAULTS);
 
-    // Subscribe to reactive updates for each shared field.
-    activeState.on('change:messages', renderMessages);
-    activeState.on('change:topic', (topic) => {
-      document.getElementById('topic-input').value = topic;
-    });
-    activeState.on('change:reactions', renderReactions);
-    activeState.on('change:presence', renderTyping);
-    activeRoom.onBroadcasterChange(updateRoleBadge);
+    // Subscribe directly on keys in the shared state dictionary.
+    // Each .on() callback receives (node, change) and returns an unsubscribe function.
+    unsubState = [
+      activeState.messages.on((node, change) => {
+        if (change.op === 'push' && change.relativePath.length === 0) {
+          // Incremental append — avoids re-reading or re-rendering the entire message list.
+          appendMessage(change.item);
+        } else {
+          renderMessages(node.get() || []);
+        }
+      }),
+      activeState.topic.on((node) => {
+        document.getElementById('topic-input').value = node.get() || '';
+      }),
+      activeState.reactions.on((node, change) => {
+        if (change.relativePath.length === 1) {
+          // Incremental single-emoji update — reads only the modified key.
+          const emoji = change.relativePath[0];
+          updateReactionCount(emoji, node.at(emoji).get());
+        } else {
+          renderReactions(node.get() || {});
+        }
+      }),
+      activeState.presence.on((node) => renderTyping(node.get() || {})),
+      activeRoom.onBroadcasterChange(updateRoleBadge),
+      activeRoom.mesh.onPeerLeft((leftClientId) => {
+        void activeState?.transient.presence.at(leftClientId).delete();
+      }),
+    ];
 
     // Subscribe to voice state, mic level meter, and participant list updates.
     unsubVoice = [
@@ -565,10 +604,10 @@ async function enterRoom(joinOptions) {
     // Encode the room code in the URL so the address bar (or Copy Invite Link) can be shared directly.
     setRoomCodeInUrl(activeRoom.room.code || null);
 
-    renderMessages(activeState.get('messages'));
-    document.getElementById('topic-input').value = activeState.get('topic');
-    renderReactions(activeState.get('reactions'));
-    renderTyping(activeState.get('presence'));
+    renderMessages(activeState.messages.get() || []);
+    document.getElementById('topic-input').value = activeState.topic.get() || '';
+    renderReactions(activeState.reactions.get() || {});
+    renderTyping(activeState.presence.get() || {});
     renderVoiceControls();
     renderParticipants();
     showSection('chat');
@@ -682,7 +721,7 @@ document
     event.preventDefault();
     const topic = document.getElementById('topic-input').value.trim();
     if (activeState && topic) {
-      await activeState.set('topic', topic);
+      await activeState.topic.set(topic);
     }
   });
 
@@ -690,18 +729,19 @@ for (const btn of document.querySelectorAll('.reaction-btn')) {
   btn.addEventListener('click', async () => {
     const emoji = btn.getAttribute('data-emoji');
     if (activeState && emoji) {
-      await activeState.add('reactions', emoji, 1);
+      await activeState.reactions.at(emoji).add(1);
     }
   });
 }
 
 document.getElementById('message-input').addEventListener('input', () => {
-  if (!activeState || !client?.session) return;
+  if (!activeState || !activeRoom || !client?.session) return;
   const alias = client.session.user.alias;
-  activeState.sendTransient('presence', { alias, typing: true });
+  const selfPresence = activeState.transient.presence.at(activeRoom.clientId);
+  void selfPresence.set({ alias, typing: true });
   clearTimeout(typingTimer);
   typingTimer = setTimeout(() => {
-    activeState?.sendTransient('presence', { alias, typing: false });
+    void selfPresence.set({ alias, typing: false });
   }, 1500);
 });
 
@@ -711,15 +751,14 @@ document
     event.preventDefault();
     const input = document.getElementById('message-input');
     const text = input.value.trim();
-    if (!text || !activeState || !client?.session) return;
+    if (!text || !activeState || !activeRoom || !client?.session) return;
     input.value = '';
     clearTimeout(typingTimer);
-    activeState.sendTransient('presence', {
-      alias: client.session.user.alias,
-      typing: false,
-    });
-    // Returns a confirmation Promise that resolves once ordered (and persisted in persisted rooms).
-    await activeState.push('messages', {
+    void activeState.transient.presence
+      .at(activeRoom.clientId)
+      .set({ alias: client.session.user.alias, typing: false });
+    // Ordered append: resolves once sequenced by the broadcaster (and persisted in persisted rooms).
+    await activeState.ordered.messages.push({
       userId: client.session.user.id,
       alias: client.session.user.alias,
       text,

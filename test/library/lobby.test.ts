@@ -4,11 +4,7 @@ import { MockEnvironment } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
 import type { ClockAPI } from '../../src/common/interfaces.ts';
-import {
-  LobbyClient,
-  State,
-  type StateSchema,
-} from '../../src/library/index.ts';
+import { LobbyClient } from '../../src/library/index.ts';
 
 function skewedClockApi(skewMs: number): ClockAPI {
   const api = clock.api();
@@ -20,13 +16,13 @@ function skewedClockApi(skewMs: number): ClockAPI {
   };
 }
 
-const gameSchema = {
-  phase: State.ordered<'lobby' | 'playing' | 'overtime'>('lobby'),
-  board: State.ordered<string[]>([]),
-  motd: State.lww<string>('welcome'),
-  votes: State.counterMap(),
-  cursors: State.transient<{ x: number; y: number }>(),
-} satisfies StateSchema;
+const gameDefaults = {
+  phase: 'lobby' as 'lobby' | 'playing' | 'overtime',
+  board: [] as string[],
+  motd: 'welcome',
+  votes: {} as Record<string, number>,
+  cursors: {} as Record<string, { x: number; y: number }>,
+};
 
 async function createAuthenticatedSdkPlayer(
   world: MockEnvironment,
@@ -150,9 +146,9 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     const bobRoom = await bob.sdk.joinRoom({ roomId: createdRoom.id });
     const cathyRoom = await cathy.sdk.joinRoom({ roomId: createdRoom.id });
 
-    const aliceState = aliceRoom.defineState(gameSchema);
-    const bobState = bobRoom.defineState(gameSchema);
-    const cathyState = cathyRoom.defineState(gameSchema);
+    const aliceState = aliceRoom.defineState(gameDefaults);
+    const bobState = bobRoom.defineState(gameDefaults);
+    const cathyState = cathyRoom.defineState(gameDefaults);
     await Promise.all([aliceState.ready, bobState.ready, cathyState.ready]);
 
     const allClientIds = [
@@ -178,15 +174,15 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     const aliceBoardHistory: string[][] = [];
     const bobBoardHistory: string[][] = [];
     const cathyBoardHistory: string[][] = [];
-    aliceState.on('change:board', (v) => aliceBoardHistory.push(v));
-    bobState.on('change:board', (v) => bobBoardHistory.push(v));
-    cathyState.on('change:board', (v) => cathyBoardHistory.push(v));
+    aliceState.board.on((node) => aliceBoardHistory.push(node.get()));
+    bobState.board.on((node) => bobBoardHistory.push(node.get()));
+    cathyState.board.on((node) => cathyBoardHistory.push(node.get()));
 
-    await aliceState.set('phase', 'playing');
+    await aliceState.ordered.phase.set('playing');
     await Promise.all([
-      aliceState.set('board', ['A1']),
-      bobState.set('board', ['B2']),
-      cathyState.set('board', ['C3']),
+      aliceState.ordered.board.set(['A1']),
+      bobState.ordered.board.set(['B2']),
+      cathyState.ordered.board.set(['C3']),
     ]);
     // Drain remaining P2P deliveries and async signature verifications.
     await clock.advanceUntilIdle();
@@ -196,17 +192,17 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
       cathyState.flush(),
     ]);
 
-    expect(aliceState.get('phase')).toBe('playing');
-    expect(bobState.get('phase')).toBe('playing');
-    expect(cathyState.get('phase')).toBe('playing');
+    expect(aliceState.phase.get()).toBe('playing');
+    expect(bobState.phase.get()).toBe('playing');
+    expect(cathyState.phase.get()).toBe('playing');
     // All 3 clients saw the exact same sequence of ordered board states!
     expect(aliceBoardHistory.length).toBe(3);
     expect(bobBoardHistory).toEqual(aliceBoardHistory);
     expect(cathyBoardHistory).toEqual(aliceBoardHistory);
 
-    // 2. Eventually consistent LWW assignment (Bob's raw clock was -7.5s behind,
+    // 2. Eventually consistent set (Bob's raw clock was -7.5s behind,
     //    but after ServerTimeSync his later write still cleanly wins!).
-    await aliceState.set('motd', 'first message');
+    await aliceState.motd.set('first message');
     await clock.advanceUntilIdle();
     await Promise.all([
       aliceState.flush(),
@@ -214,7 +210,7 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
       cathyState.flush(),
     ]);
     await clock.advanceBy(100);
-    await bobState.set('motd', 'second message wins');
+    await bobState.motd.set('second message wins');
     await clock.advanceUntilIdle();
     await Promise.all([
       aliceState.flush(),
@@ -222,16 +218,16 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
       cathyState.flush(),
     ]);
 
-    expect(aliceState.get('motd')).toBe('second message wins');
-    expect(bobState.get('motd')).toBe('second message wins');
-    expect(cathyState.get('motd')).toBe('second message wins');
+    expect(aliceState.motd.get()).toBe('second message wins');
+    expect(bobState.motd.get()).toBe('second message wins');
+    expect(cathyState.motd.get()).toBe('second message wins');
 
-    // 3. Eventually consistent additive counterMap (votes) converge across all peers.
+    // 3. Eventually consistent additive values (votes) converge across all peers.
     await Promise.all([
-      aliceState.add('votes', 'forest', 1),
-      bobState.add('votes', 'forest', 1),
-      cathyState.add('votes', 'desert', 1),
-      bobState.add('votes', 'desert', 2),
+      aliceState.votes.at('forest').add(1),
+      bobState.votes.at('forest').add(1),
+      cathyState.votes.at('desert').add(1),
+      bobState.votes.at('desert').add(2),
     ]);
     await clock.advanceUntilIdle();
     await Promise.all([
@@ -241,21 +237,23 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     ]);
 
     const expectedVotes = { forest: 2, desert: 3 };
-    expect(aliceState.get('votes')).toEqual(expectedVotes);
-    expect(bobState.get('votes')).toEqual(expectedVotes);
-    expect(cathyState.get('votes')).toEqual(expectedVotes);
+    expect(aliceState.votes.get()).toEqual(expectedVotes);
+    expect(bobState.votes.get()).toEqual(expectedVotes);
+    expect(cathyState.votes.get()).toEqual(expectedVotes);
 
     // 4. Transient cursor updates arrive over unreliable channel with simulated latency
     //    and write ZERO transient rows to room_events.
     const beforeCursorTime = world.clock.now();
     const bobCursorReceived = new Promise<number>((resolve) => {
-      bobState.on('change:cursors', (cursors) => {
-        if (cursors[aliceRoom.clientId]?.x === 42) {
+      bobState.cursors.on((node) => {
+        if (node.get()[aliceRoom.clientId]?.x === 42) {
           resolve(world.clock.now());
         }
       });
     });
-    aliceState.sendTransient('cursors', { x: 42, y: 99 });
+    await aliceState.transient.cursors
+      .at(aliceRoom.clientId)
+      .set({ x: 42, y: 99 });
     const cursorArrivalTime = await bobCursorReceived;
     // Average latency between Alice (20) and Bob (50) is 35ms.
     expect(cursorArrivalTime - beforeCursorTime).toBe(35);
@@ -270,7 +268,8 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     // 5. Broadcaster commits a snapshot after advancing past snapshotIntervalMs,
     //    then commits one post-snapshot ordered delta event.
     await clock.advanceBy(31_000);
-    await aliceState.set('board', ['FINAL_AFTER_SNAP']);
+    await aliceState.ordered.board.set(['FINAL_AFTER_SNAP']);
+    await aliceRoom.commitSnapshot();
     await clock.advanceUntilIdle();
 
     // Verify a snapshot row exists in PostgreSQL.
@@ -290,15 +289,17 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
       { latency: 30 }
     );
     const donaldRoom = await donald.sdk.joinRoom({ roomId: createdRoom.id });
-    const donaldState = donaldRoom.defineState(gameSchema);
+    const donaldState = donaldRoom.defineState(gameDefaults);
     await donaldState.ready;
     await donaldRoom.waitForMesh([...allClientIds, donaldRoom.clientId]);
     await clock.advanceUntilIdle();
 
-    expect(donaldState.get('phase')).toBe('playing');
-    expect(donaldState.get('board')).toEqual(['FINAL_AFTER_SNAP']);
-    expect(donaldState.get('motd')).toBe('second message wins');
-    expect(donaldState.get('votes')).toEqual(expectedVotes);
+    expect(donaldState.phase.get()).toBe('playing');
+    expect(donaldState.board.get()).toEqual(['FINAL_AFTER_SNAP']);
+    expect(donaldState.motd.get()).toBe('second message wins');
+    expect(donaldState.votes.get()).toEqual(expectedVotes);
+    // Transient cursors were NOT leaked into the snapshot!
+    expect(donaldState.cursors.get()).toEqual({});
 
     // 7. Async resume: all 4 peers leave, then Alice rejoins alone and restores full state from DB.
     await Promise.all([
@@ -312,13 +313,13 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     const aliceResumedRoom = await alice.sdk.joinRoom({
       roomId: createdRoom.id,
     });
-    const aliceResumedState = aliceResumedRoom.defineState(gameSchema);
+    const aliceResumedState = aliceResumedRoom.defineState(gameDefaults);
     await aliceResumedState.ready;
 
-    expect(aliceResumedState.get('phase')).toBe('playing');
-    expect(aliceResumedState.get('board')).toEqual(['FINAL_AFTER_SNAP']);
-    expect(aliceResumedState.get('motd')).toBe('second message wins');
-    expect(aliceResumedState.get('votes')).toEqual(expectedVotes);
+    expect(aliceResumedState.phase.get()).toBe('playing');
+    expect(aliceResumedState.board.get()).toEqual(['FINAL_AFTER_SNAP']);
+    expect(aliceResumedState.motd.get()).toBe('second message wins');
+    expect(aliceResumedState.votes.get()).toEqual(expectedVotes);
 
     await aliceResumedRoom.leave();
     await server.close();
@@ -366,26 +367,26 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
 
     const aliceRoom = await alice.sdk.joinRoom({ roomId: room.id });
     const bobRoom = await bob.sdk.joinRoom({ roomId: room.id });
-    const aliceState = aliceRoom.defineState(gameSchema);
-    const bobState = bobRoom.defineState(gameSchema);
+    const aliceState = aliceRoom.defineState(gameDefaults);
+    const bobState = bobRoom.defineState(gameDefaults);
     await Promise.all([aliceState.ready, bobState.ready]);
     await Promise.all([
       aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
       bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
     ]);
 
-    await aliceState.set('phase', 'playing');
-    await bobState.set('board', ['P2P_MOVE_1']);
-    await aliceState.set('motd', 'ephemeral chat');
-    await bobState.add('votes', 'map_a', 2);
+    await aliceState.ordered.phase.set('playing');
+    await bobState.ordered.board.set(['P2P_MOVE_1']);
+    await aliceState.motd.set('ephemeral chat');
+    await bobState.votes.at('map_a').add(2);
     await clock.advanceUntilIdle();
 
-    expect(aliceState.get('board')).toEqual(['P2P_MOVE_1']);
-    expect(bobState.get('phase')).toBe('playing');
+    expect(aliceState.board.get()).toEqual(['P2P_MOVE_1']);
+    expect(bobState.phase.get()).toBe('playing');
 
     // Late joiner Cathy hydrates directly from broadcaster Alice over WebRTC.
     const cathyRoom = await cathy.sdk.joinRoom({ roomId: room.id });
-    const cathyState = cathyRoom.defineState(gameSchema);
+    const cathyState = cathyRoom.defineState(gameDefaults);
     await cathyState.ready;
     await cathyRoom.waitForMesh([
       aliceRoom.clientId,
@@ -393,21 +394,21 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
       cathyRoom.clientId,
     ]);
 
-    expect(cathyState.get('phase')).toBe('playing');
-    expect(cathyState.get('board')).toEqual(['P2P_MOVE_1']);
-    expect(cathyState.get('motd')).toBe('ephemeral chat');
-    expect(cathyState.get('votes')).toEqual({ map_a: 2 });
+    expect(cathyState.phase.get()).toBe('playing');
+    expect(cathyState.board.get()).toEqual(['P2P_MOVE_1']);
+    expect(cathyState.motd.get()).toBe('ephemeral chat');
+    expect(cathyState.votes.get()).toEqual({ map_a: 2 });
 
     // Subsequent live mutation reaches all 3 peers.
-    await cathyState.set('board', ['P2P_MOVE_2']);
+    await cathyState.ordered.board.set(['P2P_MOVE_2']);
     await clock.advanceUntilIdle();
     await Promise.all([
       aliceState.flush(),
       bobState.flush(),
       cathyState.flush(),
     ]);
-    expect(aliceState.get('board')).toEqual(['P2P_MOVE_2']);
-    expect(bobState.get('board')).toEqual(['P2P_MOVE_2']);
+    expect(aliceState.board.get()).toEqual(['P2P_MOVE_2']);
+    expect(bobState.board.get()).toEqual(['P2P_MOVE_2']);
 
     // Assert ZERO rows were written to room_events!
     const dbEvents = await lobbyDb.query(
@@ -421,11 +422,11 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     await clock.advanceUntilIdle();
 
     const freshAliceRoom = await alice.sdk.joinRoom({ roomId: room.id });
-    const freshAliceState = freshAliceRoom.defineState(gameSchema);
+    const freshAliceState = freshAliceRoom.defineState(gameDefaults);
     await freshAliceState.ready;
-    expect(freshAliceState.get('phase')).toBe('lobby');
-    expect(freshAliceState.get('board')).toEqual([]);
-    expect(freshAliceState.get('votes')).toEqual({});
+    expect(freshAliceState.phase.get()).toBe('lobby');
+    expect(freshAliceState.board.get()).toEqual([]);
+    expect(freshAliceState.votes.get()).toEqual({});
 
     await freshAliceRoom.leave();
     await server.close();
@@ -475,9 +476,9 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     const bobRoom = await bob.sdk.joinRoom({ roomId: room.id });
     const cathyRoom = await cathy.sdk.joinRoom({ roomId: room.id });
 
-    const aliceState = aliceRoom.defineState(gameSchema);
-    const bobState = bobRoom.defineState(gameSchema);
-    const cathyState = cathyRoom.defineState(gameSchema);
+    const aliceState = aliceRoom.defineState(gameDefaults);
+    const bobState = bobRoom.defineState(gameDefaults);
+    const cathyState = cathyRoom.defineState(gameDefaults);
     await Promise.all([aliceState.ready, bobState.ready, cathyState.ready]);
     const allIds = [aliceRoom.clientId, bobRoom.clientId, cathyRoom.clientId];
     await Promise.all([
@@ -487,7 +488,7 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     ]);
 
     expect(aliceRoom.isBroadcaster).toBe(true);
-    await aliceState.set('phase', 'playing');
+    await aliceState.ordered.phase.set('playing');
     await clock.advanceUntilIdle();
 
     // Wait for Bob to be promoted when Alice leaves.
@@ -511,11 +512,11 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     expect(bobRoom.isBroadcaster).toBe(true);
 
     // Cathy submits an ordered mutation -> routes through new broadcaster Bob and commits to DB!
-    await cathyState.set('phase', 'overtime');
+    await cathyState.ordered.phase.set('overtime');
     await clock.advanceUntilIdle();
 
-    expect(bobState.get('phase')).toBe('overtime');
-    expect(cathyState.get('phase')).toBe('overtime');
+    expect(bobState.phase.get()).toBe('overtime');
+    expect(cathyState.phase.get()).toBe('overtime');
 
     await Promise.all([bobRoom.leave(), cathyRoom.leave()]);
     await server.close();
