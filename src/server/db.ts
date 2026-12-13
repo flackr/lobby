@@ -157,12 +157,41 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 3,
+    description: 'Add auth_codes table and scopes column on sessions',
+    up: async (client: PGInterface) => {
+      await client.query(`
+        CREATE TABLE auth_codes (
+            code TEXT PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            base_url TEXT NOT NULL,
+            redirect_uri TEXT NOT NULL,
+            scopes TEXT[] NOT NULL,
+            code_challenge TEXT NULL,
+            created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT now(),
+            expires_at TIMESTAMP WITH TIME ZONE NOT NULL,
+            used_at TIMESTAMP WITH TIME ZONE NULL
+        );
+      `);
+      await client.query(
+        `CREATE INDEX idx_auth_codes_expires_at ON auth_codes (expires_at);`
+      );
+      await client.query(
+        `CREATE INDEX idx_auth_codes_user_id ON auth_codes (user_id);`
+      );
+      await client.query(
+        `ALTER TABLE sessions ADD COLUMN scopes TEXT[] NULL;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {
   const sqlTables = [
     'verification_emails',
     'safe_names',
+    'auth_codes',
     'user_keys',
     'users',
     'sessions',

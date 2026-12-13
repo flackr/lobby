@@ -1,0 +1,451 @@
+import { describe, expect, test } from '@jest/globals';
+
+import { MockEnvironment, MockClient } from '../mock/environment.ts';
+import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
+import { bytesToBase64Url, generateUserKeyPair } from '../../src/common/crypto.ts';
+import type { AuthTokenResponse, UserInfo } from '../../src/common/types.ts';
+import type { ScopedRoomSummary } from '../../src/server/user.ts';
+
+async function computePkceChallenge(verifier: string): Promise<string> {
+  const digest = await globalThis.crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(verifier)
+  );
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+async function registerUser(
+  client: MockClient,
+  address: string,
+  options: {
+    username?: string | null;
+    password?: string | null;
+    alias?: string;
+  } = {}
+) {
+  const keys = await generateUserKeyPair();
+  const formData = new FormData();
+  if (options.username !== null) {
+    formData.set('username', options.username ?? 'authuser');
+  }
+  if (options.password !== null) {
+    formData.set('password', options.password ?? 'supersecret');
+  }
+  formData.set('alias', options.alias ?? 'Alice');
+  formData.set('algorithm', keys.algorithm);
+  formData.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+  formData.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+  const response = await client.fetch(`${address}/api/register`, {
+    method: 'POST',
+    body: formData,
+  });
+  expect(response.status).toBe(200);
+  return { response, keys };
+}
+
+describe('delegated authorization (auth codes & scoped sessions)', () => {
+  test('Issues and exchanges auth codes with PKCE S256 and prevents replay or mismatch', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const lobbyUiClient = world.createClient();
+    const gameClient = world.createClient();
+    const { keys } = await registerUser(lobbyUiClient, address, {
+      username: 'oauth-pkce-user',
+    });
+
+    const verifier = 'a-very-long-deterministic-pkce-code-verifier-1234567890';
+    const challenge = await computePkceChallenge(verifier);
+    const redirectUri = 'https://game-a.example/callback';
+
+    // User approves authorization in Lobby UI (first-party cookie session).
+    let response = await lobbyUiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        scope: 'profile rooms',
+        state: 'xyz-state',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+      }),
+    });
+    expect(response.status).toBe(200);
+    const authData = (await response.json()) as {
+      code: string;
+      redirectUri: string;
+      baseUrl: string;
+      scopes: string[];
+      state: string;
+    };
+    expect(authData.code).toBeTruthy();
+    expect(authData.baseUrl).toBe('https://game-a.example');
+    expect(authData.scopes).toEqual(['profile', 'rooms']);
+    expect(authData.state).toBe('xyz-state');
+
+    // Mismatched redirect_uri is rejected.
+    response = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: authData.code,
+        redirect_uri: 'https://evil.example/callback',
+        code_verifier: verifier,
+      }),
+    });
+    expect(response.status).toBe(400);
+
+    // Wrong PKCE verifier is rejected.
+    response = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: authData.code,
+        redirect_uri: redirectUri,
+        code_verifier: 'wrong-verifier',
+      }),
+    });
+    expect(response.status).toBe(400);
+
+    // Valid exchange succeeds and returns scoped Bearer token, synced key bundle, and serverTime.
+    response = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: authData.code,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      }),
+    });
+    expect(response.status).toBe(200);
+    const tokenData = (await response.json()) as AuthTokenResponse;
+    expect(tokenData.token).toBeTruthy();
+    expect(tokenData.tokenType).toBe('Bearer');
+    expect(tokenData.baseUrl).toBe('https://game-a.example');
+    expect(tokenData.scopes).toEqual(['profile', 'rooms']);
+    expect(tokenData.user.username).toBe('oauth-pkce-user');
+    expect(tokenData.key?.privateKeyJwk).toEqual(keys.privateKeyJwk);
+    expect(typeof tokenData.serverTime).toBe('number');
+    expect(tokenData.serverTime).toBeGreaterThan(0);
+
+    // Replaying the already-used auth code is rejected.
+    response = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code: authData.code,
+        redirect_uri: redirectUri,
+        code_verifier: verifier,
+      }),
+    });
+    expect(response.status).toBe(400);
+
+    await server.close();
+  });
+
+  test('Expires authorization codes after configured authCodeMinutes', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      limits: { authCodeMinutes: 3 },
+    });
+    const address = await server.listen();
+
+    const lobbyUiClient = world.createClient();
+    const gameClient = world.createClient();
+    await registerUser(lobbyUiClient, address, {
+      username: 'oauth-expiry-user',
+    });
+
+    const redirectUri = 'https://game-exp.example/cb';
+    let response = await lobbyUiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        scope: 'profile',
+      }),
+    });
+    expect(response.status).toBe(200);
+    const { code } = (await response.json()) as { code: string };
+
+    // Advance virtual clock past 3 minutes.
+    await clock.advanceBy(3 * 60 * 1000 + 1000);
+
+    response = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code,
+        redirect_uri: redirectUri,
+      }),
+    });
+    expect(response.status).toBe(400);
+
+    await server.close();
+  });
+
+  test('Enforces scope and base_url room isolation across games and blocks first-party routes', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const lobbyUiClient = world.createClient();
+    const gameAClient = world.createClient();
+    const gameBClient = world.createClient();
+    const profileOnlyClient = world.createClient();
+
+    await registerUser(lobbyUiClient, address, {
+      username: 'oauth-scope-user',
+    });
+    const userInfoResp = await lobbyUiClient.fetch(`${address}/api/userinfo`);
+    const userInfo = (await userInfoResp.json()) as UserInfo;
+    const userId = userInfo.user.id;
+
+    // Seed public rooms belonging to two different game base_urls.
+    await lobbyDb.query(
+      `INSERT INTO rooms (creator_user_id, url, base_url, name, visibility)
+       VALUES ($1, 'https://game-a.example/room/1', 'https://game-a.example', 'Game A Match', 'public'),
+              ($1, 'https://game-b.example/room/1', 'https://game-b.example', 'Game B Match', 'public');`,
+      [userId]
+    );
+
+    const issueBearerToken = async (
+      gameClient: MockClient,
+      redirectUri: string,
+      scope: string
+    ) => {
+      const authResp = await lobbyUiClient.fetch(
+        `${address}/api/auth/authorize`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ redirect_uri: redirectUri, scope }),
+        }
+      );
+      expect(authResp.status).toBe(200);
+      const { code } = (await authResp.json()) as { code: string };
+      const tokenResp = await gameClient.fetch(`${address}/api/auth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, redirect_uri: redirectUri }),
+      });
+      expect(tokenResp.status).toBe(200);
+      return (await tokenResp.json()) as AuthTokenResponse;
+    };
+
+    const tokenA = await issueBearerToken(
+      gameAClient,
+      'https://game-a.example/cb',
+      'profile rooms'
+    );
+    const tokenB = await issueBearerToken(
+      gameBClient,
+      'https://game-b.example/cb',
+      'rooms:read'
+    );
+    const tokenProfileOnly = await issueBearerToken(
+      profileOnlyClient,
+      'https://game-a.example/profile-only',
+      'profile'
+    );
+
+    // Game A token sees ONLY Game A's rooms.
+    let resp = await gameAClient.fetch(`${address}/api/rooms`, {
+      headers: { Authorization: `Bearer ${tokenA.token}` },
+    });
+    expect(resp.status).toBe(200);
+    const roomsA = ((await resp.json()) as { rooms: ScopedRoomSummary[] })
+      .rooms;
+    expect(roomsA.map((r) => r.name)).toEqual(['Game A Match']);
+
+    // Game B token sees ONLY Game B's rooms (and lacks `profile` scope).
+    resp = await gameBClient.fetch(`${address}/api/rooms`, {
+      headers: { Authorization: `Bearer ${tokenB.token}` },
+    });
+    expect(resp.status).toBe(200);
+    const roomsB = ((await resp.json()) as { rooms: ScopedRoomSummary[] })
+      .rooms;
+    expect(roomsB.map((r) => r.name)).toEqual(['Game B Match']);
+
+    resp = await gameBClient.fetch(`${address}/api/userinfo`, {
+      headers: { Authorization: `Bearer ${tokenB.token}` },
+    });
+    expect(resp.status).toBe(403);
+
+    // Profile-only token can read userinfo (with empty sessions array) but cannot list rooms.
+    resp = await profileOnlyClient.fetch(`${address}/api/userinfo`, {
+      headers: { Authorization: `Bearer ${tokenProfileOnly.token}` },
+    });
+    expect(resp.status).toBe(200);
+    const scopedUserInfo = (await resp.json()) as UserInfo;
+    expect(scopedUserInfo.user.username).toBe('oauth-scope-user');
+    expect(scopedUserInfo.sessions).toEqual([]);
+    expect(scopedUserInfo.baseUrl).toBe('https://game-a.example');
+    expect(scopedUserInfo.scopes).toEqual(['profile']);
+
+    resp = await profileOnlyClient.fetch(`${address}/api/rooms`, {
+      headers: { Authorization: `Bearer ${tokenProfileOnly.token}` },
+    });
+    expect(resp.status).toBe(403);
+
+    // Delegated Bearer tokens are forbidden from first-party account endpoints.
+    resp = await gameAClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${tokenA.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        redirect_uri: 'https://game-a.example/cb',
+        scope: 'profile',
+      }),
+    });
+    expect(resp.status).toBe(403);
+
+    resp = await gameAClient.fetch(`${address}/api/keys/revoke`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${tokenA.token}` },
+    });
+    expect(resp.status).toBe(403);
+
+    await server.close();
+  });
+
+  test('Revoking a delegated session from Lobby UI immediately invalidates the game Bearer token', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const lobbyUiClient = world.createClient();
+    const gameClient = world.createClient();
+    await registerUser(lobbyUiClient, address, {
+      username: 'oauth-revoke-user',
+    });
+
+    const redirectUri = 'https://game-revoke.example/cb';
+    const authResp = await lobbyUiClient.fetch(
+      `${address}/api/auth/authorize`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: redirectUri,
+          scope: 'profile rooms',
+        }),
+      }
+    );
+    const { code } = (await authResp.json()) as { code: string };
+    const tokenResp = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    });
+    const { token } = (await tokenResp.json()) as AuthTokenResponse;
+
+    // Game token works before revocation.
+    let resp = await gameClient.fetch(`${address}/api/auth/session`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(resp.status).toBe(200);
+    const gameSessionMeta = (await resp.json()) as {
+      sessionId: number;
+      firstParty: boolean;
+      baseUrl: string;
+    };
+    expect(gameSessionMeta.firstParty).toBe(false);
+    expect(gameSessionMeta.baseUrl).toBe('https://game-revoke.example');
+
+    // Lobby UI lists both first-party and delegated sessions.
+    resp = await lobbyUiClient.fetch(`${address}/api/userinfo`);
+    const uiInfo = (await resp.json()) as UserInfo;
+    const lobbySession = uiInfo.sessions.find((s) => !s.url);
+    const delegatedSession = uiInfo.sessions.find(
+      (s) => s.url === 'https://game-revoke.example'
+    );
+    expect(lobbySession).toBeDefined();
+    expect(delegatedSession).toBeDefined();
+    expect(delegatedSession!.id).toBe(gameSessionMeta.sessionId);
+
+    // Delegated token cannot revoke the Lobby UI's first-party session.
+    resp = await gameClient.fetch(`${address}/api/logout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ sessionid: String(lobbySession!.id) }),
+    });
+    expect(resp.status).toBe(403);
+
+    // Lobby UI revokes the delegated game session.
+    const revokeForm = new FormData();
+    revokeForm.set('sessionid', String(delegatedSession!.id));
+    resp = await lobbyUiClient.fetch(`${address}/api/logout`, {
+      method: 'POST',
+      body: revokeForm,
+    });
+    expect(resp.status).toBe(200);
+
+    // Game Bearer token is immediately rejected with 401.
+    resp = await gameClient.fetch(`${address}/api/userinfo`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(resp.status).toBe(401);
+
+    // Lobby UI session remains valid.
+    resp = await lobbyUiClient.fetch(`${address}/api/userinfo`);
+    expect(resp.status).toBe(200);
+
+    await server.close();
+  });
+
+  test('Supports guest registration and authorization flow', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const guestUiClient = world.createClient();
+    const gameClient = world.createClient();
+    const { keys } = await registerUser(guestUiClient, address, {
+      username: null,
+      password: null,
+      alias: 'Cathy',
+    });
+
+    const redirectUri = 'https://guest-game.example/play/callback';
+    const authResp = await guestUiClient.fetch(
+      `${address}/api/auth/authorize`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: redirectUri,
+          base_url: 'https://guest-game.example/play',
+          scope: 'profile rooms',
+        }),
+      }
+    );
+    expect(authResp.status).toBe(200);
+    const { code } = (await authResp.json()) as { code: string };
+
+    const tokenResp = await gameClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    });
+    expect(tokenResp.status).toBe(200);
+    const tokenData = (await tokenResp.json()) as AuthTokenResponse;
+    expect(tokenData.baseUrl).toBe('https://guest-game.example/play');
+    expect(tokenData.user.alias).toBe('Cathy');
+    expect(tokenData.user.username).toMatch(/^user-\d+$/);
+    expect(tokenData.key?.privateKeyJwk).toEqual(keys.privateKeyJwk);
+
+    await server.close();
+  });
+});

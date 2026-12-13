@@ -35,6 +35,7 @@
           <p class="text-center text-sm text-gray-400" style="margin-top: 1.5rem;">
             Don't have an account? <a href="#register" class="font-medium">Sign Up</a> or <a href="#guest" class="font-medium">Continue as Guest</a>
           </p>
+          <p id="login-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
         </div>
       </section>
 
@@ -88,7 +89,7 @@
               <label for="guest-alias">Alias</label>
               <input type="text" id="guest-alias" name="alias" autocomplete="given-name" placeholder="Jane" required>
             </div>
-            <button type="submit" class="btn btn-primary" id="register-btn">
+            <button type="submit" class="btn btn-primary" id="guest-submit-btn">
               <span class="btn-text">Confirm alias</span>
               <div class="loader"></div>
             </button>
@@ -96,7 +97,7 @@
           <p class="text-center text-sm text-gray-400" style="margin-top: 1.5rem;">
             Already have an account? <a href="#login" class="font-medium">Sign In</a>
           </p>
-          <p id="register-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
+          <p id="guest-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
         </div>
       </section>
 
@@ -130,15 +131,15 @@
               <dl class="detail-list">
                 <div class="detail-item">
                   <dt>Name</dt>
-                  <dd>Jane Doe</dd>
+                  <dd id="profile-name">-</dd>
                 </div>
                 <div class="detail-item">
                   <dt>Email</dt>
-                  <dd>jane.doe@example.com</dd>
+                  <dd id="profile-email">-</dd>
                 </div>
                 <div class="detail-item">
                   <dt>User ID</dt>
-                  <dd>u-1A2b3C4d5E6f</dd>
+                  <dd id="profile-user-id">-</dd>
                 </div>
               </dl>
             </div>
@@ -149,27 +150,8 @@
                 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 text-primary mr-2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="2" y1="21" x2="22" y2="21"/><line x1="6" y1="17" x2="6" y2="21"/><line x1="18" y1="17" x2="18" y2="21"/></svg>
                 Authenticated Sessions
               </h2>
-              <ul class="session-list">
-                <!-- Session 1 -->
-                <li class="session-item">
-                  <div class="session-content">
-                    <div>
-                      <p class="title">Current Session (Windows)</p>
-                      <p class="subtitle">New York, USA - Last Active: Just now</p>
-                    </div>
-                    <button class="session-revoke">Revoke</button>
-                  </div>
-                </li>
-                <!-- Session 2 -->
-                <li class="session-item">
-                  <div class="session-content">
-                    <div>
-                      <p class="title">Mobile Session (iOS)</p>
-                      <p class="subtitle">London, UK - Last Active: 4 hours ago</p>
-                    </div>
-                    <button class="session-revoke">Revoke</button>
-                  </div>
-                </li>
+              <ul id="session-list" class="session-list">
+                <!-- Sessions rendered dynamically -->
               </ul>
             </div>
           </div>
@@ -217,13 +199,13 @@
             <div class="auth-logo">
               <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#2c3e50" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-zap"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             </div>
-            <h2 class="text-3xl font-bold text-white" style="font-size: 1.875rem; font-weight: 700; color: var(--text-white);">Authorize "Test App or Game"</h2>
-            <p class="text-gray-400" style="color: #9ca3af; margin-top: 0.5rem;">Test App or Game is requesting access to your account.</p>
+            <h2 id="authorize-app-title" class="text-3xl font-bold text-white" style="font-size: 1.875rem; font-weight: 700; color: var(--text-white);">Authorize "Test App or Game"</h2>
+            <p id="authorize-app-subtitle" class="text-gray-400" style="color: #9ca3af; margin-top: 0.5rem;">Test App or Game is requesting access to your account.</p>
           </div>
 
           <div class="permissions-box" style="margin-top: 1.5rem;">
             <h3>Permissions Requested:</h3>
-            <ul>
+            <ul id="authorize-scopes-list">
               <li>
                 <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 permission-granted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
                 Read your basic profile (name)
@@ -238,6 +220,8 @@
               </li>
             </ul>
           </div>
+
+          <p id="authorize-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
 
           <div class="auth-actions">
             <button id="authorize-button" class="btn btn-primary">

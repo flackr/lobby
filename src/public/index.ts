@@ -1,49 +1,245 @@
-import type { UserInfo } from '../common/types.ts';
+import type { Session, UserInfo } from '../common/types.ts';
 import { generateUserKeyPair } from '../common/crypto.ts';
+
+interface PendingAuthRequest {
+  redirectUri: string;
+  baseUrl: string | null;
+  scope: string;
+  state: string | null;
+  codeChallenge: string | null;
+  codeChallengeMethod: string | null;
+  mode: 'redirect' | 'popup';
+}
+
+const SCOPE_DESCRIPTIONS: Record<string, string> = {
+  profile: 'Read your basic profile (alias, username, public key)',
+  rooms: 'Create and join associated game rooms',
+  'rooms:read': 'View associated game rooms',
+  'friends:read': 'View your friends list (Read-only)',
+};
+
+let pendingAuthRequest: PendingAuthRequest | null = null;
+
+function parseAuthParams(): PendingAuthRequest | null {
+  const hashParts = window.location.hash.split('?');
+  const params = new URLSearchParams(
+    hashParts.length > 1 ? hashParts[1] : window.location.search
+  );
+  const redirectUri = params.get('redirect_uri');
+  if (!redirectUri) {
+    return null;
+  }
+  return {
+    redirectUri,
+    baseUrl: params.get('base_url'),
+    scope: params.get('scope') || 'profile rooms',
+    state: params.get('state'),
+    codeChallenge: params.get('code_challenge'),
+    codeChallengeMethod: params.get('code_challenge_method'),
+    mode: params.get('mode') === 'popup' ? 'popup' : 'redirect',
+  };
+}
 
 /**
  * Hides all screens and shows only the specified one.
- * @param {string} viewName The ID of the screen to show (e.g., 'login-screen').
  */
-export function showView(viewName) {
-  // Get all elements with the class 'screen'
+export function showView(viewName: string) {
   const screens = document.querySelectorAll('.screen');
-
-  screens.forEach(screen => {
-    // Hide all screens
+  screens.forEach((screen) => {
     screen.classList.add('hidden');
   });
 
-  // Show the requested screen
   const targetScreen = document.getElementById(viewName);
   if (targetScreen) {
     targetScreen.classList.remove('hidden');
 
-    // Adjust body alignment for form screens to ensure they are centered vertically
-    if (viewName === 'login-screen' || viewName === 'register-screen' || viewName === 'authorize-screen') {
+    if (
+      viewName === 'login-screen' ||
+      viewName === 'register-screen' ||
+      viewName === 'authorize-screen' ||
+      viewName === 'guest-screen'
+    ) {
       document.body.style.alignItems = 'center';
     } else {
-      document.body.style.alignItems = 'flex-start'; /* Use flex-start or stretch for the dashboard */
+      document.body.style.alignItems = 'flex-start';
     }
   } else {
     console.error(`Screen with ID ${viewName} not found.`);
   }
 }
 
+async function fetchCurrentUser(): Promise<UserInfo | null> {
+  const response = await fetch('/api/userinfo');
+  if (!response.ok) {
+    return null;
+  }
+  return (await response.json()) as UserInfo;
+}
+
+async function renderProfileScreen() {
+  const userInfo = await fetchCurrentUser();
+  if (!userInfo) {
+    window.location.hash = '#login';
+    return;
+  }
+  const nameEl = document.getElementById('profile-name');
+  const emailEl = document.getElementById('profile-email');
+  const idEl = document.getElementById('profile-user-id');
+  if (nameEl) {
+    nameEl.textContent = `${userInfo.user.alias} (@${userInfo.user.username})`;
+  }
+  if (emailEl) {
+    emailEl.textContent =
+      userInfo.user.email ||
+      (userInfo.user.verification_email
+        ? `${userInfo.user.verification_email} (unverified)`
+        : 'None');
+  }
+  if (idEl) {
+    idEl.textContent = String(userInfo.user.id);
+  }
+  renderSessions(userInfo.sessions);
+}
+
+function renderSessions(sessions: Session[]) {
+  const listEl = document.getElementById('session-list');
+  if (!listEl) return;
+  listEl.innerHTML = '';
+
+  for (const session of sessions) {
+    const li = document.createElement('li');
+    li.className = 'session-item';
+    const scopeLabel =
+      session.scopes && session.scopes.length > 0
+        ? ` (${session.scopes.join(', ')})`
+        : '';
+    const titleText = session.url
+      ? `App Session: ${session.url}${scopeLabel}`
+      : 'Lobby Account Session';
+
+    const content = document.createElement('div');
+    content.className = 'session-content';
+
+    const info = document.createElement('div');
+    const title = document.createElement('p');
+    title.className = 'title';
+    title.textContent = titleText;
+    const subtitle = document.createElement('p');
+    subtitle.className = 'subtitle';
+    subtitle.textContent = `IP: ${session.active_ip_address}`;
+    info.appendChild(title);
+    info.appendChild(subtitle);
+
+    const revokeBtn = document.createElement('button');
+    revokeBtn.className = 'session-revoke';
+    revokeBtn.textContent = 'Revoke';
+    revokeBtn.addEventListener('click', async () => {
+      const formData = new FormData();
+      formData.set('sessionid', String(session.id));
+      const resp = await fetch('/api/logout', {
+        method: 'POST',
+        body: formData,
+      });
+      if (resp.ok) {
+        await renderProfileScreen();
+      }
+    });
+
+    content.appendChild(info);
+    content.appendChild(revokeBtn);
+    li.appendChild(content);
+    listEl.appendChild(li);
+  }
+}
+
+async function renderAuthorizeScreen() {
+  const parsed = parseAuthParams();
+  if (parsed) {
+    pendingAuthRequest = parsed;
+  }
+  const userInfo = await fetchCurrentUser();
+  if (!userInfo) {
+    window.location.hash = '#login';
+    return;
+  }
+  const titleEl = document.getElementById('authorize-app-title');
+  const subtitleEl = document.getElementById('authorize-app-subtitle');
+  const scopesEl = document.getElementById('authorize-scopes-list');
+  const messageEl = document.getElementById('authorize-message');
+  if (messageEl) {
+    messageEl.textContent = '';
+    messageEl.classList.remove('error');
+  }
+
+  if (pendingAuthRequest) {
+    let originLabel = pendingAuthRequest.redirectUri;
+    try {
+      originLabel = new URL(pendingAuthRequest.redirectUri).origin;
+    } catch {
+      // Keep raw string if invalid; server will reject on submit.
+    }
+    if (titleEl) {
+      titleEl.textContent = `Authorize ${originLabel}`;
+    }
+    if (subtitleEl) {
+      subtitleEl.textContent = `${originLabel} is requesting access to your Lobby account (${userInfo.user.alias}).`;
+    }
+    if (scopesEl) {
+      scopesEl.innerHTML = '';
+      const scopes = pendingAuthRequest.scope.split(/[\s,]+/).filter(Boolean);
+      for (const scope of scopes) {
+        const li = document.createElement('li');
+        li.textContent = SCOPE_DESCRIPTIONS[scope] || scope;
+        scopesEl.appendChild(li);
+      }
+    }
+  }
+}
+
+function deliverAuthResult(
+  request: PendingAuthRequest,
+  params: Record<string, string>
+) {
+  const targetUrl = new URL(request.redirectUri);
+  for (const [key, value] of Object.entries(params)) {
+    targetUrl.searchParams.set(key, value);
+  }
+  if (request.mode === 'popup' && window.opener) {
+    window.opener.postMessage(
+      { type: 'lobby:auth', ...params },
+      targetUrl.origin
+    );
+    window.close();
+    return;
+  }
+  window.location.href = targetUrl.toString();
+}
+
+function navigateAfterAuth() {
+  if (pendingAuthRequest) {
+    window.location.hash = '#authorize';
+  } else {
+    window.location.hash = '#profile';
+  }
+}
+
 function hashChangeHandler() {
-  const hash = window.location.hash.substring(1);
+  const rawHash = window.location.hash.substring(1);
+  const hash = rawHash.split('?')[0];
   switch (hash) {
     case 'register':
       showView('register-screen');
       break;
     case 'profile':
       showView('profile-screen');
+      void renderProfileScreen();
       break;
     case 'friends':
       showView('friends-screen');
       break;
     case 'authorize':
       showView('authorize-screen');
+      void renderAuthorizeScreen();
       break;
     case 'guest':
       showView('guest-screen');
@@ -56,53 +252,82 @@ function hashChangeHandler() {
 }
 
 function initializeUI() {
+  const initialAuth = parseAuthParams();
+  if (initialAuth) {
+    pendingAuthRequest = initialAuth;
+  }
+
   hashChangeHandler();
   window.addEventListener('hashchange', hashChangeHandler);
 
-  // TODO: Implement application logic for these actions
-  document.querySelector('#login-screen form').addEventListener('submit', async (event) => {
+  const loginForm = document.querySelector(
+    '#login-screen form'
+  ) as HTMLFormElement;
+  loginForm.addEventListener('submit', async (event) => {
     event.preventDefault();
-    window.location.hash = '#profile';
+    const messageEl = document.getElementById('login-message');
+    if (messageEl) {
+      messageEl.textContent = '';
+      messageEl.classList.remove('error');
+    }
+    const response = await fetch('/api/login', {
+      method: 'POST',
+      body: new FormData(loginForm),
+    });
+    if (response.ok) {
+      navigateAfterAuth();
+    } else if (messageEl) {
+      const errorData = (await response.json()) as { message?: string };
+      messageEl.classList.add('error');
+      messageEl.textContent = `Login failed: ${errorData.message || 'Server error.'}`;
+    }
   });
-  const registerForm = document.querySelector('#register-screen form') as HTMLFormElement;
+
+  const registerForm = document.querySelector(
+    '#register-screen form'
+  ) as HTMLFormElement;
   registerForm.addEventListener('submit', async (event) => {
     event.preventDefault();
     const messageElement = document.getElementById('register-message');
-    messageElement.textContent = '';
-    messageElement.classList.remove('error');
+    if (messageElement) {
+      messageElement.textContent = '';
+      messageElement.classList.remove('error');
+    }
     registerForm.classList.add('loading');
     const keyPair = await generateUserKeyPair();
     const formData = new FormData(registerForm);
     formData.set('algorithm', keyPair.algorithm);
     formData.set('publicKeyJwk', JSON.stringify(keyPair.publicKeyJwk));
     formData.set('privateKeyJwk', JSON.stringify(keyPair.privateKeyJwk));
-    let response = await fetch('/api/register', {
+    const response = await fetch('/api/register', {
       method: 'POST',
-      body: formData
+      body: formData,
     });
+    registerForm.classList.remove('loading');
 
     if (response.ok) {
-        messageElement.textContent = `Registration successful! Redirecting to profile...`;
-        response = await fetch('/api/userinfo');
-        if (response.ok) {
-          const userInfo = await response.json() as UserInfo;
-          console.log('Registered user info:', userInfo);
-        }
-        //await new Promise(resolve => setTimeout(resolve, 1500));
-        //showView('login-screen');
-    } else {
-        const errorData = await response.json();
-        messageElement.classList.add('error');
-        messageElement.textContent = `Registration failed: ${errorData.message || 'Server error.'}`;
+      if (messageElement) {
+        messageElement.textContent = `Registration successful! Redirecting...`;
+      }
+      navigateAfterAuth();
+    } else if (messageElement) {
+      const errorData = (await response.json()) as { message?: string };
+      messageElement.classList.add('error');
+      messageElement.textContent = `Registration failed: ${errorData.message || 'Server error.'}`;
     }
-
-    // window.location.hash = '#profile';
   });
 
-  const guestForm = document.querySelector('#guest-form') as HTMLFormElement | null;
+  const guestForm = document.querySelector(
+    '#guest-form'
+  ) as HTMLFormElement | null;
   if (guestForm) {
     guestForm.addEventListener('submit', async (event) => {
       event.preventDefault();
+      const messageElement = document.getElementById('guest-message');
+      if (messageElement) {
+        messageElement.textContent = '';
+        messageElement.classList.remove('error');
+      }
       const keyPair = await generateUserKeyPair();
       const formData = new FormData(guestForm);
       formData.set('algorithm', keyPair.algorithm);
@@ -113,108 +338,156 @@ function initializeUI() {
         body: formData,
       });
       if (response.ok) {
-        window.location.hash = '#profile';
+        navigateAfterAuth();
+      } else if (messageElement) {
+        const errorData = (await response.json()) as { message?: string };
+        messageElement.classList.add('error');
+        messageElement.textContent = `Guest sign-in failed: ${errorData.message || 'Server error.'}`;
       }
     });
   }
-  document.querySelector('#show-profile').addEventListener('click', (event) => {
+
+  document.querySelector('#show-profile')?.addEventListener('click', (event) => {
     event.preventDefault();
     window.location.hash = '#profile';
   });
-  document.querySelector('#show-friends').addEventListener('click', (event) => {
+  document.querySelector('#show-friends')?.addEventListener('click', (event) => {
     event.preventDefault();
     window.location.hash = '#friends';
   });
-  document.querySelector('#authorize-test').addEventListener('click', (event) => {
+  document
+    .querySelector('#authorize-test')
+    ?.addEventListener('click', (event) => {
+      event.preventDefault();
+      window.location.hash = '#authorize';
+    });
+  document
+    .querySelector('#logout-button')
+    ?.addEventListener('click', async (event) => {
+      event.preventDefault();
+      await fetch('/api/logout', { method: 'POST' });
+      window.location.hash = '#login';
+    });
+  document
+    .querySelector('#authorize-button')
+    ?.addEventListener('click', async (event) => {
+      event.preventDefault();
+      const messageEl = document.getElementById('authorize-message');
+      if (!pendingAuthRequest) {
+        window.location.hash = '#profile';
+        return;
+      }
+      const req = pendingAuthRequest;
+      const response = await fetch('/api/auth/authorize', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: req.redirectUri,
+          base_url: req.baseUrl,
+          scope: req.scope,
+          state: req.state,
+          code_challenge: req.codeChallenge,
+          code_challenge_method: req.codeChallengeMethod,
+        }),
+      });
+      if (!response.ok) {
+        if (messageEl) {
+          const err = (await response.json()) as { message?: string };
+          messageEl.classList.add('error');
+          messageEl.textContent = err.message || 'Authorization failed.';
+        }
+        return;
+      }
+      const data = (await response.json()) as {
+        code: string;
+        state?: string | null;
+      };
+      const params: Record<string, string> = { code: data.code };
+      if (data.state) {
+        params.state = data.state;
+      }
+      pendingAuthRequest = null;
+      deliverAuthResult(req, params);
+    });
+  document.querySelector('#deny-button')?.addEventListener('click', (event) => {
     event.preventDefault();
-    window.location.hash = '#authorize';
-  });
-  document.querySelector('#logout-button').addEventListener('click', (event) => {
-    event.preventDefault();
-    window.location.hash = '#login';
-  });
-  document.querySelector('#authorize-button').addEventListener('click', (event) => {
-    event.preventDefault();
-    // When complete, this will redirect back to the authorizing application.
-    window.location.hash = '#profile';
-  });
-  document.querySelector('#deny-button').addEventListener('click', (event) => {
-    event.preventDefault();
-    // When complete, this will redirect back to the application with an error.
-    window.location.hash = '#profile';
+    if (!pendingAuthRequest) {
+      window.location.hash = '#profile';
+      return;
+    }
+    const req = pendingAuthRequest;
+    const params: Record<string, string> = { error: 'access_denied' };
+    if (req.state) {
+      params.state = req.state;
+    }
+    pendingAuthRequest = null;
+    deliverAuthResult(req, params);
   });
 
-  // Friends list
-  document.querySelector('.add-friend-container button').addEventListener('click', (event) => {
-    event.preventDefault();
-    addFriend();
-  });
+  // Friends list (wired to server API in Phase 3)
+  document
+    .querySelector('.add-friend-container button')
+    ?.addEventListener('click', (event) => {
+      event.preventDefault();
+      addFriend();
+    });
   renderFriends();
 }
 
-// Set the initial view when the page loads
 document.addEventListener('DOMContentLoaded', () => {
   initializeUI();
 });
 
-// --- Friend List State and Logic ---
+// --- Friend List State and Logic (placeholder until Phase 3) ---
 let friends = [
-  { id: 1, name: "Alice Johnson" },
-  { id: 2, name: "Bob Smith" },
-  { id: 3, name: "Charlie Brown" }
+  { id: 1, name: 'Alice Johnson' },
+  { id: 2, name: 'Bob Smith' },
+  { id: 3, name: 'Charlie Brown' },
 ];
 let nextFriendId = 4;
 
-/**
- * Renders the current list of friends to the UI.
- */
 function renderFriends() {
   const listElement = document.getElementById('friends-list');
   if (!listElement) return;
 
-  // Clear existing list
   listElement.innerHTML = '';
 
   if (friends.length === 0) {
-    listElement.innerHTML = '<li class="friend-item" style="color: #6b7280; justify-content: center;">You currently have no friends. Add one above!</li>';
+    listElement.innerHTML =
+      '<li class="friend-item" style="color: #6b7280; justify-content: center;">You currently have no friends. Add one above!</li>';
     return;
   }
 
-  friends.forEach(friend => {
-      const listItem = document.createElement('li');
-      listItem.className = 'friend-item';
-      listItem.innerHTML = `
-        <span class="friend-name">${friend.name}</span>
-        <button class="remove-friend-btn">
-          Remove
-        </button>
-      `;
-      listItem.querySelector('.remove-friend-btn').addEventListener('click', () => {
+  friends.forEach((friend) => {
+    const listItem = document.createElement('li');
+    listItem.className = 'friend-item';
+    listItem.innerHTML = `
+      <span class="friend-name">${friend.name}</span>
+      <button class="remove-friend-btn">
+        Remove
+      </button>
+    `;
+    listItem
+      .querySelector('.remove-friend-btn')
+      ?.addEventListener('click', () => {
         removeFriend(friend.id);
       });
-      listElement.appendChild(listItem);
+    listElement.appendChild(listItem);
   });
 }
 
-/**
- * Adds a new friend based on the input field value.
- */
 function addFriend() {
-    const input = document.getElementById('new-friend-name') as HTMLInputElement;
-    const name = input.value.trim();
+  const input = document.getElementById('new-friend-name') as HTMLInputElement;
+  const name = input.value.trim();
 
-    if (name) {
-        friends.push({ id: nextFriendId++, name: name });
-        input.value = ''; // Clear input
-        renderFriends();
-    }
+  if (name) {
+    friends.push({ id: nextFriendId++, name: name });
+    input.value = '';
+    renderFriends();
+  }
 }
 
-/**
- * Removes a friend by ID.
- * @param {number} id The ID of the friend to remove.
- */
-function removeFriend(id) {
-  friends = friends.filter(friend => friend.id !== id);
+function removeFriend(id: number) {
+  friends = friends.filter((friend) => friend.id !== id);
   renderFriends();
 }

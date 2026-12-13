@@ -4,6 +4,8 @@ import type { PGInterface } from './types.ts';
 import type { TransportInterface, LimitsConfig } from './server.ts';
 import { randomBytes } from 'crypto';
 import type {
+  AuthScope,
+  AuthTokenResponse,
   KeyAlgorithm,
   UserInfo,
   User,
@@ -11,8 +13,10 @@ import type {
   UserKeyBundle,
   UserPublicKey,
 } from '../common/types.ts';
+import { VALID_AUTH_SCOPES } from '../common/types.ts';
 import type { VerificationEmail } from './db.ts';
 import {
+  bytesToBase64Url,
   DEFAULT_KEY_ALGORITHM,
   sanitizePublicJwk,
   validateKeyPairMatch,
@@ -42,6 +46,46 @@ export type VerificationData = {
   code: string;
   email: string;
 };
+export type AuthorizeRequestData = {
+  redirectUri: string;
+  scope: string;
+  baseUrl?: string | null;
+  state?: string | null;
+  codeChallenge?: string | null;
+  codeChallengeMethod?: string | null;
+};
+export type AuthorizeResult = {
+  resultCode: number;
+  message: string;
+  code?: string;
+  redirectUri?: string;
+  baseUrl?: string;
+  scopes?: AuthScope[];
+  state?: string | null;
+};
+export type TokenExchangeData = {
+  code: string;
+  redirectUri: string;
+  codeVerifier?: string | null;
+};
+export type TokenExchangeResult = {
+  resultCode: number;
+  message: string;
+  data?: AuthTokenResponse;
+};
+
+export interface ScopedRoomSummary {
+  id: number;
+  code: string | null;
+  creator_user_id: number;
+  url: string;
+  base_url: string | null;
+  name: string;
+  description: string | null;
+  visibility: 'public' | 'friends' | 'private';
+  created_at: Date;
+  updated_at: Date;
+}
 
 export type AuthenticationHandlerConfig = {
   db: PGInterface;
@@ -64,8 +108,23 @@ interface UserKeyRow {
   revoked_at: Date | null;
 }
 
+interface AuthCodeRow {
+  code: string;
+  user_id: number;
+  base_url: string;
+  redirect_uri: string;
+  scopes: AuthScope[];
+  code_challenge: string | null;
+  created_at: Date;
+  expires_at: Date;
+  used_at: Date | null;
+  is_expired: boolean;
+  server_time: string;
+}
+
 const SALT_ROUNDS = 12;
 const ONE_HOUR_MS = 60 * 60 * 1000;
+const textEncoder = new TextEncoder();
 
 function generateSessionId() {
   return randomBytes(32).toString('hex');
@@ -73,6 +132,117 @@ function generateSessionId() {
 
 function generateKeyId() {
   return randomBytes(16).toString('hex');
+}
+
+function generateAuthCode() {
+  return randomBytes(32).toString('base64url');
+}
+
+export function isFirstPartySession(session: Session): boolean {
+  return !session.url && (!session.scopes || session.scopes.length === 0);
+}
+
+export function hasScope(session: Session, required: AuthScope): boolean {
+  if (isFirstPartySession(session)) {
+    return true;
+  }
+  const scopes = session.scopes || [];
+  if (scopes.includes(required)) {
+    return true;
+  }
+  if (required === 'rooms:read' && scopes.includes('rooms')) {
+    return true;
+  }
+  return false;
+}
+
+function parseScopes(raw: string): AuthScope[] | null {
+  if (!raw || typeof raw !== 'string') {
+    return null;
+  }
+  const parts = raw
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length === 0) {
+    return null;
+  }
+  const unique = Array.from(new Set(parts));
+  for (const scope of unique) {
+    if (!VALID_AUTH_SCOPES.includes(scope as AuthScope)) {
+      return null;
+    }
+  }
+  return unique as AuthScope[];
+}
+
+function normalizeBasePath(pathname: string): string {
+  if (!pathname || pathname === '/') {
+    return '/';
+  }
+  return pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+}
+
+function resolveBaseUrl(
+  redirectUri: string,
+  explicitBaseUrl?: string | null
+): { redirectUri: string; baseUrl: string } | null {
+  let parsedRedirect: URL;
+  try {
+    parsedRedirect = new URL(redirectUri);
+  } catch {
+    return null;
+  }
+  if (
+    parsedRedirect.protocol !== 'http:' &&
+    parsedRedirect.protocol !== 'https:'
+  ) {
+    return null;
+  }
+
+  if (!explicitBaseUrl) {
+    return {
+      redirectUri: parsedRedirect.toString(),
+      baseUrl: parsedRedirect.origin,
+    };
+  }
+
+  let parsedBase: URL;
+  try {
+    parsedBase = new URL(explicitBaseUrl);
+  } catch {
+    return null;
+  }
+  if (parsedBase.origin !== parsedRedirect.origin) {
+    return null;
+  }
+  const basePath = normalizeBasePath(parsedBase.pathname);
+  const redirectPath = normalizeBasePath(parsedRedirect.pathname);
+  if (
+    basePath !== '/' &&
+    redirectPath !== basePath &&
+    !redirectPath.startsWith(`${basePath}/`)
+  ) {
+    return null;
+  }
+  return {
+    redirectUri: parsedRedirect.toString(),
+    baseUrl:
+      basePath === '/' ? parsedBase.origin : `${parsedBase.origin}${basePath}`,
+  };
+}
+
+async function verifyPkceS256(
+  verifier: string,
+  challenge: string,
+  subtle: SubtleCrypto
+): Promise<boolean> {
+  if (!verifier || typeof verifier !== 'string') {
+    return false;
+  }
+  const digest = await subtle.digest('SHA-256', textEncoder.encode(verifier));
+  const computed = bytesToBase64Url(new Uint8Array(digest));
+  return computed === challenge;
 }
 
 function pruneTimestamps(
@@ -576,11 +746,222 @@ Enjoy!`;
     return result.affectedRows > 0;
   }
 
-  async logoutSession(session: Session, id: number): Promise<void> {
+  async createAuthCode(
+    session: Session,
+    data: AuthorizeRequestData
+  ): Promise<AuthorizeResult> {
+    if (!isFirstPartySession(session)) {
+      return {
+        resultCode: 403,
+        message: 'Delegated tokens cannot issue authorization codes',
+      };
+    }
+
+    const resolved = resolveBaseUrl(data.redirectUri, data.baseUrl);
+    if (!resolved) {
+      return {
+        resultCode: 400,
+        message: 'Invalid redirect_uri or base_url',
+      };
+    }
+
+    const scopes = parseScopes(data.scope);
+    if (!scopes) {
+      return {
+        resultCode: 400,
+        message: 'Invalid or empty scope',
+      };
+    }
+
+    const codeChallenge = data.codeChallenge || null;
+    if (
+      codeChallenge &&
+      data.codeChallengeMethod &&
+      data.codeChallengeMethod !== 'S256'
+    ) {
+      return {
+        resultCode: 400,
+        message: 'Unsupported code_challenge_method (only S256 is supported)',
+      };
+    }
+
+    const code = generateAuthCode();
+    await this.#config.db.query(
+      `INSERT INTO auth_codes (code, user_id, base_url, redirect_uri, scopes, code_challenge, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, now() + ($7 * INTERVAL '1 minute'));`,
+      [
+        code,
+        session.user_id,
+        resolved.baseUrl,
+        resolved.redirectUri,
+        scopes,
+        codeChallenge,
+        this.#config.limits.authCodeMinutes,
+      ]
+    );
+
+    return {
+      resultCode: 200,
+      message: 'Authorization code issued.',
+      code,
+      redirectUri: resolved.redirectUri,
+      baseUrl: resolved.baseUrl,
+      scopes,
+      state: data.state ?? null,
+    };
+  }
+
+  async exchangeAuthCode(
+    address: string,
+    data: TokenExchangeData
+  ): Promise<TokenExchangeResult> {
+    if (!data.code || !data.redirectUri) {
+      return {
+        resultCode: 400,
+        message: 'Missing code or redirect_uri',
+      };
+    }
+
+    let normalizedRedirectUri: string;
+    try {
+      normalizedRedirectUri = new URL(data.redirectUri).toString();
+    } catch {
+      return {
+        resultCode: 400,
+        message: 'Invalid redirect_uri',
+      };
+    }
+
+    const codeResult = await this.#config.db.query<AuthCodeRow>(
+      `SELECT code, user_id, base_url, redirect_uri, scopes, code_challenge,
+              created_at, expires_at, used_at,
+              (expires_at < now()) AS is_expired,
+              (EXTRACT(EPOCH FROM now()) * 1000)::BIGINT AS server_time
+       FROM auth_codes
+       WHERE code = $1;`,
+      [data.code]
+    );
+    if (codeResult.rows.length === 0) {
+      return {
+        resultCode: 400,
+        message: 'Invalid authorization code',
+      };
+    }
+
+    const authCode = codeResult.rows[0];
+    if (authCode.used_at !== null || authCode.is_expired) {
+      return {
+        resultCode: 400,
+        message: 'Authorization code has expired or already been used',
+      };
+    }
+    if (authCode.redirect_uri !== normalizedRedirectUri) {
+      return {
+        resultCode: 400,
+        message: 'Mismatched redirect_uri',
+      };
+    }
+
+    if (authCode.code_challenge) {
+      const validPkce = await verifyPkceS256(
+        data.codeVerifier || '',
+        authCode.code_challenge,
+        this.#config.crypto.subtle
+      );
+      if (!validPkce) {
+        return {
+          resultCode: 400,
+          message: 'Invalid PKCE code_verifier',
+        };
+      }
+    }
+
+    // Atomically mark the authorization code as used to prevent replays.
+    const markUsed = await this.#config.db.query<{ code: string }>(
+      `UPDATE auth_codes
+       SET used_at = now()
+       WHERE code = $1 AND used_at IS NULL AND expires_at >= now()
+       RETURNING code;`,
+      [data.code]
+    );
+    if (markUsed.affectedRows === 0) {
+      return {
+        resultCode: 400,
+        message: 'Authorization code has expired or already been used',
+      };
+    }
+
+    const userResult = await this.#config.db.query<
+      Pick<User, 'id' | 'username' | 'alias'>
+    >(`SELECT id, username, alias FROM users WHERE id = $1;`, [
+      authCode.user_id,
+    ]);
+    if (userResult.rows.length === 0) {
+      return {
+        resultCode: 400,
+        message: 'User not found',
+      };
+    }
+
+    const token = generateSessionId();
+    const sessionInsert = await this.#config.db.query<Session>(
+      `INSERT INTO sessions (session_key, url, user_id, scopes, created_at, active_ip_address, updated_at)
+       VALUES ($1, $2, $3, $4, now(), $5, now());`,
+      [token, authCode.base_url, authCode.user_id, authCode.scopes, address]
+    );
+    if (sessionInsert.affectedRows === 0) {
+      return {
+        resultCode: 500,
+        message: 'Failed to create delegated session',
+      };
+    }
+
+    const key = await this.#getActiveKeyBundle(authCode.user_id);
+    return {
+      resultCode: 200,
+      message: 'Token issued.',
+      data: {
+        token,
+        tokenType: 'Bearer',
+        baseUrl: authCode.base_url,
+        scopes: authCode.scopes,
+        user: userResult.rows[0],
+        key,
+        serverTime: Number(authCode.server_time),
+      },
+    };
+  }
+
+  async listRoomsForSession(session: Session): Promise<ScopedRoomSummary[]> {
+    if (session.url) {
+      const result = await this.#config.db.query<ScopedRoomSummary>(
+        `SELECT id, code, creator_user_id, url, base_url, name, description, visibility, created_at, updated_at
+         FROM rooms
+         WHERE base_url = $1 AND (visibility = 'public' OR creator_user_id = $2)
+         ORDER BY updated_at DESC;`,
+        [session.url, session.user_id]
+      );
+      return result.rows;
+    }
+    const result = await this.#config.db.query<ScopedRoomSummary>(
+      `SELECT id, code, creator_user_id, url, base_url, name, description, visibility, created_at, updated_at
+       FROM rooms
+       WHERE visibility = 'public' OR creator_user_id = $1
+       ORDER BY updated_at DESC;`,
+      [session.user_id]
+    );
+    return result.rows;
+  }
+
+  async logoutSession(session: Session, id: number): Promise<boolean> {
+    if (!isFirstPartySession(session) && id !== session.id) {
+      return false;
+    }
     await this.#config.db.query(
       `DELETE FROM sessions WHERE id = $1 AND user_id = $2;`,
       [id, session.user_id]
     );
+    return true;
   }
 
   async getUserInfo(session: Session): Promise<UserInfo> {
@@ -593,19 +974,32 @@ Enjoy!`;
       throw new Error('User not found');
     }
 
+    const activeKey = await this.#getActiveKeyBundle(session.user_id);
+
+    if (!isFirstPartySession(session)) {
+      return {
+        user: userData.rows[0],
+        sessions: [],
+        activeKey,
+        baseUrl: session.url ?? null,
+        scopes: session.scopes ?? [],
+      };
+    }
+
     // Don't include session_key for security reasons.
     const sessions = await this.#config.db.query<Session>(
-      `SELECT id, url, user_id, created_at, active_ip_address, updated_at FROM sessions
+      `SELECT id, url, scopes, user_id, created_at, active_ip_address, updated_at FROM sessions
        WHERE user_id = $1
        ORDER BY updated_at DESC;`,
       [session.user_id]
     );
-    const activeKey = await this.#getActiveKeyBundle(session.user_id);
 
     return {
       user: userData.rows[0],
       sessions: sessions.rows,
       activeKey,
+      baseUrl: null,
+      scopes: null,
     };
   }
 

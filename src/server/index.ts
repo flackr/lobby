@@ -49,6 +49,7 @@ async function run() {
           .filter(Boolean)
       : undefined,
     limits: {
+      authCodeMinutes: parseInt(process.env.AUTH_CODE_MINUTES, 10) || undefined,
       verificationCodeMinutes: parseInt(process.env.VERIFICATION_CODE_MINUTES, 10) || undefined,
       verificationEmailCooldownSeconds: parseInt(process.env.VERIFICATION_EMAIL_COOLDOWN_SECONDS, 10) || undefined,
       maxVerificationEmailsPerHour: parseInt(process.env.MAX_VERIFICATION_EMAILS_PER_HOUR, 10) || undefined,

@@ -9,6 +9,8 @@ import type { PGInterface } from './types.ts';
 
 import {
   AuthenticationHandler,
+  hasScope,
+  isFirstPartySession,
   type RegistrationData,
   type VerificationData,
 } from './user.ts';
@@ -86,6 +88,7 @@ const defaultConfig: Partial<ServerConfig> = {
   crypto: globalThis.crypto,
   safeNames: false,
   limits: {
+    authCodeMinutes: 5,
     verificationCodeMinutes: 30,
     verificationEmailCooldownSeconds: 60,
     maxVerificationEmailsPerHour: 100,
@@ -103,6 +106,7 @@ const defaultConfig: Partial<ServerConfig> = {
 };
 
 export interface LimitsConfig {
+  authCodeMinutes: number;
   verificationCodeMinutes: number;
   verificationEmailCooldownSeconds: number;
   maxVerificationEmailsPerHour: number;
@@ -175,6 +179,58 @@ export class Server {
     return new Promise((resolve) => {
       this.#server.close(resolve);
     });
+  }
+
+  #extractAuthToken(req: http.IncomingMessage): string | undefined {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string') {
+      const match = authHeader.match(/^Bearer\s+(\S+)$/i);
+      if (match) {
+        return match[1];
+      }
+    }
+    const rawCookie = req.headers.cookie || '';
+    const cookies = Object.fromEntries(
+      rawCookie
+        .split(';')
+        .filter((c) => c.includes('='))
+        .map((c) => {
+          const idx = c.indexOf('=');
+          return [c.slice(0, idx).trim(), c.slice(idx + 1).trim()];
+        })
+    );
+    return cookies.sessionid;
+  }
+
+  async #parseBody(req: http.IncomingMessage): Promise<Record<string, string>> {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        return {};
+      }
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const result: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v !== undefined && v !== null) {
+          result[k] = typeof v === 'string' ? v : JSON.stringify(v);
+        }
+      }
+      return result;
+    }
+    const form = formidable({});
+    const fields = (await form.parse(req))[0];
+    const result: Record<string, string> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      if (v && v.length > 0) {
+        result[k] = v[0];
+      }
+    }
+    return result;
   }
 
   #corsHeaders(req: http.IncomingMessage): { [key: string]: number | string } {
@@ -304,15 +360,40 @@ export class Server {
         })
       );
       return;
+    } else if (req.url == '/api/auth/token' && req.method == 'POST') {
+      let body: Record<string, string>;
+      try {
+        body = await this.#parseBody(req);
+      } catch (err) {
+        console.error(err);
+        res.writeHead(err.httpCode || 400, {
+          ...headers,
+          'Content-Type': 'text/plain',
+        });
+        res.end(String(err));
+        return;
+      }
+      const result = await this.#authHandler.exchangeAuthCode(requestIp(req), {
+        code: body.code || '',
+        redirectUri: body.redirect_uri || body.redirectUri || '',
+        codeVerifier: body.code_verifier || body.codeVerifier || null,
+      });
+      res.writeHead(result.resultCode, {
+        ...headers,
+        'Content-Type': 'application/json',
+      });
+      res.end(
+        JSON.stringify(
+          result.data ? result.data : { message: result.message }
+        )
+      );
+      return;
     } else if (req.url.startsWith('/api/')) {
       // These remaining API endpoints require that the user is logged in.
-      const rawCookie = req.headers.cookie || '';
-      const cookies = Object.fromEntries(
-        rawCookie.split(';').map((c) => c.trim().split('='))
-      );
+      const authToken = this.#extractAuthToken(req);
       const session = await this.#authHandler.getSession(
         requestIp(req),
-        cookies.sessionid
+        authToken
       );
       if (!session) {
         res.writeHead(401, {
@@ -322,7 +403,67 @@ export class Server {
         res.end('Unauthorized: No valid session');
         return;
       }
-      if (req.url == '/api/verify' && req.method == 'POST') {
+      if (req.url == '/api/auth/authorize' && req.method == 'POST') {
+        let body: Record<string, string>;
+        try {
+          body = await this.#parseBody(req);
+        } catch (err) {
+          console.error(err);
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
+          res.end(String(err));
+          return;
+        }
+        const result = await this.#authHandler.createAuthCode(session, {
+          redirectUri: body.redirect_uri || body.redirectUri || '',
+          scope: body.scope || '',
+          baseUrl: body.base_url || body.baseUrl || null,
+          state: body.state || null,
+          codeChallenge: body.code_challenge || body.codeChallenge || null,
+          codeChallengeMethod:
+            body.code_challenge_method || body.codeChallengeMethod || null,
+        });
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify(
+            result.code
+              ? {
+                  code: result.code,
+                  redirectUri: result.redirectUri,
+                  baseUrl: result.baseUrl,
+                  scopes: result.scopes,
+                  state: result.state,
+                }
+              : { message: result.message }
+          )
+        );
+        return;
+      } else if (req.url == '/api/auth/session' && req.method == 'GET') {
+        res.writeHead(200, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify({
+            sessionId: session.id,
+            userId: session.user_id,
+            firstParty: isFirstPartySession(session),
+            baseUrl: session.url ?? null,
+            scopes: session.scopes ?? null,
+          })
+        );
+        return;
+      } else if (req.url == '/api/verify' && req.method == 'POST') {
+        if (!isFirstPartySession(session)) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden: First-party session required' }));
+          return;
+        }
         const form = formidable({});
         let data: VerificationData = {
           code: '',
@@ -355,6 +496,11 @@ export class Server {
         );
         return;
       } else if (req.url == '/api/verify/resend' && req.method == 'POST') {
+        if (!isFirstPartySession(session)) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden: First-party session required' }));
+          return;
+        }
         const result = await this.#authHandler.resendVerificationEmail(
           requestIp(req),
           session
@@ -366,6 +512,11 @@ export class Server {
         res.end(JSON.stringify({ message: result.message }));
         return;
       } else if (req.url == '/api/userinfo') {
+        if (!hasScope(session, 'profile')) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden: Missing profile scope' }));
+          return;
+        }
         const userInfo = await this.#authHandler.getUserInfo(session);
         res.writeHead(200, {
           ...headers,
@@ -373,7 +524,25 @@ export class Server {
         });
         res.end(JSON.stringify(userInfo));
         return;
+      } else if (req.url == '/api/rooms' && req.method == 'GET') {
+        if (!hasScope(session, 'rooms:read')) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden: Missing rooms scope' }));
+          return;
+        }
+        const rooms = await this.#authHandler.listRoomsForSession(session);
+        res.writeHead(200, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ rooms }));
+        return;
       } else if (req.url == '/api/keys/revoke' && req.method == 'POST') {
+        if (!isFirstPartySession(session)) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Forbidden: First-party session required' }));
+          return;
+        }
         const form = formidable({});
         let kid = '';
         try {
@@ -410,12 +579,11 @@ export class Server {
       }
       if (req.url == '/api/logout' && req.method == 'POST') {
         // Check if a session id was provided to log out instead of the current session.
-        const form = formidable({});
         let logoutSessionId: number = session.id;
         try {
-          const fields = (await form.parse(req))[0];
-          if (fields.sessionid) {
-            logoutSessionId = parseInt(fields.sessionid[0]);
+          const body = await this.#parseBody(req);
+          if (body.sessionid) {
+            logoutSessionId = parseInt(body.sessionid, 10);
           }
         } catch (err) {
           console.error(err);
@@ -426,7 +594,19 @@ export class Server {
           res.end(String(err));
           return;
         }
-        await this.#authHandler.logoutSession(session, logoutSessionId);
+        const allowed = await this.#authHandler.logoutSession(
+          session,
+          logoutSessionId
+        );
+        if (!allowed) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              message: 'Forbidden: Delegated tokens can only revoke themselves',
+            })
+          );
+          return;
+        }
         res.writeHead(200, {
           ...headers,
           'Content-Type': 'application/json',

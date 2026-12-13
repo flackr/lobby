@@ -1,5 +1,14 @@
 export type KeyAlgorithm = 'ECDSA-P256';
 
+export type AuthScope = 'profile' | 'rooms' | 'rooms:read' | 'friends:read';
+
+export const VALID_AUTH_SCOPES: readonly AuthScope[] = [
+  'profile',
+  'rooms',
+  'rooms:read',
+  'friends:read',
+];
+
 export interface User {
   id: number;
   email: string | null;
@@ -15,7 +24,8 @@ export interface User {
 export interface Session {
   id: number;
   session_key?: string;
-  url?: string;
+  url?: string | null;
+  scopes?: AuthScope[] | null;
   user_id: number;
   created_at: Date;
   active_ip_address: string;
@@ -42,7 +52,19 @@ export type UserInfo = {
   user: User;
   sessions: Session[];
   activeKey: UserKeyBundle | null;
+  baseUrl?: string | null;
+  scopes?: AuthScope[] | null;
 };
+
+export interface AuthTokenResponse {
+  token: string;
+  tokenType: 'Bearer';
+  baseUrl: string;
+  scopes: AuthScope[];
+  user: Pick<User, 'id' | 'username' | 'alias'>;
+  key: UserKeyBundle | null;
+  serverTime: number;
+}
 
 export interface SignedEnvelope<T = unknown> {
   senderId: number;

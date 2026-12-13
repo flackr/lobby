@@ -48,6 +48,7 @@ const createLobbyServer = (
       allowedOrigins: options.allowedOrigins,
       /* Small limits to speed up limit testing */
       limits: {
+        authCodeMinutes: 5,
         maxCreatedUsersPerIPPerHour: 5,
         maxVerificationEmailsPerIPPerHour: 5,
         maxVerificationEmailsPerHour: 10,
