@@ -63,6 +63,9 @@ body {
 }
 
 /* Utility to show the active screen */
+.hidden {
+  display: none !important;
+}
 .screen:not(.hidden) {
   display: flex;
 }
@@ -230,6 +233,32 @@ a:hover {
 }
 .detail-item dd {
   color: var(--color-text-header);
+}
+
+.verify-email-box {
+  margin-top: 1.5rem;
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--color-border);
+}
+.verify-email-prompt {
+  margin: 0 0 0.75rem 0;
+  font-size: 0.875rem;
+  color: var(--color-secondary-text);
+}
+.verify-email-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.verify-email-actions input {
+  flex: 1;
+  min-width: 140px;
+  box-sizing: border-box;
+}
+.verify-email-box .message {
+  margin: 0.75rem 0 0 0;
+  font-size: 0.875rem;
 }
 
 /* Sessions List */

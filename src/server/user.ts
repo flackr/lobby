@@ -579,7 +579,8 @@ Enjoy!`;
   }
 
   async verifyEmail(session: Session, data: VerificationData): Promise<boolean> {
-    const { code, email } = data;
+    const code = data.code.trim().toLowerCase();
+    const email = data.email.trim();
     const record = await this.#config.db.query<VerificationEmail>(
       `SELECT * FROM verification_emails
        WHERE email = $1 AND verification_code = $2

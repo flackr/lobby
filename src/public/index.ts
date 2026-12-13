@@ -19,6 +19,7 @@ const SCOPE_DESCRIPTIONS: Record<string, string> = {
 };
 
 let pendingAuthRequest: PendingAuthRequest | null = null;
+let pendingVerificationEmail: string | null = null;
 
 function parseAuthParams(): PendingAuthRequest | null {
   const hashParts = window.location.hash.split('?');
@@ -115,6 +116,20 @@ async function renderProfileScreen() {
   }
   if (idEl) {
     idEl.textContent = String(userInfo.user.id);
+  }
+  pendingVerificationEmail = userInfo.user.verification_email || null;
+  const verifySection = document.getElementById('verify-email-section');
+  const verifyPrompt = document.getElementById('verify-email-prompt');
+  const verifyMessage = document.getElementById('verify-email-message');
+  if (verifySection) {
+    verifySection.classList.toggle('hidden', !pendingVerificationEmail);
+  }
+  if (verifyPrompt && pendingVerificationEmail) {
+    verifyPrompt.textContent = `Enter the verification code sent to ${pendingVerificationEmail}, or send a new verification email.`;
+  }
+  if (verifyMessage && !pendingVerificationEmail) {
+    verifyMessage.textContent = '';
+    verifyMessage.classList.remove('error');
   }
   renderSessions(userInfo.sessions);
 }
@@ -445,6 +460,83 @@ function initializeUI() {
     pendingAuthRequest = null;
     deliverAuthResult(req, params);
   });
+
+  // Email verification & resend
+  const verifyForm = document.getElementById(
+    'verify-email-form'
+  ) as HTMLFormElement | null;
+  if (verifyForm) {
+    verifyForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!pendingVerificationEmail) return;
+      const codeInput = document.getElementById(
+        'verify-code-input'
+      ) as HTMLInputElement | null;
+      const messageEl = document.getElementById('verify-email-message');
+      const code = codeInput?.value.trim() || '';
+      if (!code) return;
+      if (messageEl) {
+        messageEl.textContent = '';
+        messageEl.classList.remove('error');
+      }
+      const formData = new FormData();
+      formData.set('email', pendingVerificationEmail);
+      formData.set('code', code);
+      const response = await fetch('/api/verify', {
+        method: 'POST',
+        body: formData,
+      });
+      if (!response.ok) {
+        if (messageEl) {
+          messageEl.classList.add('error');
+          messageEl.textContent = await readErrorMessage(
+            response,
+            'Verification failed.'
+          );
+        }
+        return;
+      }
+      const body = (await response.json()) as { result?: string };
+      if (body.result === 'ok') {
+        if (codeInput) codeInput.value = '';
+        await renderProfileScreen();
+      } else if (messageEl) {
+        messageEl.classList.add('error');
+        messageEl.textContent = 'Invalid or expired verification code.';
+      }
+    });
+  }
+
+  const resendBtn = document.getElementById(
+    'resend-verification-btn'
+  ) as HTMLButtonElement | null;
+  if (resendBtn) {
+    resendBtn.addEventListener('click', async () => {
+      const messageEl = document.getElementById('verify-email-message');
+      if (messageEl) {
+        messageEl.textContent = '';
+        messageEl.classList.remove('error');
+      }
+      resendBtn.disabled = true;
+      try {
+        const response = await fetch('/api/verify/resend', {
+          method: 'POST',
+        });
+        const text = await readErrorMessage(
+          response,
+          response.ok
+            ? 'Verification email sent.'
+            : 'Failed to resend verification email.'
+        );
+        if (messageEl) {
+          messageEl.classList.toggle('error', !response.ok);
+          messageEl.textContent = text;
+        }
+      } finally {
+        resendBtn.disabled = false;
+      }
+    });
+  }
 
   // Friends list
   document

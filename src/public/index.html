@@ -142,6 +142,29 @@
                   <dd id="profile-user-id">-</dd>
                 </div>
               </dl>
+
+              <div id="verify-email-section" class="verify-email-box hidden">
+                <p id="verify-email-prompt" class="verify-email-prompt">
+                  Your email address is not verified yet. Enter the verification code sent to your inbox, or request a new email.
+                </p>
+                <form id="verify-email-form" class="verify-email-actions">
+                  <input
+                    type="text"
+                    id="verify-code-input"
+                    name="code"
+                    placeholder="Verification code"
+                    autocomplete="one-time-code"
+                    required
+                  />
+                  <button type="submit" id="verify-code-btn" class="btn btn-primary btn-small">
+                    Verify
+                  </button>
+                  <button type="button" id="resend-verification-btn" class="btn btn-secondary btn-small">
+                    Resend Email
+                  </button>
+                </form>
+                <p id="verify-email-message" class="text-sm message"></p>
+              </div>
             </div>
 
             <!-- Active Sessions Card -->

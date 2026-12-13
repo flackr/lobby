@@ -193,13 +193,19 @@ describe('user management', () => {
     await clock.advanceBy(19 * 60 * 1000);
     formData = new FormData();
     formData.set('email', 'expiry@test.com');
-    formData.set('code', freshCode);
+    formData.set('code', ` ${freshCode.toUpperCase()} `);
     response = await client.fetch(`${address}/api/verify`, {
       method: 'POST',
       body: formData,
     });
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ result: 'ok' });
+
+    // Once verified, resending returns 400 (no pending email verification).
+    response = await client.fetch(`${address}/api/verify/resend`, {
+      method: 'POST',
+    });
+    expect(response.status).toBe(400);
 
     await server.close();
   });
