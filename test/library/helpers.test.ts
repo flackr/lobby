@@ -92,14 +92,14 @@ describe('SDK convenience auth helpers & chat example schema', () => {
     });
 
     const storage = createMemoryStorage();
-    const redirectUri = 'https://chat-example.example/index.html';
+    const redirectUri = 'https://chat-example.example/index.html?room=ABC123';
 
     // No callback query params -> returns null cleanly.
     expect(
       await sdk.handleRedirectCallback({ url: redirectUri, storage })
     ).toBeNull();
 
-    // Start redirect flow -> captures authorize URL and saves PKCE state.
+    // Start redirect flow -> captures authorize URL (preserving ?room=ABC123 in redirect_uri) and saves PKCE state.
     let navigatedUrl = '';
     await sdk.startRedirectAuth({
       redirectUri,
@@ -115,6 +115,7 @@ describe('SDK convenience auth helpers & chat example schema', () => {
     const authParams = new URL(
       navigatedUrl.replace('/#authorize?', '/authorize?')
     ).searchParams;
+    expect(authParams.get('redirect_uri')).toBe(redirectUri);
     const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -142,14 +143,14 @@ describe('SDK convenience auth helpers & chat example schema', () => {
     });
     await expect(
       sdk.handleRedirectCallback({
-        url: `${redirectUri}?code=${encodeURIComponent(code)}&state=wrong-state`,
+        url: `${redirectUri}&code=${encodeURIComponent(code)}&state=wrong-state`,
         storage: storageTampered,
       })
     ).rejects.toThrow(/state mismatch/i);
 
-    // Valid callback exchanges code and authenticates the SDK client!
+    // Valid callback exchanges code and authenticates the SDK client while preserving ?room=ABC123!
     const auth = await sdk.handleRedirectCallback({
-      url: `${redirectUri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      url: `${redirectUri}&code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
       storage,
     });
     expect(auth).not.toBeNull();

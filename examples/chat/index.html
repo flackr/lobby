@@ -227,6 +227,7 @@
       <!-- 1. Sign-in View -->
       <section id="auth-view" class="card">
         <h2>Sign in with Lobby</h2>
+        <p id="invite-banner" class="muted hidden"></p>
         <p class="muted">
           Connects to a Lobby server using OAuth auth-code + PKCE (redirect or
           popup) and remembers your session across reloads until you log out.
@@ -304,6 +305,14 @@
             <h2 id="chat-room-title" style="margin-bottom: 0.25rem"></h2>
             <div class="row">
               <span id="chat-room-code" class="badge"></span>
+              <button
+                id="copy-invite-btn"
+                type="button"
+                class="secondary"
+                style="padding: 0.2rem 0.6rem; font-size: 0.8rem"
+              >
+                Copy Invite Link
+              </button>
               <span id="chat-room-mode" class="badge"></span>
               <span id="chat-role-badge" class="badge"></span>
             </div>

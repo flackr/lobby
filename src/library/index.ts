@@ -791,7 +791,11 @@ export class LobbyClient {
 
   #defaultRedirectUri(): string {
     if (typeof window !== 'undefined' && window.location) {
-      return `${window.location.origin}${window.location.pathname}`;
+      const url = new URL(window.location.href);
+      url.searchParams.delete('code');
+      url.searchParams.delete('state');
+      url.searchParams.delete('error');
+      return url.toString();
     }
     throw new Error('redirectUri is required outside of a browser environment');
   }

@@ -30,9 +30,43 @@ let client = null;
 let activeRoom = null;
 let activeState = null;
 let typingTimer = null;
+let copyResetTimer = null;
 let unsubVoice = [];
 // Per-peer UI spatial coordinates: { panX (-10..10), distance (0..20) }
 const peerSpatialUi = new Map();
+
+function getRoomCodeFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const fromQuery = params.get('room')?.trim();
+  if (fromQuery) return fromQuery;
+  const hashMatch = window.location.hash.match(/^#room=(.+)$/);
+  return hashMatch ? decodeURIComponent(hashMatch[1]).trim() : '';
+}
+
+function setRoomCodeInUrl(code) {
+  const url = new URL(window.location.href);
+  if (code) {
+    url.searchParams.set('room', code);
+  } else {
+    url.searchParams.delete('room');
+  }
+  if (url.hash.startsWith('#room=')) {
+    url.hash = '';
+  }
+  window.history.replaceState({}, '', url.toString());
+}
+
+function updateInviteBanner() {
+  const banner = document.getElementById('invite-banner');
+  const code = getRoomCodeFromUrl();
+  if (code) {
+    banner.textContent = `You were invited to room ${code} — sign in to join automatically.`;
+    banner.classList.remove('hidden');
+  } else {
+    banner.textContent = '';
+    banner.classList.add('hidden');
+  }
+}
 
 function showError(message) {
   errorBanner.textContent = message || '';
@@ -67,6 +101,14 @@ async function onAuthenticated(auth) {
   document.getElementById('user-badge').textContent =
     `${auth.user.alias} (@${auth.user.username})`;
   showSection('lobby');
+
+  const inviteCode = getRoomCodeFromUrl();
+  if (inviteCode) {
+    await enterRoom({ code: inviteCode });
+    if (activeRoom) {
+      return;
+    }
+  }
   await refreshRoomList();
 }
 
@@ -74,11 +116,13 @@ async function handleLogout() {
   if (activeRoom) {
     await leaveActiveRoom();
   }
+  setRoomCodeInUrl(null);
   if (client) {
     await client.logout();
   }
   showError('');
   showLobbyError('');
+  updateInviteBanner();
   showSection('auth');
 }
 
@@ -462,6 +506,7 @@ async function leaveActiveRoom() {
   }
   unsubVoice = [];
   peerSpatialUi.clear();
+  setRoomCodeInUrl(null);
   if (activeRoom) {
     await activeRoom.leave();
     activeRoom = null;
@@ -510,9 +555,15 @@ async function enterRoom(joinOptions) {
       activeRoom.room.name;
     document.getElementById('chat-room-code').textContent =
       `Code: ${activeRoom.room.code || 'none'}`;
+    document
+      .getElementById('copy-invite-btn')
+      .classList.toggle('hidden', !activeRoom.room.code);
     document.getElementById('chat-room-mode').textContent =
       activeRoom.room.persistence_mode;
     updateRoleBadge();
+
+    // Encode the room code in the URL so the address bar (or Copy Invite Link) can be shared directly.
+    setRoomCodeInUrl(activeRoom.room.code || null);
 
     renderMessages(activeState.get('messages'));
     document.getElementById('topic-input').value = activeState.get('topic');
@@ -522,6 +573,7 @@ async function enterRoom(joinOptions) {
     renderParticipants();
     showSection('chat');
   } catch (err) {
+    setRoomCodeInUrl(null);
     showLobbyError(err.message);
   }
 }
@@ -594,6 +646,27 @@ document
 document
   .getElementById('refresh-rooms-btn')
   .addEventListener('click', () => void refreshRoomList());
+
+document
+  .getElementById('copy-invite-btn')
+  .addEventListener('click', async () => {
+    const btn = document.getElementById('copy-invite-btn');
+    const shareUrl = window.location.href;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(shareUrl);
+        btn.textContent = 'Copied!';
+        clearTimeout(copyResetTimer);
+        copyResetTimer = setTimeout(() => {
+          btn.textContent = 'Copy Invite Link';
+        }, 1500);
+        return;
+      }
+    } catch {
+      // Fallback to prompt below if clipboard permission is unavailable.
+    }
+    window.prompt('Share this room invite link:', shareUrl);
+  });
 
 document
   .getElementById('leave-room-btn')
@@ -748,8 +821,9 @@ window.addEventListener('keyup', (event) => {
 });
 
 // On page load:
-// 1. Complete any pending OAuth redirect callback.
-// 2. Otherwise restore & verify any saved session from localStorage.
+// 1. Show invite banner if ?room=CODE is in the URL (preserved across OAuth redirects via redirect_uri).
+// 2. Complete any pending OAuth redirect callback, or restore a saved session.
+updateInviteBanner();
 (async () => {
   try {
     const c = createClient();
