@@ -3,6 +3,7 @@
     "start": "node --experimental-transform-types src/server/index.ts",
     "initialize": "node --experimental-transform-types src/server/initialize.ts",
     "migrate": "node --experimental-transform-types src/server/initialize.ts",
+    "policy": "node --experimental-strip-types src/server/policy.ts",
     "test": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
     "build": "rollup -c rollup.config.js",
     "lint": "eslint src/**/*.ts test/**/*.ts",

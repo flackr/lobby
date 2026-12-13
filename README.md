@@ -90,6 +90,82 @@ It provides the foundation for features like user management, room creation, use
     npm run start
     ```
 
+## Server Administration
+
+### Approving Games (`base_url` Policies)
+
+Each game is identified by its `base_url` (origin, or origin + path prefix without a trailing slash, such as `https://chat.example.com` or `https://games.example.com/chat`). Every `base_url` has an approval level:
+
+- `denied` — cannot create rooms.
+- `p2p_only` — can create peer-to-peer rooms, but cannot persist events or snapshots to the server database (this is the default).
+- `persisted` — can create both P2P and server-persisted rooms (events and snapshots stored in PostgreSQL for async/reconnectable games).
+
+Set the default level for unlisted games via `DEFAULT_BASE_URL_APPROVAL` in `.env` (defaults to `p2p_only`), and manage per-game overrides using the `policy` CLI helper:
+
+```bash
+# List the default level and all explicit base_url policies
+npm run policy -- list
+
+# Check the effective approval level for a specific game URL
+npm run policy -- get https://chat.example.com
+
+# Approve a game for server-side persistence (optional notes at the end)
+npm run policy -- set https://chat.example.com persisted "Official chat demo"
+
+# Restrict a game to P2P-only or deny room creation
+npm run policy -- set https://untrusted.example.com denied "Abuse"
+
+# Remove an explicit override (falls back to DEFAULT_BASE_URL_APPROVAL)
+npm run policy -- remove https://chat.example.com
+```
+
+Policy changes are stored in the `base_url_policies` PostgreSQL table and take effect immediately for new rooms without restarting the server.
+
+### Running with `systemd`
+
+An example service unit is provided at [`deploy/lobby.service`](deploy/lobby.service). To deploy Lobby as a managed service (assuming installation at `/opt/lobby`):
+
+```bash
+# 1. Create a dedicated system user
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin lobby
+sudo chown -R lobby:lobby /opt/lobby
+
+# 2. Configure /opt/lobby/.env, install dependencies, build, and migrate
+cd /opt/lobby
+npm ci
+npm run build
+npm run initialize
+
+# 3. Install and start the systemd service
+sudo cp deploy/lobby.service /etc/systemd/system/lobby.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now lobby
+
+# 4. Inspect logs
+journalctl -u lobby -f
+```
+
+When terminating TLS behind a reverse proxy such as nginx, forward the client IP (`X-Real-IP`) and WebSocket upgrade headers for `/ws`:
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8000;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+
+location /ws {
+    proxy_pass http://127.0.0.1:8000;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+}
+```
+
 ## Usage/Example
 
 See the **[Game Author Guide (`docs/GAME_AUTHOR_GUIDE.md`)](docs/GAME_AUTHOR_GUIDE.md)** for a complete walkthrough of authenticating players, managing rooms, and defining shared state, along with the runnable **[P2P Chat Example (`examples/chat/`)](examples/chat/index.html)**.

@@ -1,0 +1,53 @@
+# Example systemd service unit for the Lobby multiplayer server.
+#
+# Installation:
+#   1. Create a dedicated system user and install Lobby (e.g. /opt/lobby):
+#        sudo useradd --system --no-create-home --shell /usr/sbin/nologin lobby
+#        sudo chown -R lobby:lobby /opt/lobby
+#   2. Configure /opt/lobby/.env (including KEY_ENCRYPTION_SECRET), build, and migrate:
+#        cd /opt/lobby && npm ci && npm run build && npm run initialize
+#   3. Copy this file to /etc/systemd/system/lobby.service and edit paths/user if needed:
+#        sudo cp deploy/lobby.service /etc/systemd/system/lobby.service
+#   4. Enable and start the service:
+#        sudo systemctl daemon-reload
+#        sudo systemctl enable --now lobby
+#   5. View logs:
+#        journalctl -u lobby -f
+
+[Unit]
+Description=Lobby Multiplayer Game Server
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lobby
+Group=lobby
+WorkingDirectory=/opt/lobby
+Environment=NODE_ENV=production
+EnvironmentFile=/opt/lobby/.env
+
+# Run the production bundle built by `npm run build` (works on all Node >= 22):
+ExecStart=/usr/bin/node dist/server.min.js
+# Alternatively, run TypeScript directly:
+# ExecStart=/usr/bin/node --experimental-strip-types src/server/index.ts
+
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGINT
+TimeoutStopSec=15
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=lobby
+
+# Basic systemd sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=/opt/lobby
+
+[Install]
+WantedBy=multi-user.target

@@ -42,6 +42,8 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 
 ```text
 .
+├── deploy/
+│   └── lobby.service            # Example systemd unit for running the Lobby server in production
 ├── docs/
 │   ├── ARCHITECTURE.md          # System architecture (auth codes, Web Crypto keys, signaling, mesh, shared state)
 │   ├── GAME_AUTHOR_GUIDE.md     # Guide for game authors integrating the Lobby client SDK
@@ -60,6 +62,7 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   ├── server/                  # Node.js backend
 │   │   ├── index.ts             # Production entry point (loads .env, pg.Pool, nodemailer, starts Server)
 │   │   ├── initialize.ts        # CLI database migration/initialization entry point (`npm run initialize`)
+│   │   ├── policy.ts            # CLI helper for managing base_url approval policies (`npm run policy`)
 │   │   ├── server.ts            # Server class, HTTP/WS routing, CORS, static file serving, DI interfaces
 │   │   ├── user.ts              # AuthenticationHandler (registration, login, OAuth auth codes, scoped sessions, keys)
 │   │   ├── crypto.ts            # Server AES-256-GCM encryption/decryption for user private keys at rest
@@ -107,6 +110,7 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 - **Run a single test file:** `npm test -- test/mock/clock.test.ts`
 - **Build bundles (`dist/`):** `npm run build`
 - **Run server directly:** `npm run start` (requires configured `.env` and PostgreSQL).
+- **Manage `base_url` policies:** `npm run policy -- <list|get|set|remove> ...`
 - **Dev mode (watch client + server):** `npm run dev` (or `dev:client` / `dev:server`).
 - **Lint / Fix / Format:** `npm run lint`, `npm run lint:fix`, `npm run format`.
 
