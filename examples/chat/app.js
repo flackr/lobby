@@ -14,12 +14,14 @@ const CHAT_SCHEMA = {
 
 const serverUrlInput = document.getElementById('server-url');
 const errorBanner = document.getElementById('error-banner');
+const lobbyError = document.getElementById('lobby-error');
+const voiceError = document.getElementById('voice-error');
 const authView = document.getElementById('auth-view');
 const lobbyView = document.getElementById('lobby-view');
 const chatView = document.getElementById('chat-view');
 
 const SERVER_STORAGE_KEY = 'lobby-chat-example:serverUrl';
-const savedServer = sessionStorage.getItem(SERVER_STORAGE_KEY);
+const savedServer = localStorage.getItem(SERVER_STORAGE_KEY);
 if (savedServer) {
   serverUrlInput.value = savedServer;
 }
@@ -28,9 +30,20 @@ let client = null;
 let activeRoom = null;
 let activeState = null;
 let typingTimer = null;
+let unsubVoice = [];
+// Per-peer UI spatial coordinates: { panX (-10..10), distance (0..20) }
+const peerSpatialUi = new Map();
 
 function showError(message) {
   errorBanner.textContent = message || '';
+}
+
+function showLobbyError(message) {
+  lobbyError.textContent = message || '';
+}
+
+function showVoiceError(message) {
+  voiceError.textContent = message || '';
 }
 
 function showSection(section) {
@@ -41,42 +54,62 @@ function showSection(section) {
 
 function createClient() {
   const serverUrl = serverUrlInput.value.trim().replace(/\/$/, '');
-  sessionStorage.setItem(SERVER_STORAGE_KEY, serverUrl);
-  client = new lobby.LobbyClient({ serverUrl });
+  localStorage.setItem(SERVER_STORAGE_KEY, serverUrl);
+  // persistSession: true automatically stores the authenticated session in localStorage
+  // so reloading the page stays signed in until the player logs out.
+  client = new lobby.LobbyClient({ serverUrl, persistSession: true });
   return client;
 }
 
 async function onAuthenticated(auth) {
   showError('');
+  showLobbyError('');
   document.getElementById('user-badge').textContent =
     `${auth.user.alias} (@${auth.user.username})`;
   showSection('lobby');
   await refreshRoomList();
 }
 
-async function refreshRoomList() {
-  const rooms = await client.listRooms();
-  const listEl = document.getElementById('room-list');
-  listEl.innerHTML = '';
-  if (rooms.length === 0) {
-    const empty = document.createElement('li');
-    empty.className = 'muted';
-    empty.textContent = 'No open rooms yet — create one above!';
-    listEl.appendChild(empty);
-    return;
+async function handleLogout() {
+  if (activeRoom) {
+    await leaveActiveRoom();
   }
-  for (const room of rooms) {
-    const li = document.createElement('li');
-    const info = document.createElement('span');
-    info.textContent = `${room.name} (${room.visibility}, ${room.persistence_mode})`;
-    const joinBtn = document.createElement('button');
-    joinBtn.textContent = 'Join';
-    joinBtn.addEventListener('click', () => {
-      void enterRoom({ roomId: room.id });
-    });
-    li.appendChild(info);
-    li.appendChild(joinBtn);
-    listEl.appendChild(li);
+  if (client) {
+    await client.logout();
+  }
+  showError('');
+  showLobbyError('');
+  showSection('auth');
+}
+
+async function refreshRoomList() {
+  try {
+    showLobbyError('');
+    const rooms = await client.listRooms();
+    const listEl = document.getElementById('room-list');
+    listEl.innerHTML = '';
+    if (rooms.length === 0) {
+      const empty = document.createElement('li');
+      empty.className = 'muted';
+      empty.textContent = 'No open rooms yet — create one above!';
+      listEl.appendChild(empty);
+      return;
+    }
+    for (const room of rooms) {
+      const li = document.createElement('li');
+      const info = document.createElement('span');
+      info.textContent = `${room.name} (${room.visibility}, ${room.persistence_mode})`;
+      const joinBtn = document.createElement('button');
+      joinBtn.textContent = 'Join';
+      joinBtn.addEventListener('click', () => {
+        void enterRoom({ roomId: room.id });
+      });
+      li.appendChild(info);
+      li.appendChild(joinBtn);
+      listEl.appendChild(li);
+    }
+  } catch (err) {
+    showLobbyError(err.message);
   }
 }
 
@@ -124,34 +157,373 @@ function updateRoleBadge() {
       : `Peer (epoch ${activeRoom.epoch})`;
 }
 
+function renderVoiceControls() {
+  const voice = activeRoom?.voice;
+  const connected = Boolean(voice?.connected);
+  document
+    .getElementById('voice-connect-btn')
+    .classList.toggle('hidden', connected);
+  document
+    .getElementById('voice-listen-btn')
+    .classList.toggle('hidden', connected);
+  document
+    .getElementById('voice-disconnect-btn')
+    .classList.toggle('hidden', !connected);
+  document
+    .getElementById('voice-controls')
+    .classList.toggle('hidden', !connected);
+
+  if (!voice || !connected) {
+    return;
+  }
+
+  const muteBtn = document.getElementById('voice-mute-btn');
+  muteBtn.textContent = voice.muted ? 'Unmute Mic' : 'Mute Mic';
+  muteBtn.classList.toggle('danger', voice.muted);
+  muteBtn.classList.toggle('secondary', !voice.muted);
+
+  const modeSelect = document.getElementById('voice-mode-select');
+  modeSelect.value = voice.mode;
+
+  const pttBtn = document.getElementById('voice-ptt-btn');
+  pttBtn.classList.toggle('hidden', voice.mode !== 'push-to-talk');
+  pttBtn.classList.toggle('active-ptt', voice.pushToTalkActive);
+  pttBtn.classList.toggle('secondary', !voice.pushToTalkActive);
+
+  document
+    .getElementById('voice-vad-row')
+    .classList.toggle('hidden', voice.mode !== 'voice-activity');
+
+  document.getElementById('voice-master-vol').value = String(
+    voice.masterVolume
+  );
+  document.getElementById('voice-master-vol-label').textContent =
+    `${Math.round(voice.masterVolume * 100)}%`;
+
+  document.getElementById('voice-vad-threshold').value = String(
+    voice.vadThreshold
+  );
+  document.getElementById('voice-vad-threshold-label').textContent =
+    voice.vadThreshold.toFixed(3);
+}
+
+function formatPanLabel(pan) {
+  if (Math.abs(pan) < 0.05) return 'Center';
+  return pan < 0
+    ? `${Math.round(Math.abs(pan) * 100)}% L`
+    : `${Math.round(pan * 100)}% R`;
+}
+
+function applyPeerSpatial(clientId) {
+  if (!activeRoom) return;
+  const spatial = peerSpatialUi.get(clientId) || { panX: 0, distance: 0 };
+  // Place peer on a semicircle at (x = distance * sin(angle), z = -distance * cos(angle))
+  // or directly at (x = panX, z = -distance) when near center so both L/R pan & distance fade work intuitively.
+  if (spatial.distance === 0 && spatial.panX === 0) {
+    activeRoom.voice.setPeerPosition(clientId, null);
+    activeRoom.voice.setPeerAudio(clientId, { pan: 0 });
+  } else if (spatial.distance === 0) {
+    // Pure stereo panning at refDistance with zero fade-out.
+    activeRoom.voice.setPeerPosition(clientId, null);
+    activeRoom.voice.setPeerAudio(clientId, { pan: spatial.panX });
+  } else {
+    // Spatial 3D placement: x controls left/right angle, radius is `spatial.distance`.
+    const angle = (spatial.panX * Math.PI) / 2;
+    const x = Math.sin(angle) * spatial.distance;
+    const z = -Math.cos(angle) * spatial.distance;
+    activeRoom.voice.setPeerPosition(clientId, { x, y: 0, z });
+  }
+}
+
+function renderParticipants() {
+  const listEl = document.getElementById('participant-list');
+  if (!activeRoom || !client?.session) {
+    listEl.innerHTML = '';
+    return;
+  }
+
+  const voice = activeRoom.voice;
+  const participants = voice.getParticipants();
+  const desiredIds = new Set(['__self__', ...participants.map((p) => p.clientId)]);
+
+  // Remove stale rows (and empty placeholder if peers arrived)
+  for (const child of Array.from(listEl.children)) {
+    const id = child.getAttribute('data-participant-id');
+    if (!id || !desiredIds.has(id)) {
+      child.remove();
+    }
+  }
+
+  // Self row
+  let selfLi = listEl.querySelector('[data-participant-id="__self__"]');
+  if (!selfLi) {
+    selfLi = document.createElement('li');
+    selfLi.setAttribute('data-participant-id', '__self__');
+    const selfHeader = document.createElement('div');
+    selfHeader.className = 'participant-header';
+    const selfName = document.createElement('span');
+    selfName.className = 'p-name';
+    const selfBadge = document.createElement('span');
+    selfBadge.className = 'badge p-status';
+    selfHeader.appendChild(selfName);
+    selfHeader.appendChild(selfBadge);
+    selfLi.appendChild(selfHeader);
+    listEl.prepend(selfLi);
+  }
+  selfLi.querySelector('.p-name').textContent =
+    `${client.session.user.alias} (You)`;
+  const selfBadge = selfLi.querySelector('.p-status');
+  if (!voice.connected) {
+    selfBadge.className = 'badge p-status';
+    selfBadge.textContent = 'Text only';
+  } else if (voice.isSpeaking) {
+    selfBadge.className = 'badge speaking p-status';
+    selfBadge.textContent = 'Speaking';
+  } else if (voice.muted) {
+    selfBadge.className = 'badge p-status';
+    selfBadge.textContent = 'Voice (Muted)';
+  } else {
+    selfBadge.className = 'badge voice-on p-status';
+    selfBadge.textContent = `Voice (${voice.mode})`;
+  }
+
+  if (participants.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'muted';
+    empty.textContent = 'No other participants in this room yet.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  // Remote participants (updated in-place so dragging sliders is never interrupted)
+  for (const peer of participants) {
+    let li = listEl.querySelector(
+      `[data-participant-id="${CSS.escape(peer.clientId)}"]`
+    );
+    const spatial = peerSpatialUi.get(peer.clientId) || {
+      panX: peer.pan,
+      distance: Math.round(peer.distance),
+    };
+    peerSpatialUi.set(peer.clientId, spatial);
+
+    if (!li) {
+      li = document.createElement('li');
+      li.setAttribute('data-participant-id', peer.clientId);
+
+      const header = document.createElement('div');
+      header.className = 'participant-header';
+      const name = document.createElement('span');
+      name.className = 'p-name';
+      const status = document.createElement('span');
+      status.className = 'badge p-status';
+      header.appendChild(name);
+      header.appendChild(status);
+      li.appendChild(header);
+
+      const controls = document.createElement('div');
+      controls.className = 'participant-controls p-controls';
+
+      const volLabel = document.createElement('label');
+      volLabel.textContent = 'Vol ';
+      const volInput = document.createElement('input');
+      volInput.type = 'range';
+      volInput.className = 'p-vol';
+      volInput.min = '0';
+      volInput.max = '1.5';
+      volInput.step = '0.05';
+      const volValue = document.createElement('span');
+      volValue.className = 'p-vol-val';
+      volInput.addEventListener('input', () => {
+        activeRoom?.voice.setPeerAudio(peer.clientId, {
+          volume: Number(volInput.value),
+        });
+      });
+      volLabel.appendChild(volInput);
+      volLabel.appendChild(volValue);
+
+      const mutePeerBtn = document.createElement('button');
+      mutePeerBtn.type = 'button';
+      mutePeerBtn.className = 'secondary p-mute';
+      mutePeerBtn.style.padding = '0.2rem 0.5rem';
+      mutePeerBtn.style.fontSize = '0.8rem';
+      mutePeerBtn.addEventListener('click', () => {
+        const current = activeRoom?.voice.getPeerAudioState(peer.clientId);
+        if (current) {
+          activeRoom?.voice.setPeerAudio(peer.clientId, {
+            muted: !current.muted,
+          });
+        }
+      });
+
+      const panLabel = document.createElement('label');
+      panLabel.textContent = 'Pan ';
+      const panInput = document.createElement('input');
+      panInput.type = 'range';
+      panInput.className = 'p-pan';
+      panInput.min = '-1';
+      panInput.max = '1';
+      panInput.step = '0.1';
+      const panValue = document.createElement('span');
+      panValue.className = 'p-pan-val';
+      panInput.addEventListener('input', () => {
+        const s = peerSpatialUi.get(peer.clientId) || { panX: 0, distance: 0 };
+        s.panX = Number(panInput.value);
+        peerSpatialUi.set(peer.clientId, s);
+        applyPeerSpatial(peer.clientId);
+      });
+      panLabel.appendChild(panInput);
+      panLabel.appendChild(panValue);
+
+      const distLabel = document.createElement('label');
+      distLabel.textContent = 'Dist ';
+      const distInput = document.createElement('input');
+      distInput.type = 'range';
+      distInput.className = 'p-dist';
+      distInput.min = '0';
+      distInput.max = '20';
+      distInput.step = '1';
+      const distValue = document.createElement('span');
+      distValue.className = 'p-dist-val';
+      distInput.addEventListener('input', () => {
+        const s = peerSpatialUi.get(peer.clientId) || { panX: 0, distance: 0 };
+        s.distance = Number(distInput.value);
+        peerSpatialUi.set(peer.clientId, s);
+        applyPeerSpatial(peer.clientId);
+      });
+      distLabel.appendChild(distInput);
+      distLabel.appendChild(distValue);
+
+      controls.appendChild(volLabel);
+      controls.appendChild(mutePeerBtn);
+      controls.appendChild(panLabel);
+      controls.appendChild(distLabel);
+      li.appendChild(controls);
+      listEl.appendChild(li);
+    }
+
+    li.querySelector('.p-name').textContent =
+      peer.alias || peer.username || peer.clientId;
+
+    const status = li.querySelector('.p-status');
+    if (!peer.voiceJoined) {
+      status.className = 'badge p-status';
+      status.textContent = 'Text only';
+    } else if (peer.speaking) {
+      status.className = 'badge speaking p-status';
+      status.textContent = 'Speaking';
+    } else if (peer.remoteMuted) {
+      status.className = 'badge p-status';
+      status.textContent = 'Voice (Muted)';
+    } else if (peer.connected) {
+      status.className = 'badge voice-on p-status';
+      status.textContent = 'Voice connected';
+    } else {
+      status.className = 'badge p-status';
+      status.textContent = 'Voice ready';
+    }
+
+    const showControls = peer.voiceJoined || voice.connected;
+    const controls = li.querySelector('.p-controls');
+    controls.classList.toggle('hidden', !showControls);
+
+    if (showControls) {
+      const volInput = li.querySelector('.p-vol');
+      if (document.activeElement !== volInput) {
+        volInput.value = String(peer.volume);
+      }
+      li.querySelector('.p-vol-val').textContent =
+        `${Math.round(peer.volume * 100)}%`;
+
+      const mutePeerBtn = li.querySelector('.p-mute');
+      mutePeerBtn.className = `${peer.muted ? 'danger' : 'secondary'} p-mute`;
+      mutePeerBtn.textContent = peer.muted ? 'Unmute' : 'Mute';
+
+      const panInput = li.querySelector('.p-pan');
+      if (document.activeElement !== panInput) {
+        panInput.value = String(spatial.panX);
+      }
+      li.querySelector('.p-pan-val').textContent = formatPanLabel(
+        peer.effectivePan
+      );
+
+      const distInput = li.querySelector('.p-dist');
+      if (document.activeElement !== distInput) {
+        distInput.value = String(spatial.distance);
+      }
+      li.querySelector('.p-dist-val').textContent =
+        `${spatial.distance}m (${Math.round(peer.effectiveGain * 100)}%)`;
+    }
+  }
+}
+
+async function leaveActiveRoom() {
+  for (const unsub of unsubVoice) {
+    unsub();
+  }
+  unsubVoice = [];
+  peerSpatialUi.clear();
+  if (activeRoom) {
+    await activeRoom.leave();
+    activeRoom = null;
+    activeState = null;
+  }
+  showVoiceError('');
+}
+
 async function enterRoom(joinOptions) {
-  activeRoom = await client.joinRoom(joinOptions);
-  activeState = activeRoom.defineState(CHAT_SCHEMA);
+  try {
+    showLobbyError('');
+    showVoiceError('');
+    activeRoom = await client.joinRoom(joinOptions);
+    activeState = activeRoom.defineState(CHAT_SCHEMA);
 
-  // Subscribe to reactive updates for each shared field.
-  activeState.on('change:messages', renderMessages);
-  activeState.on('change:topic', (topic) => {
-    document.getElementById('topic-input').value = topic;
-  });
-  activeState.on('change:reactions', renderReactions);
-  activeState.on('change:presence', renderTyping);
-  activeRoom.onBroadcasterChange(updateRoleBadge);
+    // Subscribe to reactive updates for each shared field.
+    activeState.on('change:messages', renderMessages);
+    activeState.on('change:topic', (topic) => {
+      document.getElementById('topic-input').value = topic;
+    });
+    activeState.on('change:reactions', renderReactions);
+    activeState.on('change:presence', renderTyping);
+    activeRoom.onBroadcasterChange(updateRoleBadge);
 
-  // Wait for initial hydration (from PostgreSQL in persisted mode, or broadcaster over WebRTC in p2p_only mode).
-  await activeState.ready;
+    // Subscribe to voice state, mic level meter, and participant list updates.
+    unsubVoice = [
+      activeRoom.voice.on('statechange', () => {
+        renderVoiceControls();
+        renderParticipants();
+      }),
+      activeRoom.voice.on('participants', () => {
+        renderParticipants();
+      }),
+      activeRoom.voice.on('level', (level, speaking) => {
+        const fill = document.getElementById('voice-level-fill');
+        const pct = Math.min(100, Math.round(level * 400));
+        fill.style.width = `${pct}%`;
+        fill.classList.toggle('speaking', speaking);
+      }),
+    ];
 
-  document.getElementById('chat-room-title').textContent = activeRoom.room.name;
-  document.getElementById('chat-room-code').textContent =
-    `Code: ${activeRoom.room.code || 'none'}`;
-  document.getElementById('chat-room-mode').textContent =
-    activeRoom.room.persistence_mode;
-  updateRoleBadge();
+    // Wait for initial hydration (from PostgreSQL in persisted mode, or broadcaster over WebRTC in p2p_only mode).
+    await activeState.ready;
 
-  renderMessages(activeState.get('messages'));
-  document.getElementById('topic-input').value = activeState.get('topic');
-  renderReactions(activeState.get('reactions'));
-  renderTyping(activeState.get('presence'));
-  showSection('chat');
+    document.getElementById('chat-room-title').textContent =
+      activeRoom.room.name;
+    document.getElementById('chat-room-code').textContent =
+      `Code: ${activeRoom.room.code || 'none'}`;
+    document.getElementById('chat-room-mode').textContent =
+      activeRoom.room.persistence_mode;
+    updateRoleBadge();
+
+    renderMessages(activeState.get('messages'));
+    document.getElementById('topic-input').value = activeState.get('topic');
+    renderReactions(activeState.get('reactions'));
+    renderTyping(activeState.get('presence'));
+    renderVoiceControls();
+    renderParticipants();
+    showSection('chat');
+  } catch (err) {
+    showLobbyError(err.message);
+  }
 }
 
 // --- Event Wiring ---
@@ -182,19 +554,32 @@ document
   });
 
 document
+  .getElementById('logout-btn')
+  .addEventListener('click', () => void handleLogout());
+
+document
+  .getElementById('chat-logout-btn')
+  .addEventListener('click', () => void handleLogout());
+
+document
   .getElementById('create-room-form')
   .addEventListener('submit', async (event) => {
     event.preventDefault();
-    const name = document.getElementById('room-name').value.trim();
-    const visibility = document.getElementById('room-visibility').value;
-    const persistenceMode = document.getElementById('room-persistence').value;
-    const room = await client.createRoom({
-      name,
-      visibility,
-      persistenceMode,
-    });
-    document.getElementById('room-name').value = '';
-    await enterRoom({ roomId: room.id });
+    try {
+      showLobbyError('');
+      const name = document.getElementById('room-name').value.trim();
+      const visibility = document.getElementById('room-visibility').value;
+      const persistenceMode = document.getElementById('room-persistence').value;
+      const room = await client.createRoom({
+        name,
+        visibility,
+        persistenceMode,
+      });
+      document.getElementById('room-name').value = '';
+      await enterRoom({ roomId: room.id });
+    } catch (err) {
+      showLobbyError(err.message);
+    }
   });
 
 document
@@ -213,11 +598,7 @@ document
 document
   .getElementById('leave-room-btn')
   .addEventListener('click', async () => {
-    if (activeRoom) {
-      await activeRoom.leave();
-      activeRoom = null;
-      activeState = null;
-    }
+    await leaveActiveRoom();
     showSection('lobby');
     await refreshRoomList();
   });
@@ -272,11 +653,108 @@ document
     });
   });
 
-// On page load, check if we are returning from a Lobby OAuth redirect callback.
+// --- Voice Chat Controls ---
+
+document
+  .getElementById('voice-connect-btn')
+  .addEventListener('click', async () => {
+    if (!activeRoom) return;
+    try {
+      showVoiceError('');
+      await activeRoom.voice.connect({
+        mode: document.getElementById('voice-mode-select').value,
+      });
+    } catch (err) {
+      showVoiceError(`Voice connection failed: ${err.message}`);
+    }
+  });
+
+document
+  .getElementById('voice-listen-btn')
+  .addEventListener('click', async () => {
+    if (!activeRoom) return;
+    try {
+      showVoiceError('');
+      await activeRoom.voice.connect({ receiveOnly: true });
+    } catch (err) {
+      showVoiceError(`Listen-only connection failed: ${err.message}`);
+    }
+  });
+
+document
+  .getElementById('voice-disconnect-btn')
+  .addEventListener('click', () => {
+    activeRoom?.voice.disconnect();
+  });
+
+document.getElementById('voice-mute-btn').addEventListener('click', () => {
+  if (!activeRoom) return;
+  activeRoom.voice.setMuted(!activeRoom.voice.muted);
+});
+
+document
+  .getElementById('voice-mode-select')
+  .addEventListener('change', (event) => {
+    activeRoom?.voice.setMode(event.target.value);
+  });
+
+document
+  .getElementById('voice-master-vol')
+  .addEventListener('input', (event) => {
+    activeRoom?.voice.setMasterVolume(Number(event.target.value));
+  });
+
+document
+  .getElementById('voice-vad-threshold')
+  .addEventListener('input', (event) => {
+    activeRoom?.voice.setVadConfig({ threshold: Number(event.target.value) });
+  });
+
+const pttBtn = document.getElementById('voice-ptt-btn');
+pttBtn.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  activeRoom?.voice.setPushToTalkActive(true);
+});
+const releasePtt = () => {
+  if (activeRoom?.voice.pushToTalkActive) {
+    activeRoom.voice.setPushToTalkActive(false);
+  }
+};
+pttBtn.addEventListener('pointerup', releasePtt);
+pttBtn.addEventListener('pointerleave', releasePtt);
+pttBtn.addEventListener('pointercancel', releasePtt);
+
+window.addEventListener('keydown', (event) => {
+  if (
+    event.code !== 'Space' ||
+    event.repeat ||
+    !activeRoom?.voice.connected ||
+    activeRoom.voice.mode !== 'push-to-talk'
+  ) {
+    return;
+  }
+  const tag = document.activeElement?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+    return;
+  }
+  event.preventDefault();
+  activeRoom.voice.setPushToTalkActive(true);
+});
+
+window.addEventListener('keyup', (event) => {
+  if (event.code === 'Space') {
+    releasePtt();
+  }
+});
+
+// On page load:
+// 1. Complete any pending OAuth redirect callback.
+// 2. Otherwise restore & verify any saved session from localStorage.
 (async () => {
   try {
     const c = createClient();
-    const auth = await c.handleRedirectCallback();
+    const auth =
+      (await c.handleRedirectCallback()) || (await c.restoreSession());
     if (auth) {
       await onAuthenticated(auth);
     }

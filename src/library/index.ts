@@ -10,7 +10,9 @@ import {
 } from '../common/hlc.ts';
 import {
   defaultClockAPI,
+  type AudioContextLike,
   type ClockAPI,
+  type MediaStreamLike,
   type RTCPeerConnectionInterface,
   type WebSocketInterface,
 } from '../common/interfaces.ts';
@@ -45,6 +47,21 @@ import {
   type SerializedSharedState,
   type StateSchema,
 } from './sync.ts';
+import {
+  computeSpatialMix,
+  VoiceChat,
+  type PeerAudioSettings,
+  type SpatialAudioConfig,
+  type SpatialDistanceModel,
+  type SpatialListenerState,
+  type SpatialMixResult,
+  type SpatialPosition,
+  type VoiceChatConfig,
+  type VoiceConnectOptions,
+  type VoiceEventMap,
+  type VoicePeerState,
+  type VoiceTransmissionMode,
+} from './voice.ts';
 
 export {
   State,
@@ -54,6 +71,8 @@ export {
   compareHlc,
   PeerMesh,
   computePartialMeshNeighbors,
+  VoiceChat,
+  computeSpatialMix,
 };
 export type {
   HlcTimestamp,
@@ -63,6 +82,18 @@ export type {
   RoomSummary,
   RoomVisibility,
   PersistenceMode,
+  PeerDirectoryEntry,
+  VoiceTransmissionMode,
+  SpatialDistanceModel,
+  SpatialPosition,
+  SpatialListenerState,
+  SpatialAudioConfig,
+  SpatialMixResult,
+  PeerAudioSettings,
+  VoicePeerState,
+  VoiceConnectOptions,
+  VoiceChatConfig,
+  VoiceEventMap,
 };
 
 export interface LobbyClientConfig {
@@ -81,6 +112,22 @@ export interface LobbyClientConfig {
   broadcasterOnlyWs?: boolean;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
+  persistSession?: boolean;
+  sessionStorage?: StorageLike;
+  getUserMedia?: (constraints: {
+    audio: boolean | MediaTrackConstraints;
+  }) => Promise<MediaStreamLike>;
+  createAudioContext?: () => AudioContextLike;
+}
+
+export interface RestoreSessionOptions {
+  storage?: StorageLike;
+  verify?: boolean;
+}
+
+export interface LogoutOptions {
+  storage?: StorageLike;
+  revokeRemote?: boolean;
 }
 
 export interface CreateRoomOptions {
@@ -156,6 +203,7 @@ export class LobbyRoom {
   #timeSync: ServerTimeSync;
   #hlc: HybridLogicalClock;
   #mesh: PeerMesh;
+  #voice: VoiceChat;
 
   #broadcasterClientId: string | null;
   #epoch: number;
@@ -202,6 +250,12 @@ export class LobbyRoom {
     broadcasterOnlyWs: boolean;
     partialMeshThreshold?: number;
     partialMeshDegree?: number;
+    getUserMedia?: (constraints: {
+      audio: boolean | MediaTrackConstraints;
+    }) => Promise<MediaStreamLike>;
+    createAudioContext?: () => AudioContextLike;
+    earlyMessages?: string[];
+    detachEarlyBuffer?: () => void;
   }) {
     this.#ws = params.ws;
     this.#wsBaseUrl = params.wsBaseUrl;
@@ -259,6 +313,16 @@ export class LobbyRoom {
       },
     });
 
+    this.#voice = new VoiceChat({
+      localClientId: this.#clientId,
+      mesh: this.#mesh,
+      clock: this.#clock,
+      RTCPeerConnection: params.RTCPeerConnection,
+      getUserMedia: params.getUserMedia,
+      createAudioContext: params.createAudioContext,
+    });
+
+    params.detachEarlyBuffer?.();
     this.#attachWsListeners(this.#ws);
 
     this.#mesh.onPeerDisconnected((disconnectedClientId) => {
@@ -273,6 +337,11 @@ export class LobbyRoom {
 
     for (const peer of params.joined.peers) {
       this.#mesh.addPeer(peer);
+    }
+    if (params.earlyMessages) {
+      for (const raw of params.earlyMessages) {
+        this.#handleWsMessage(raw);
+      }
     }
   }
 
@@ -312,6 +381,14 @@ export class LobbyRoom {
 
   get mesh(): PeerMesh {
     return this.#mesh;
+  }
+
+  get voice(): VoiceChat {
+    return this.#voice;
+  }
+
+  getPeers(): PeerDirectoryEntry[] {
+    return this.#mesh.getAllPeerEntries();
   }
 
   get timeSync(): ServerTimeSync {
@@ -514,6 +591,7 @@ export class LobbyRoom {
       this.#state.destroy();
       this.#state = null;
     }
+    this.#voice.destroy();
     this.#mesh.close();
     if (this.#ws && this.#ws.readyState === 1) {
       this.#sendWs({
@@ -666,6 +744,12 @@ export class LobbyClient {
   #broadcasterOnlyWs: boolean;
   #partialMeshThreshold?: number;
   #partialMeshDegree?: number;
+  #persistSession: boolean;
+  #sessionStorage?: StorageLike;
+  #getUserMedia?: (constraints: {
+    audio: boolean | MediaTrackConstraints;
+  }) => Promise<MediaStreamLike>;
+  #createAudioContext?: () => AudioContextLike;
 
   #session: AuthTokenResponse | null = null;
   #privateKey: CryptoKey | null = null;
@@ -691,6 +775,10 @@ export class LobbyClient {
     this.#broadcasterOnlyWs = config.broadcasterOnlyWs ?? false;
     this.#partialMeshThreshold = config.partialMeshThreshold;
     this.#partialMeshDegree = config.partialMeshDegree;
+    this.#persistSession = config.persistSession ?? false;
+    this.#sessionStorage = config.sessionStorage;
+    this.#getUserMedia = config.getUserMedia;
+    this.#createAudioContext = config.createAudioContext;
   }
 
   get session(): AuthTokenResponse | null {
@@ -712,12 +800,25 @@ export class LobbyClient {
     return `lobby:pkce:${this.#serverUrl}`;
   }
 
+  #sessionStorageKey(): string {
+    return `lobby:session:${this.#serverUrl}`;
+  }
+
   #resolveStorage(storage?: StorageLike): StorageLike {
     if (storage) return storage;
     if (typeof sessionStorage !== 'undefined') {
       return sessionStorage;
     }
     throw new Error('storage is required outside of a browser environment');
+  }
+
+  #resolveSessionStorage(storage?: StorageLike): StorageLike | null {
+    if (storage) return storage;
+    if (this.#sessionStorage) return this.#sessionStorage;
+    if (typeof localStorage !== 'undefined') {
+      return localStorage;
+    }
+    return null;
   }
 
   async buildAuthorizeUrl(
@@ -907,6 +1008,122 @@ export class LobbyClient {
     } else {
       this.#privateKey = null;
     }
+    if (this.#persistSession) {
+      this.saveSession();
+    }
+  }
+
+  /**
+   * Saves the active authenticated session to storage (defaults to `localStorage`).
+   */
+  saveSession(storage?: StorageLike): void {
+    if (!this.#session) {
+      return;
+    }
+    const target = this.#resolveSessionStorage(storage);
+    if (target) {
+      target.setItem(this.#sessionStorageKey(), JSON.stringify(this.#session));
+    }
+  }
+
+  /**
+   * Removes any persisted session from storage without revoking on the server.
+   */
+  clearStoredSession(storage?: StorageLike): void {
+    const target = this.#resolveSessionStorage(storage);
+    if (target) {
+      target.removeItem(this.#sessionStorageKey());
+    }
+  }
+
+  /**
+   * Restores a previously saved session from storage (defaults to `localStorage`).
+   * Unless `verify: false` is passed, validates the token against the Lobby server
+   * and automatically clears stale/revoked sessions.
+   */
+  async restoreSession(
+    options: RestoreSessionOptions = {}
+  ): Promise<AuthTokenResponse | null> {
+    const target = this.#resolveSessionStorage(options.storage);
+    if (!target) {
+      return null;
+    }
+    const raw = target.getItem(this.#sessionStorageKey());
+    if (!raw) {
+      return null;
+    }
+
+    let saved: AuthTokenResponse;
+    try {
+      saved = JSON.parse(raw) as AuthTokenResponse;
+    } catch {
+      target.removeItem(this.#sessionStorageKey());
+      return null;
+    }
+    if (!saved || typeof saved.token !== 'string' || !saved.user) {
+      target.removeItem(this.#sessionStorageKey());
+      return null;
+    }
+
+    if (options.verify !== false) {
+      const scopes = Array.isArray(saved.scopes) ? saved.scopes : [];
+      const checkEndpoint = scopes.includes('profile')
+        ? '/api/userinfo'
+        : '/api/rooms';
+      const resp = await this.#fetch(`${this.#serverUrl}${checkEndpoint}`, {
+        headers: { Authorization: `Bearer ${saved.token}` },
+      });
+      if (resp.status === 401 || resp.status === 403) {
+        target.removeItem(this.#sessionStorageKey());
+        return null;
+      }
+      if (resp.ok && checkEndpoint === '/api/userinfo') {
+        const userInfo = (await resp.json().catch(() => null)) as {
+          id?: number;
+          username?: string;
+          alias?: string;
+        } | null;
+        if (userInfo && typeof userInfo.id === 'number') {
+          saved = {
+            ...saved,
+            user: {
+              id: userInfo.id,
+              username: userInfo.username ?? saved.user.username,
+              alias: userInfo.alias ?? saved.user.alias,
+            },
+          };
+        }
+      }
+    }
+
+    await this.setSession(saved);
+    return saved;
+  }
+
+  /**
+   * Logs out the current session: clears local credentials and stored session,
+   * and revokes the delegated bearer token on the Lobby server (unless `revokeRemote: false`).
+   */
+  async logout(options: LogoutOptions = {}): Promise<void> {
+    const token = this.#session?.token;
+    this.#session = null;
+    this.#privateKey = null;
+    this.clearStoredSession(options.storage);
+
+    if (token && options.revokeRemote !== false) {
+      try {
+        await this.#fetch(`${this.#serverUrl}/api/logout`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        });
+      } catch {
+        // Local session is already cleared; ignore network errors during remote revoke.
+      }
+    }
   }
 
   async exchangeAuthCode(params: {
@@ -1073,10 +1290,19 @@ export class LobbyClient {
     );
 
     // Join the room over signaling WebSocket.
+    // Buffer any room/signaling messages arriving before LobbyRoom attaches its listener.
+    const earlyMessages: string[] = [];
+    const bufferEarlyMessage = (event: MessageEvent) => {
+      earlyMessages.push(event.data as string);
+    };
     const joined = await new Promise<RoomJoinedPayload>((resolve, reject) => {
       const onMessage = (event: MessageEvent) => {
-        const msg = JSON.parse(event.data as string) as WireMessage;
-        if (msg.id !== 'init-join') return;
+        const raw = event.data as string;
+        const msg = JSON.parse(raw) as WireMessage;
+        if (msg.id !== 'init-join') {
+          earlyMessages.push(raw);
+          return;
+        }
         ws.removeEventListener('message', onMessage);
         ws.removeEventListener('close', onClose);
         if (msg.type === 'error') {
@@ -1084,6 +1310,7 @@ export class LobbyClient {
           reject(new Error(`Failed to join room (${err.code}): ${err.message}`));
           return;
         }
+        ws.addEventListener('message', bufferEarlyMessage);
         resolve(msg.payload as RoomJoinedPayload);
       };
       const onClose = () => {
@@ -1123,6 +1350,12 @@ export class LobbyClient {
       broadcasterOnlyWs: this.#broadcasterOnlyWs,
       partialMeshThreshold: this.#partialMeshThreshold,
       partialMeshDegree: this.#partialMeshDegree,
+      getUserMedia: this.#getUserMedia,
+      createAudioContext: this.#createAudioContext,
+      earlyMessages,
+      detachEarlyBuffer: () => {
+        ws.removeEventListener('message', bufferEarlyMessage);
+      },
     });
   }
 }

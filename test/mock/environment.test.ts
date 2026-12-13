@@ -98,6 +98,83 @@ describe('mock environment', () => {
       pcB.close();
     });
 
+    test('Delivers media tracks via addTrack and track events', async () => {
+      const world = new MockEnvironment();
+      const clientA = world.createClient({ latency: 10 });
+      const clientB = world.createClient({ latency: 10 });
+
+      const pcA = new clientA.RTCPeerConnection();
+      const pcB = new clientB.RTCPeerConnection();
+
+      const trackA = {
+        id: 'audio-track-a',
+        kind: 'audio',
+        enabled: true,
+        stop: () => {},
+      };
+      const streamA = {
+        id: 'stream-a',
+        getTracks: () => [trackA],
+        getAudioTracks: () => [trackA],
+      };
+
+      const sender = pcA.addTrack!(trackA, streamA);
+      expect(pcA.getSenders!().length).toBe(1);
+      expect(sender.track).toBe(trackA);
+
+      const trackReceivedOnB = new Promise<{
+        trackId: string;
+        streamId: string;
+      }>((resolve) => {
+        pcB.addEventListener(
+          'track',
+          (ev) => {
+            resolve({
+              trackId: ev.track.id,
+              streamId: ev.streams[0].id,
+            });
+          },
+          { once: true }
+        );
+      });
+
+      const gatherIce = (pc: RTCPeerConnectionInterface) =>
+        new Promise<RTCIceCandidateInit[]>((resolve) => {
+          const list: RTCIceCandidateInit[] = [];
+          const handler = (ev: RTCPeerConnectionIceEvent) => {
+            if (ev.candidate) list.push(ev.candidate);
+            else {
+              pc.removeEventListener('icecandidate', handler);
+              resolve(list);
+            }
+          };
+          pc.addEventListener('icecandidate', handler);
+        });
+
+      const aIce = gatherIce(pcA);
+      const bIce = gatherIce(pcB);
+
+      const offer = await pcA.createOffer();
+      await pcA.setLocalDescription(offer);
+      await pcB.setRemoteDescription(offer);
+      const answer = await pcB.createAnswer();
+      await pcB.setLocalDescription(answer);
+      await pcA.setRemoteDescription(answer);
+      for (const c of await aIce) await pcB.addIceCandidate(c);
+      for (const c of await bIce) await pcA.addIceCandidate(c);
+
+      expect(await trackReceivedOnB).toEqual({
+        trackId: 'audio-track-a',
+        streamId: 'stream-a',
+      });
+
+      pcA.removeTrack!(sender);
+      expect(pcA.getSenders!().length).toBe(0);
+
+      pcA.close();
+      pcB.close();
+    });
+
     test('Delays WebRTC connection, messaging, and close by simulated latency', async () => {
       const world = new MockEnvironment();
       const clientA = world.createClient({ latency: 40 });

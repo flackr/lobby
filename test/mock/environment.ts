@@ -1,7 +1,17 @@
 import { MockClock } from './clock';
 import { IncomingMessage } from 'node:http';
 import { Readable } from 'node:stream';
-import type { EventListenerOptions, RTCDataChannelInterface, RTCPeerConnectionEvents, RTCPeerConnectionInterface, WebSocketEvents, WebSocketInterface } from '../../src/common/interfaces.ts';
+import type {
+  EventListenerOptions,
+  MediaStreamLike,
+  MediaStreamTrackLike,
+  RTCDataChannelInterface,
+  RTCPeerConnectionEvents,
+  RTCPeerConnectionInterface,
+  RTCRtpSenderLike,
+  WebSocketEvents,
+  WebSocketInterface,
+} from '../../src/common/interfaces.ts';
 import type { ServerCallback, ServerInterface, ServerResponseInterface, WebSocketServerInterface } from '../../src/server/server.ts';
 
 // Given a non-zero id, generate a pseudo-random internal IP address.
@@ -504,6 +514,11 @@ export class MockClient {
       #remoteClient: MockClient | null = null;
       #dataChannels: MockRTCDataChannel[] = [];
       #nextDataChannelId: number = 0;
+      #senders: {
+        sender: { track: MediaStreamTrackLike | null };
+        streams: MediaStreamLike[];
+        delivered: boolean;
+      }[] = [];
 
       constructor() {
         super();
@@ -592,6 +607,41 @@ export class MockClient {
         this.#maybeConnect();
         return Promise.resolve();
       }
+      addTrack(
+        track: MediaStreamTrackLike,
+        ...streams: MediaStreamLike[]
+      ): RTCRtpSenderLike {
+        const sender = { track: track as MediaStreamTrackLike | null };
+        const entry = { sender, streams, delivered: false };
+        this.#senders.push(entry);
+        if (
+          this.#connectionState === 'connected' &&
+          this.#remoteConnection &&
+          this.#remoteClient
+        ) {
+          const remote = this.#remoteConnection;
+          entry.delivered = true;
+          client.#environment.clock.api().setTimeout(() => {
+            if (this.#connectionState === 'connected' && entry.sender.track) {
+              remote._deliverRemoteTrackInternal(
+                entry.sender.track,
+                entry.streams
+              );
+            }
+          }, client.latencyTo(this.#remoteClient));
+        }
+        return sender;
+      }
+      removeTrack(sender: RTCRtpSenderLike): void {
+        const idx = this.#senders.findIndex((s) => s.sender === sender);
+        if (idx !== -1) {
+          this.#senders[idx].sender.track = null;
+          this.#senders.splice(idx, 1);
+        }
+      }
+      getSenders(): RTCRtpSenderLike[] {
+        return this.#senders.map((s) => s.sender);
+      }
       get connectionState():
         | 'new'
         | 'connecting'
@@ -634,6 +684,40 @@ export class MockClient {
             remote.close();
           }, client.latencyTo(remoteClient));
         }
+      }
+      _connectAllTracks(): void {
+        if (!this.#remoteConnection) {
+          return;
+        }
+        for (const entry of this.#senders) {
+          if (entry.delivered || !entry.sender.track) {
+            continue;
+          }
+          entry.delivered = true;
+          this.#remoteConnection._deliverRemoteTrackInternal(
+            entry.sender.track,
+            entry.streams
+          );
+        }
+      }
+      _deliverRemoteTrackInternal(
+        track: MediaStreamTrackLike,
+        streams: MediaStreamLike[]
+      ): void {
+        const deliveredStreams: readonly MediaStreamLike[] =
+          streams.length > 0
+            ? streams
+            : [
+                {
+                  id: `remote-stream-${track.id}`,
+                  getTracks: () => [track],
+                  getAudioTracks: () => (track.kind === 'audio' ? [track] : []),
+                },
+              ];
+        this.dispatchInternal('track', {
+          track,
+          streams: deliveredStreams,
+        });
       }
       _connectAllDataChannels(): void {
         if (!this.#remoteConnection) {
@@ -726,6 +810,8 @@ export class MockClient {
                 );
                 this._connectAllDataChannels();
                 remoteConnection._connectAllDataChannels();
+                this._connectAllTracks();
+                remoteConnection._connectAllTracks();
               }, client.latencyTo(remoteClient));
               return;
             }

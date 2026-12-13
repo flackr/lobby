@@ -16,11 +16,68 @@ export type WebSocketInterface = {
   close(code?: number, reason?: string) : void;
   get readyState(): 0 | 1 | 2 | 3;
 };
+export interface MediaStreamTrackLike {
+  readonly id: string;
+  readonly kind: string;
+  enabled: boolean;
+  stop(): void;
+  clone?(): MediaStreamTrackLike;
+}
+
+export interface MediaStreamLike {
+  readonly id: string;
+  getTracks(): MediaStreamTrackLike[];
+  getAudioTracks(): MediaStreamTrackLike[];
+}
+
+export interface RTCRtpSenderLike {
+  readonly track: MediaStreamTrackLike | null;
+}
+
+export interface RTCTrackEventLike {
+  readonly track: MediaStreamTrackLike;
+  readonly streams: readonly MediaStreamLike[];
+}
+
+export interface AudioParamLike {
+  value: number;
+}
+
+export interface AudioNodeLike {
+  connect(destination: AudioNodeLike): AudioNodeLike | void;
+  disconnect?(): void;
+}
+
+export interface GainNodeLike extends AudioNodeLike {
+  readonly gain: AudioParamLike;
+}
+
+export interface StereoPannerNodeLike extends AudioNodeLike {
+  readonly pan: AudioParamLike;
+}
+
+export interface AnalyserNodeLike extends AudioNodeLike {
+  fftSize: number;
+  getFloatTimeDomainData(array: Float32Array<ArrayBuffer>): void;
+}
+
+export interface AudioContextLike {
+  readonly state?: string;
+  readonly destination: AudioNodeLike;
+  resume?(): Promise<void>;
+  close?(): Promise<void>;
+  createMediaStreamSource(stream: MediaStreamLike): AudioNodeLike;
+  createGain(): GainNodeLike;
+  createStereoPanner(): StereoPannerNodeLike;
+  createAnalyser(): AnalyserNodeLike;
+}
+
 export type RTCPeerConnectionEvents = {
   datachannel: RTCDataChannelEvent;
   icecandidate: RTCPeerConnectionIceEvent;
   connectionstatechange: Event;
-}
+  track: RTCTrackEventLike;
+};
 export type RTCPeerConnectionInterface = {
   get remoteDescription(): RTCSessionDescriptionInit | null;
   get localDescription(): RTCSessionDescriptionInit | null;
@@ -32,6 +89,9 @@ export type RTCPeerConnectionInterface = {
   createAnswer() : Promise<RTCSessionDescriptionInit>;
   createDataChannel(label: string, dataChannelDict?: RTCDataChannelInit) : RTCDataChannelInterface;
   addIceCandidate(candidate: RTCIceCandidateInit) : Promise<void>;
+  addTrack?(track: MediaStreamTrackLike, ...streams: MediaStreamLike[]): RTCRtpSenderLike;
+  removeTrack?(sender: RTCRtpSenderLike): void;
+  getSenders?(): RTCRtpSenderLike[];
   get connectionState(): 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed';
   close(): void;
 };

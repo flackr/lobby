@@ -20,11 +20,12 @@ Or import directly in a TypeScript/ESM project:
 import { LobbyClient, State } from './src/library/index.ts';
 ```
 
-Initialize a client pointing at your Lobby server:
+Initialize a client pointing at your Lobby server (pass `persistSession: true` so the player stays signed in across reloads):
 
 ```js
 const client = new lobby.LobbyClient({
   serverUrl: 'https://your-lobby-server.example',
+  persistSession: true,
 });
 ```
 
@@ -36,11 +37,12 @@ Lobby uses an **OAuth authorization code + PKCE** flow so your game gets a scope
 
 ### Option A: Redirect Flow *(Recommended Primary Flow)*
 
-Call `handleRedirectCallback()` on page load, and trigger `startRedirectAuth()` when the player clicks **Sign In**:
+On page load, check `handleRedirectCallback()` first and fall back to `restoreSession()` (which restores and validates any saved session in `localStorage`). Trigger `startRedirectAuth()` when the player clicks **Sign In**, and call `logout()` when they click **Log Out**:
 
 ```js
-// On page load: complete the login if returning from Lobby
-const auth = await client.handleRedirectCallback();
+// On page load: complete OAuth redirect or restore saved session
+const auth =
+  (await client.handleRedirectCallback()) || (await client.restoreSession());
 if (auth) {
   console.log('Signed in as', auth.user.alias);
 }
@@ -49,6 +51,9 @@ if (auth) {
 await client.startRedirectAuth({
   scopes: ['profile', 'rooms'],
 });
+
+// On "Log Out" button click (revokes the token on the server & clears storage):
+await client.logout();
 ```
 
 ### Option B: Popup + `postMessage` Flow *(No Page Reload)*
@@ -151,7 +156,48 @@ state.sendTransient('presence', { alias: 'Alice', typing: true });
 
 ---
 
-## 5. Broadcaster Failover, Leaving & Scaling Options
+## 5. Opt-In Voice Chat & Spatial Audio
+
+Voice chat is **disabled by default**—your game decides when to request microphone access and connect voice via `room.voice`:
+
+```js
+// Connect voice when the player clicks "Join Voice" (or { receiveOnly: true } to listen without a mic)
+await room.voice.connect({
+  mode: 'voice-activity', // 'voice-activity' | 'push-to-talk' | 'open'
+  vadThreshold: 0.02,     // RMS threshold (0..1) for voice activation
+  vadHoldMs: 300,         // Hangover time (ms) before closing the mic gate
+});
+
+// Transmission controls
+room.voice.setMuted(true);                  // Mute / unmute local microphone
+room.voice.setMode('push-to-talk');         // Switch between 'voice-activity', 'push-to-talk', 'open'
+room.voice.setPushToTalkActive(true);       // Open mic while PTT key/button is held
+
+// Per-participant volume, mute, and manual stereo pan (-1 left .. +1 right)
+room.voice.setMasterVolume(1.0);
+room.voice.setPeerAudio(peerClientId, { volume: 0.8, muted: false, pan: -0.5 });
+
+// 2D / 3D Spatial audio (automatic left/right panning + distance fade-out)
+room.voice.setSpatialConfig({
+  distanceModel: 'linear', // 'linear' | 'inverse' | 'exponential'
+  refDistance: 1,
+  maxDistance: 20,
+  rolloffFactor: 1,
+});
+room.voice.setListenerPosition({ x: 0, y: 0, z: 0, forwardX: 0, forwardY: 0, forwardZ: -1 });
+room.voice.setPeerPosition(peerClientId, { x: 6, y: 0, z: -8 });
+
+// Subscribe to participant voice status, local state, and mic input levels
+room.voice.on('participants', (peers) => renderParticipants(peers));
+room.voice.on('level', (rms, speaking) => renderMicMeter(rms, speaking));
+
+// Disconnect voice (also runs automatically on room.leave())
+room.voice.disconnect();
+```
+
+---
+
+## 6. Broadcaster Failover, Leaving & Scaling Options
 
 - **Automatic Broadcaster Failover:** If the current broadcaster disconnects, Lobby promotes another connected peer (`epoch + 1`) and retries in-flight ordered mutations transparently. Listen to `room.onBroadcasterChange((clientId, epoch) => ...)` if you want to display host status.
 - **Leaving Cleanly:** Call `await room.leave()` when the player exits to close WebRTC connections and notify peers.
@@ -162,7 +208,7 @@ state.sendTransient('presence', { alias: 'Alice', typing: true });
 
 ---
 
-## 6. Running the Chat Example Locally
+## 7. Running the Chat Example Locally
 
 1. Build the SDK bundle and start the Lobby server:
    ```bash
@@ -179,6 +225,6 @@ state.sendTransient('presence', { alias: 'Alice', typing: true });
 
 ---
 
-## 7. Testing Your Game Deterministically
+## 8. Testing Your Game Deterministically
 
-`LobbyClient` accepts injected `fetch`, `WebSocket`, `RTCPeerConnection`, `clock`, and `crypto` implementations, so you can test multi-player game logic deterministically in a single Jest test with `MockEnvironment` and `MockClock`—no real browser, sockets, or timers required. See [`test/library/helpers.test.ts`](../test/library/helpers.test.ts) and [`test/library/lobby.test.ts`](../test/library/lobby.test.ts) for examples.
+`LobbyClient` accepts injected `fetch`, `WebSocket`, `RTCPeerConnection`, `clock`, `crypto`, `getUserMedia`, and `createAudioContext` implementations, so you can test multi-player game logic and voice chat deterministically in a single Jest test with `MockEnvironment` and `MockClock`—no real browser, microphone, sockets, or timers required. See [`test/library/helpers.test.ts`](../test/library/helpers.test.ts), [`test/library/lobby.test.ts`](../test/library/lobby.test.ts), and [`test/library/voice.test.ts`](../test/library/voice.test.ts) for examples.

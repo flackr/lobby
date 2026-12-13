@@ -179,20 +179,22 @@ describe('SDK convenience auth helpers & chat example schema', () => {
     const messageTarget = new MockMessageTarget();
     const redirectUri = 'https://chat-popup.example/index.html';
     const serverOrigin = new URL(address).origin;
-    let popupUrl = '';
+    let resolvePopupUrl!: (url: string) => void;
+    const popupUrlPromise = new Promise<string>((resolve) => {
+      resolvePopupUrl = resolve;
+    });
 
     const authPromise = sdk.authenticateWithPopup({
       redirectUri,
       scopes: ['profile', 'rooms'],
       messageTarget,
       openPopup: (url) => {
-        popupUrl = url;
+        resolvePopupUrl(url);
         return {};
       },
     });
 
-    // Wait a tick for async PKCE generation inside authenticateWithPopup.
-    await new Promise((r) => setTimeout(r, 0));
+    const popupUrl = await popupUrlPromise;
     expect(popupUrl).toContain('mode=popup');
 
     const authParams = new URL(
@@ -370,6 +372,108 @@ describe('SDK convenience auth helpers & chat example schema', () => {
       bobRoom.leave(),
       cathyRoom.leave(),
     ]);
+    await server.close();
+  });
+
+  test('persistSession, restoreSession, and logout remember auth across reloads and revoke on server', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const uiClient = world.createClient();
+    const gameClient = world.createClient();
+    await registerUser(uiClient, address, 'helper-persist-donald', 'Donald');
+
+    const pkceStorage = createMemoryStorage();
+    const sessionStorage = createMemoryStorage();
+    const redirectUri = 'https://chat-persist.example/index.html';
+
+    // 1. Initial sign-in with persistSession: true.
+    const sdk1 = new LobbyClient({
+      serverUrl: address,
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+      persistSession: true,
+      sessionStorage,
+    });
+
+    let authUrl = '';
+    await sdk1.startRedirectAuth({
+      redirectUri,
+      scopes: ['profile', 'rooms'],
+      storage: pkceStorage,
+      navigate: (url) => {
+        authUrl = url;
+      },
+    });
+    const params = new URL(
+      authUrl.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: params.get('redirect_uri'),
+        scope: params.get('scope'),
+        state: params.get('state'),
+        code_challenge: params.get('code_challenge'),
+        code_challenge_method: params.get('code_challenge_method'),
+      }),
+    });
+    expect(approveResp.status).toBe(200);
+    const { code, state } = (await approveResp.json()) as {
+      code: string;
+      state: string;
+    };
+
+    const initialAuth = await sdk1.handleRedirectCallback({
+      url: `${redirectUri}?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      storage: pkceStorage,
+    });
+    expect(initialAuth).not.toBeNull();
+
+    // 2. Simulate page reload with a brand-new LobbyClient sharing the same storage.
+    const sdk2 = new LobbyClient({
+      serverUrl: address,
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+      persistSession: true,
+      sessionStorage,
+    });
+    expect(sdk2.session).toBeNull();
+    const restored = await sdk2.restoreSession();
+    expect(restored).not.toBeNull();
+    expect(restored!.token).toBe(initialAuth!.token);
+    expect(restored!.user.username).toBe('helper-persist-donald');
+    // Can make authenticated API calls immediately after restore (including signing key).
+    const rooms = await sdk2.listRooms();
+    expect(Array.isArray(rooms)).toBe(true);
+
+    // 3. Logout revokes the token on the server and clears local storage.
+    const revokedToken = restored!.token;
+    await sdk2.logout();
+    expect(sdk2.session).toBeNull();
+    expect(await sdk2.restoreSession()).toBeNull();
+
+    // Even if a stale copy of the revoked token was re-injected into storage,
+    // restoreSession() detects the 401 from the server and clears it!
+    sessionStorage.setItem(
+      `lobby:session:${address}`,
+      JSON.stringify(initialAuth)
+    );
+    expect(await sdk2.restoreSession()).toBeNull();
+    expect(sessionStorage.getItem(`lobby:session:${address}`)).toBeNull();
+
+    // Direct call with revoked token fails with 401 on the server.
+    const probe = await gameClient.fetch(`${address}/api/userinfo`, {
+      headers: { Authorization: `Bearer ${revokedToken}` },
+    });
+    expect(probe.status).toBe(401);
+
     await server.close();
   });
 });

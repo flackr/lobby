@@ -73,9 +73,10 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   │   ├── db.ts                # Versioned PostgreSQL migrations (`runMigrations`, `initializeDatabase`, `cleanupDatabase`)
 │   │   └── types.ts             # PGInterface (common query interface for pg.Pool and PGlite)
 │   ├── library/                 # Client SDK bundled for games -> dist/lobby.min.js (IIFE global `lobby`)
-│   │   ├── index.ts             # LobbyClient, LobbyRoom, auth/room helpers, public SDK exports
+│   │   ├── index.ts             # LobbyClient, LobbyRoom, auth/session/room helpers, public SDK exports
 │   │   ├── mesh.ts              # PeerMesh (authenticated full-mesh WebRTC + ordered/eventual/transient channels)
-│   │   └── sync.ts              # SharedState, State schema builders (ordered, LWW, counterMap, transient), snapshots
+│   │   ├── sync.ts              # SharedState, State schema builders (ordered, LWW, counterMap, transient), snapshots
+│   │   └── voice.ts             # VoiceChat (opt-in WebRTC voice, spatial audio pan/fade, PTT, VAD, per-peer levels)
 │   └── public/                  # Lobby web UI -> dist/bundle.min.js + copied HTML/CSS
 │       ├── index.html
 │       ├── index.ts
