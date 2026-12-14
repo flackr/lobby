@@ -255,6 +255,19 @@ describe('mock environment', () => {
       await bClosed;
       expect(world.clock.now()).toBe(150);
     });
+
+    test('Stores and returns RTCConfiguration on MockRTCPeerConnection', () => {
+      const world = new MockEnvironment();
+      const client = world.createClient();
+      const iceServers: RTCIceServer[] = [
+        { urls: 'stun:stun.example.org:3478' },
+      ];
+      const pc = new client.RTCPeerConnection({ iceServers });
+      expect(pc.getConfiguration?.()).toEqual({ iceServers });
+      expect(pc.iceConnectionState).toBe('new');
+      pc.close();
+      expect(pc.iceConnectionState).toBe('closed');
+    });
   });
   describe('server', () => {
     test('Can simulate a fetch from a server with latency', async () => {

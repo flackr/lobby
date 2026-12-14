@@ -28,6 +28,25 @@ async function main() {
   run();
 }
 
+function parseIceServers(raw?: string): RTCIceServer[] | undefined {
+  if (!raw || !raw.trim()) {
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (!Array.isArray(parsed)) {
+      throw new Error('ICE_SERVERS must be a JSON array or comma-separated URLs');
+    }
+    return parsed as RTCIceServer[];
+  }
+  const urls = trimmed
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  return urls.length > 0 ? urls.map((url) => ({ urls: url })) : undefined;
+}
+
 async function run() {
   for (const key in dbConfig) {
     if (dbConfig[key] === undefined) {
@@ -56,6 +75,7 @@ async function run() {
     transport: transport,
     safeNames: process.env.SAFE_NAMES == 'yes',
     defaultBaseUrlApproval,
+    iceServers: parseIceServers(process.env.ICE_SERVERS),
     allowedOrigins: process.env.ALLOWED_ORIGINS
       ? process.env.ALLOWED_ORIGINS.split(',')
           .map((origin) => origin.trim())

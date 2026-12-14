@@ -50,6 +50,7 @@ export interface SignalingHandlerConfig {
   authHandler: AuthenticationHandler;
   roomsHandler: RoomsHandler;
   clock?: ClockAPI;
+  iceServers?: RTCIceServer[];
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
 }
@@ -465,6 +466,9 @@ export class SignalingHandler {
         username: client.username,
         alias: client.alias,
         baseUrl: session.url ?? null,
+        ...(this.#config.iceServers && this.#config.iceServers.length > 0
+          ? { iceServers: this.#config.iceServers }
+          : {}),
       },
     });
 

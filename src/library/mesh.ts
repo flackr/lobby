@@ -6,6 +6,7 @@ import {
 } from '../common/crypto.ts';
 import type {
   RTCDataChannelInterface,
+  RTCPeerConnectionConstructor,
   RTCPeerConnectionInterface,
 } from '../common/interfaces.ts';
 import type { PeerDirectoryEntry } from '../common/protocol.ts';
@@ -30,7 +31,8 @@ export interface PeerMeshConfig {
   localUserId: number;
   localKid: string;
   localPrivateKey: CryptoKey;
-  RTCPeerConnection: new () => RTCPeerConnectionInterface;
+  RTCPeerConnection: RTCPeerConnectionConstructor;
+  rtcConfiguration?: RTCConfiguration;
   crypto: Crypto;
   sendSignal: (
     type: 'signal.offer' | 'signal.answer' | 'signal.ice',
@@ -430,7 +432,11 @@ export class PeerMesh {
     if (type === 'signal.ice') {
       const candidate = data as RTCIceCandidateInit;
       if (record.pc.remoteDescription) {
-        await record.pc.addIceCandidate(candidate);
+        try {
+          await record.pc.addIceCandidate(candidate);
+        } catch {
+          // Ignore stale or unsupported ICE candidates.
+        }
       } else {
         record.pendingIceCandidates.push(candidate);
       }
@@ -623,7 +629,9 @@ export class PeerMesh {
   }
 
   #createPeerRecord(entry: PeerDirectoryEntry): PeerConnectionRecord {
-    const pc = new this.#config.RTCPeerConnection();
+    const pc = new this.#config.RTCPeerConnection(
+      this.#config.rtcConfiguration
+    );
     const nonceBytes = this.#config.crypto.getRandomValues(new Uint8Array(16));
     const record: PeerConnectionRecord = {
       entry,
@@ -704,7 +712,12 @@ export class PeerMesh {
   async #flushPendingIce(record: PeerConnectionRecord): Promise<void> {
     const queued = record.pendingIceCandidates.splice(0);
     for (const candidate of queued) {
-      await record.pc.addIceCandidate(candidate);
+      if (record.closed) return;
+      try {
+        await record.pc.addIceCandidate(candidate);
+      } catch {
+        // Ignore stale or unsupported ICE candidates so remaining ones are still added.
+      }
     }
   }
 

@@ -466,18 +466,26 @@ function renderParticipants() {
     if (!peer.voiceJoined) {
       status.className = 'badge p-status';
       status.textContent = 'Text only';
+    } else if (peer.connectionState === 'failed') {
+      status.className = 'badge voice-failed p-status';
+      status.textContent = 'Voice failed (NAT)';
+    } else if (!voice.connected) {
+      status.className = 'badge p-status';
+      status.textContent = peer.speaking ? 'In voice (Speaking)' : 'In voice';
+    } else if (!peer.connected) {
+      status.className = 'badge p-status';
+      status.textContent = peer.speaking
+        ? 'Connecting audio (Speaking)...'
+        : 'Connecting audio...';
     } else if (peer.speaking) {
       status.className = 'badge speaking p-status';
       status.textContent = 'Speaking';
     } else if (peer.remoteMuted) {
       status.className = 'badge p-status';
       status.textContent = 'Voice (Muted)';
-    } else if (peer.connected) {
+    } else {
       status.className = 'badge voice-on p-status';
       status.textContent = 'Voice connected';
-    } else {
-      status.className = 'badge p-status';
-      status.textContent = 'Voice ready';
     }
 
     const showControls = peer.voiceJoined || voice.connected;

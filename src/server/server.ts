@@ -93,6 +93,7 @@ interface ServerConfig {
   maintenanceIntervalMs?: number;
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
+  iceServers?: RTCIceServer[];
   allowedOrigins?: string[];
   hostname?: string;
   basePath?: string;
@@ -222,6 +223,7 @@ export class Server {
       authHandler: this.#authHandler,
       roomsHandler: this.#roomsHandler,
       clock: this.#config.clock,
+      iceServers: this.#config.iceServers,
       statsStreamIntervalMs: this.#config.statsStreamIntervalMs,
       statsRateWindowMs: this.#config.statsRateWindowMs,
     });

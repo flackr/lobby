@@ -7,6 +7,12 @@ import type {
 
 export const PROTOCOL_VERSION = 1;
 
+export const DEFAULT_ICE_SERVERS: readonly RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
+];
+
 export const WS_CLOSE_UNSUPPORTED_VERSION = 4000;
 export const WS_CLOSE_UNAUTHORIZED = 4001;
 export const WS_CLOSE_FORBIDDEN = 4003;
@@ -27,6 +33,7 @@ export interface WelcomePayload {
   username: string;
   alias: string;
   baseUrl: string | null;
+  iceServers?: RTCIceServer[];
 }
 
 export interface PingPayload {

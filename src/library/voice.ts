@@ -6,6 +6,7 @@ import type {
   GainNodeLike,
   MediaStreamLike,
   MediaStreamTrackLike,
+  RTCPeerConnectionConstructor,
   RTCPeerConnectionInterface,
   StereoPannerNodeLike,
 } from '../common/interfaces.ts';
@@ -13,6 +14,14 @@ import type { PeerMesh } from './mesh.ts';
 
 export type VoiceTransmissionMode = 'open' | 'push-to-talk' | 'voice-activity';
 export type SpatialDistanceModel = 'linear' | 'inverse' | 'exponential';
+export type VoiceConnectionState =
+  | 'idle'
+  | 'new'
+  | 'connecting'
+  | 'connected'
+  | 'disconnected'
+  | 'failed'
+  | 'closed';
 
 export interface SpatialPosition {
   x: number;
@@ -60,6 +69,7 @@ export interface VoicePeerState {
   voiceJoined: boolean;
   sending: boolean;
   connected: boolean;
+  connectionState: VoiceConnectionState;
   speaking: boolean;
   remoteMuted: boolean;
   remoteMode: VoiceTransmissionMode;
@@ -91,7 +101,8 @@ export interface VoiceChatConfig {
   localClientId: string;
   mesh: PeerMesh;
   clock: ClockAPI;
-  RTCPeerConnection: new () => RTCPeerConnectionInterface;
+  RTCPeerConnection: RTCPeerConnectionConstructor;
+  rtcConfiguration?: RTCConfiguration;
   getUserMedia?: (constraints: {
     audio: boolean | MediaTrackConstraints;
   }) => Promise<MediaStreamLike>;
@@ -157,6 +168,7 @@ interface RemotePeerVoiceRecord {
   pc: RTCPeerConnectionInterface | null;
   pendingIce: RTCIceCandidateInit[];
   connected: boolean;
+  connectionState: VoiceConnectionState;
   pipeline: RemoteAudioPipeline | null;
 }
 
@@ -456,6 +468,11 @@ export class VoiceChat {
       this.#spatialConfig = { ...this.#spatialConfig, ...options.spatial };
     }
 
+    // Create and resume AudioContext synchronously before awaiting getUserMedia()
+    // so browser user-gesture activation is not lost during the mic permission prompt.
+    this.#ensureAudioContext();
+    const initialResume = this.#resumeAudioContext();
+
     // Acquire local audio stream unless receive-only.
     if (!options.receiveOnly) {
       let stream: MediaStreamLike | null = null;
@@ -518,19 +535,8 @@ export class VoiceChat {
       }
     }
 
-    // Initialize / resume Web Audio context (for spatial playback and local VAD).
-    this.#ensureAudioContext();
-    if (
-      this.#audioContext &&
-      this.#audioContext.state === 'suspended' &&
-      this.#audioContext.resume
-    ) {
-      try {
-        await this.#audioContext.resume();
-      } catch {
-        // Ignore resume errors outside user gesture.
-      }
-    }
+    await initialResume;
+    await this.#resumeAudioContext();
 
     if (this.#localRawStream && this.#audioContext) {
       this.#setupLocalAnalyser(this.#localRawStream);
@@ -703,6 +709,7 @@ export class VoiceChat {
 
   setMasterVolume(volume: number): void {
     this.#masterVolume = clamp(volume, 0, 2);
+    void this.#resumeAudioContext();
     this.#updateAllPeerAudioMixes();
     this.#emitStateChange();
     this.#emitParticipants();
@@ -743,6 +750,7 @@ export class VoiceChat {
     if (settings.pan !== undefined) {
       rec.pan = clamp(settings.pan, -1, 1);
     }
+    void this.#resumeAudioContext();
     this.#updatePeerAudioMix(rec);
     this.#emitParticipants();
   }
@@ -822,6 +830,20 @@ export class VoiceChat {
         : createDefaultAudioContext();
     }
     return this.#audioContext;
+  }
+
+  async #resumeAudioContext(): Promise<void> {
+    if (
+      this.#audioContext &&
+      this.#audioContext.state === 'suspended' &&
+      this.#audioContext.resume
+    ) {
+      try {
+        await this.#audioContext.resume();
+      } catch {
+        // Ignore resume errors outside user gesture.
+      }
+    }
   }
 
   #setupLocalAnalyser(stream: MediaStreamLike): void {
@@ -934,6 +956,7 @@ export class VoiceChat {
         pc: null,
         pendingIce: [],
         connected: false,
+        connectionState: 'idle',
         pipeline: null,
       };
       this.#peers.set(clientId, rec);
@@ -999,7 +1022,11 @@ export class VoiceChat {
           return;
         }
         if (rec.pc && rec.pc.remoteDescription) {
-          await rec.pc.addIceCandidate(msg.candidate);
+          try {
+            await rec.pc.addIceCandidate(msg.candidate);
+          } catch {
+            // Ignore stale or unsupported ICE candidates.
+          }
         } else {
           rec.pendingIce.push(msg.candidate);
         }
@@ -1024,9 +1051,12 @@ export class VoiceChat {
     if (rec.pc) {
       this.#closePeerConnection(rec);
     }
-    const pc = new this.#config.RTCPeerConnection();
+    const pc = new this.#config.RTCPeerConnection(
+      this.#config.rtcConfiguration
+    );
     rec.pc = pc;
     rec.connected = false;
+    rec.connectionState = 'connecting';
 
     if (this.#localTxTrack && this.#localTxStream && pc.addTrack) {
       pc.addTrack(this.#localTxTrack, this.#localTxStream);
@@ -1059,32 +1089,51 @@ export class VoiceChat {
       }
     });
 
-    pc.addEventListener('connectionstatechange', () => {
+    const syncConnectionState = () => {
       if (rec.pc !== pc) return;
-      if (pc.connectionState === 'connected') {
-        rec.connected = true;
-        this.#emitParticipants();
-      } else if (
-        pc.connectionState === 'failed' ||
-        pc.connectionState === 'closed' ||
-        pc.connectionState === 'disconnected'
+      const state = pc.connectionState;
+      const iceState = pc.iceConnectionState;
+      let nextState: VoiceConnectionState = state;
+      if (
+        (state === 'new' || state === 'connecting') &&
+        (iceState === 'failed' || iceState === 'disconnected')
       ) {
-        rec.connected = false;
+        nextState = iceState;
+      } else if (
+        (state === 'new' || state === 'connecting') &&
+        (iceState === 'connected' || iceState === 'completed')
+      ) {
+        nextState = 'connected';
+      }
+      const nextConnected = nextState === 'connected';
+      if (
+        rec.connectionState !== nextState ||
+        rec.connected !== nextConnected
+      ) {
+        rec.connectionState = nextState;
+        rec.connected = nextConnected;
         this.#emitParticipants();
       }
-    });
+    };
+
+    pc.addEventListener('connectionstatechange', syncConnectionState);
+    pc.addEventListener('iceconnectionstatechange', syncConnectionState);
 
     pc.addEventListener('track', (event) => {
       if (rec.pc !== pc || !this.#connected) return;
       const stream: MediaStreamLike =
         event.streams && event.streams.length > 0
           ? event.streams[0]
-          : {
-              id: `remote-audio-${rec.clientId}`,
-              getTracks: () => [event.track],
-              getAudioTracks: () =>
-                event.track.kind === 'audio' ? [event.track] : [],
-            };
+          : typeof MediaStream !== 'undefined' &&
+              typeof MediaStreamTrack !== 'undefined' &&
+              event.track instanceof MediaStreamTrack
+            ? (new MediaStream([event.track]) as unknown as MediaStreamLike)
+            : {
+                id: `remote-audio-${rec.clientId}`,
+                getTracks: () => [event.track],
+                getAudioTracks: () =>
+                  event.track.kind === 'audio' ? [event.track] : [],
+              };
       this.#attachRemoteAudioStream(rec, stream);
       for (const listener of this.#listeners.peertrack) {
         listener(rec.clientId, stream);
@@ -1127,7 +1176,12 @@ export class VoiceChat {
     if (!rec.pc) return;
     const queued = rec.pendingIce.splice(0);
     for (const candidate of queued) {
-      await rec.pc.addIceCandidate(candidate);
+      if (!rec.pc) return;
+      try {
+        await rec.pc.addIceCandidate(candidate);
+      } catch {
+        // Ignore stale or unsupported ICE candidates so remaining ones are still added.
+      }
     }
   }
 
@@ -1138,6 +1192,7 @@ export class VoiceChat {
     this.#teardownRemotePipeline(rec);
 
     const ctx = this.#ensureAudioContext();
+    void this.#resumeAudioContext();
     let source: AudioNodeLike | null = null;
     let gainNode: GainNodeLike | null = null;
     let pannerNode: StereoPannerNodeLike | null = null;
@@ -1146,10 +1201,14 @@ export class VoiceChat {
     if (ctx) {
       source = ctx.createMediaStreamSource(stream);
       gainNode = ctx.createGain();
-      pannerNode = ctx.createStereoPanner();
       source.connect(gainNode);
-      gainNode.connect(pannerNode);
-      pannerNode.connect(ctx.destination);
+      if (typeof ctx.createStereoPanner === 'function') {
+        pannerNode = ctx.createStereoPanner();
+        gainNode.connect(pannerNode);
+        pannerNode.connect(ctx.destination);
+      } else {
+        gainNode.connect(ctx.destination);
+      }
     }
 
     // Chromium requires remote WebRTC MediaStreams to be attached to a muted
@@ -1190,6 +1249,7 @@ export class VoiceChat {
     this.#teardownRemotePipeline(rec);
     rec.pendingIce = [];
     rec.connected = false;
+    rec.connectionState = 'idle';
     if (rec.pc) {
       const pc = rec.pc;
       rec.pc = null;
@@ -1268,6 +1328,7 @@ export class VoiceChat {
       voiceJoined: rec.voiceJoined,
       sending: rec.sending,
       connected: rec.connected,
+      connectionState: rec.connectionState,
       speaking: rec.speaking,
       remoteMuted: rec.remoteMuted,
       remoteMode: rec.remoteMode,

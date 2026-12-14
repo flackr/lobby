@@ -522,9 +522,26 @@ export class MockClient {
         streams: MediaStreamLike[];
         delivered: boolean;
       }[] = [];
+      #configuration: RTCConfiguration;
 
-      constructor() {
+      constructor(configuration?: RTCConfiguration) {
         super();
+        this.#configuration = configuration ? { ...configuration } : {};
+      }
+      getConfiguration(): RTCConfiguration {
+        return { ...this.#configuration };
+      }
+      get iceConnectionState():
+        | 'new'
+        | 'checking'
+        | 'connected'
+        | 'completed'
+        | 'failed'
+        | 'disconnected'
+        | 'closed' {
+        return this.#connectionState === 'connecting'
+          ? 'checking'
+          : this.#connectionState;
       }
       get localDescription() {
         return this.#localDescription;
@@ -925,7 +942,9 @@ export class MockClient {
     address: string | URL,
     protocols?: string | string[]
   ) => WebSocketInterface;
-  RTCPeerConnection: new () => RTCPeerConnectionInterface;
+  RTCPeerConnection: new (
+    configuration?: RTCConfiguration
+  ) => RTCPeerConnectionInterface;
 
   latencyTo(client: MockClient): number {
     return this.#latency.get(client) ||

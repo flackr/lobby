@@ -76,8 +76,12 @@ export type RTCPeerConnectionEvents = {
   datachannel: RTCDataChannelEvent;
   icecandidate: RTCPeerConnectionIceEvent;
   connectionstatechange: Event;
+  iceconnectionstatechange: Event;
   track: RTCTrackEventLike;
 };
+export type RTCPeerConnectionConstructor = new (
+  configuration?: RTCConfiguration
+) => RTCPeerConnectionInterface;
 export type RTCPeerConnectionInterface = {
   get remoteDescription(): RTCSessionDescriptionInit | null;
   get localDescription(): RTCSessionDescriptionInit | null;
@@ -92,7 +96,9 @@ export type RTCPeerConnectionInterface = {
   addTrack?(track: MediaStreamTrackLike, ...streams: MediaStreamLike[]): RTCRtpSenderLike;
   removeTrack?(sender: RTCRtpSenderLike): void;
   getSenders?(): RTCRtpSenderLike[];
+  getConfiguration?(): RTCConfiguration;
   get connectionState(): 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed';
+  readonly iceConnectionState?: 'new' | 'checking' | 'connected' | 'completed' | 'failed' | 'disconnected' | 'closed';
   close(): void;
 };
 export type RTCDataChannelInterface = {

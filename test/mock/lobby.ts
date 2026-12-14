@@ -25,6 +25,7 @@ export type LobbyServerOptions = {
   allowedOrigins?: string[];
   defaultBaseUrlApproval?: ApprovalLevel;
   limits?: Partial<LimitsConfig>;
+  iceServers?: RTCIceServer[];
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
 };
@@ -53,6 +54,7 @@ const createLobbyServer = (
       createServer: clientServer.createServer,
       WebSocketServer: clientServer.WebSocketServer,
       allowedOrigins: options.allowedOrigins,
+      iceServers: options.iceServers,
       statsStreamIntervalMs: options.statsStreamIntervalMs ?? 0,
       statsRateWindowMs: options.statsRateWindowMs,
       /* Small limits to speed up limit testing */

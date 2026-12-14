@@ -13,10 +13,11 @@ import {
   type AudioContextLike,
   type ClockAPI,
   type MediaStreamLike,
-  type RTCPeerConnectionInterface,
+  type RTCPeerConnectionConstructor,
   type WebSocketInterface,
 } from '../common/interfaces.ts';
 import {
+  DEFAULT_ICE_SERVERS,
   PROTOCOL_VERSION,
   type BroadcasterAssignedPayload,
   type CommittedEventItem,
@@ -66,6 +67,7 @@ import {
   type SpatialMixResult,
   type SpatialPosition,
   type VoiceChatConfig,
+  type VoiceConnectionState,
   type VoiceConnectOptions,
   type VoiceEventMap,
   type VoicePeerState,
@@ -73,6 +75,7 @@ import {
 } from './voice.ts';
 
 export {
+  DEFAULT_ICE_SERVERS,
   SharedState,
   compareVersion,
   ServerTimeSync,
@@ -101,6 +104,7 @@ export type {
   PersistenceMode,
   PeerDirectoryEntry,
   VoiceTransmissionMode,
+  VoiceConnectionState,
   SpatialDistanceModel,
   SpatialPosition,
   SpatialListenerState,
@@ -120,7 +124,9 @@ export interface LobbyClientConfig {
     url: string,
     protocols?: string | string[]
   ) => WebSocketInterface;
-  RTCPeerConnection?: new () => RTCPeerConnectionInterface;
+  RTCPeerConnection?: RTCPeerConnectionConstructor;
+  iceServers?: RTCIceServer[];
+  rtcConfiguration?: RTCConfiguration;
   clock?: ClockAPI;
   crypto?: Crypto;
   snapshotIntervalMs?: number;
@@ -221,6 +227,7 @@ export class LobbyRoom {
   #crypto: Crypto;
   #timeSync: ServerTimeSync;
   #hlc: HybridLogicalClock;
+  #rtcConfiguration: RTCConfiguration;
   #mesh: PeerMesh;
   #voice: VoiceChat;
 
@@ -262,7 +269,8 @@ export class LobbyRoom {
     clock: ClockAPI;
     crypto: Crypto;
     timeSync: ServerTimeSync;
-    RTCPeerConnection: new () => RTCPeerConnectionInterface;
+    RTCPeerConnection: RTCPeerConnectionConstructor;
+    rtcConfiguration?: RTCConfiguration;
     snapshotIntervalMs: number;
     snapshotEventThreshold: number;
     autoSnapshotTimer: boolean;
@@ -298,6 +306,16 @@ export class LobbyRoom {
     this.#statsReportIntervalMs = params.statsReportIntervalMs;
     this.#autoStatsReporting = params.autoStatsReporting;
 
+    const resolvedIceServers =
+      params.rtcConfiguration?.iceServers ??
+      (params.welcome.iceServers && params.welcome.iceServers.length > 0
+        ? params.welcome.iceServers
+        : DEFAULT_ICE_SERVERS.map((server) => ({ ...server })));
+    this.#rtcConfiguration = {
+      ...params.rtcConfiguration,
+      iceServers: resolvedIceServers,
+    };
+
     const selfEntry = params.joined.peers.find(
       (p) => p.clientId === this.#clientId
     );
@@ -310,6 +328,7 @@ export class LobbyRoom {
       localKid: this.#kid,
       localPrivateKey: this.#privateKey,
       RTCPeerConnection: params.RTCPeerConnection,
+      rtcConfiguration: this.#rtcConfiguration,
       crypto: this.#crypto,
       partialMeshThreshold: params.partialMeshThreshold,
       partialMeshDegree: params.partialMeshDegree,
@@ -336,6 +355,7 @@ export class LobbyRoom {
       mesh: this.#mesh,
       clock: this.#clock,
       RTCPeerConnection: params.RTCPeerConnection,
+      rtcConfiguration: this.#rtcConfiguration,
       getUserMedia: params.getUserMedia,
       createAudioContext: params.createAudioContext,
     });
@@ -469,6 +489,19 @@ export class LobbyRoom {
 
   get voice(): VoiceChat {
     return this.#voice;
+  }
+
+  get rtcConfiguration(): RTCConfiguration {
+    return {
+      ...this.#rtcConfiguration,
+      ...(this.#rtcConfiguration.iceServers
+        ? {
+            iceServers: this.#rtcConfiguration.iceServers.map((s) => ({
+              ...s,
+            })),
+          }
+        : {}),
+    };
   }
 
   getPeers(): PeerDirectoryEntry[] {
@@ -835,7 +868,8 @@ export class LobbyClient {
     url: string,
     protocols?: string | string[]
   ) => WebSocketInterface;
-  #RTCPeerConnection: new () => RTCPeerConnectionInterface;
+  #RTCPeerConnection: RTCPeerConnectionConstructor;
+  #rtcConfiguration?: RTCConfiguration;
   #clock: ClockAPI;
   #crypto: Crypto;
   #timeSync: ServerTimeSync;
@@ -868,7 +902,13 @@ export class LobbyClient {
       ) => WebSocketInterface);
     this.#RTCPeerConnection =
       config.RTCPeerConnection ||
-      (globalThis.RTCPeerConnection as unknown as new () => RTCPeerConnectionInterface);
+      (globalThis.RTCPeerConnection as unknown as RTCPeerConnectionConstructor);
+    if (config.rtcConfiguration || config.iceServers) {
+      this.#rtcConfiguration = {
+        ...config.rtcConfiguration,
+        ...(config.iceServers ? { iceServers: config.iceServers } : {}),
+      };
+    }
     this.#clock = config.clock || defaultClockAPI;
     this.#crypto = config.crypto || globalThis.crypto;
     this.#timeSync = new ServerTimeSync(this.#clock);
@@ -1454,6 +1494,7 @@ export class LobbyClient {
       crypto: this.#crypto,
       timeSync: this.#timeSync,
       RTCPeerConnection: this.#RTCPeerConnection,
+      rtcConfiguration: this.#rtcConfiguration,
       snapshotIntervalMs: this.#snapshotIntervalMs,
       snapshotEventThreshold: this.#snapshotEventThreshold,
       autoSnapshotTimer: this.#autoSnapshotTimer,

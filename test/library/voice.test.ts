@@ -12,6 +12,7 @@ import type {
 } from '../../src/common/interfaces.ts';
 import {
   computeSpatialMix,
+  DEFAULT_ICE_SERVERS,
   LobbyClient,
   type SpatialAudioConfig,
 } from '../../src/library/index.ts';
@@ -157,6 +158,8 @@ async function authenticateUser(
   options: {
     getUserMedia?: () => Promise<MediaStreamLike>;
     createAudioContext?: () => AudioContextLike;
+    iceServers?: RTCIceServer[];
+    onCreatePc?: (config?: RTCConfiguration) => void;
   } = {}
 ): Promise<LobbyClient> {
   const uiClient = world.createClient();
@@ -175,11 +178,22 @@ async function authenticateUser(
   });
   expect(regResp.status).toBe(200);
 
+  const BasePC = gameClient.RTCPeerConnection;
+  const SpyPC = options.onCreatePc
+    ? (class extends BasePC {
+        constructor(config?: RTCConfiguration) {
+          super(config);
+          options.onCreatePc!(config);
+        }
+      } as typeof BasePC)
+    : BasePC;
+
   const sdk = new LobbyClient({
     serverUrl: address,
     fetch: gameClient.fetch.bind(gameClient),
     WebSocket: gameClient.WebSocket,
-    RTCPeerConnection: gameClient.RTCPeerConnection,
+    RTCPeerConnection: SpyPC,
+    iceServers: options.iceServers,
     clock: world.clock.api(),
     getUserMedia: options.getUserMedia,
     createAudioContext: options.createAudioContext,
@@ -607,5 +621,170 @@ describe('VoiceChat: spatial audio, opt-in WebRTC media, push-to-talk, and VAD',
     autoVoice.destroy();
     await room.leave();
     await server.close();
+  });
+
+  test('passes default, server-advertised, and client-overridden ICE servers to mesh & voice RTCPeerConnections and resumes AudioContext before getUserMedia', async () => {
+    const world = new MockEnvironment(clock);
+
+    // 1. Default STUN servers when neither server nor client specifies iceServers.
+    const { server: defaultServer } = createLobbyServer(world);
+    const defaultAddr = await defaultServer.listen();
+    const defaultConfigsA: (RTCConfiguration | undefined)[] = [];
+    const defaultConfigsB: (RTCConfiguration | undefined)[] = [];
+    const eventOrder: string[] = [];
+
+    const micA = createMockStream('ice-mic-a');
+    const micB = createMockStream('ice-mic-b');
+    const ctxA = new MockAudioContext();
+    const origResume = ctxA.resume.bind(ctxA);
+    ctxA.resume = async () => {
+      eventOrder.push('audioContext.resume');
+      await origResume();
+    };
+
+    const aliceDefault = await authenticateUser(
+      world,
+      defaultAddr,
+      'voiceice1',
+      'alice',
+      {
+        onCreatePc: (cfg) => defaultConfigsA.push(cfg),
+        createAudioContext: () => {
+          eventOrder.push('audioContext.create');
+          return ctxA;
+        },
+        getUserMedia: async () => {
+          eventOrder.push('getUserMedia');
+          return micA.stream;
+        },
+      }
+    );
+    const bobDefault = await authenticateUser(
+      world,
+      defaultAddr,
+      'voiceice2',
+      'bob',
+      {
+        onCreatePc: (cfg) => defaultConfigsB.push(cfg),
+        createAudioContext: () => new MockAudioContext(),
+        getUserMedia: async () => micB.stream,
+      }
+    );
+
+    const created1 = await aliceDefault.createRoom({
+      name: 'Default ICE Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const roomA1 = await aliceDefault.joinRoom({ roomId: created1.id });
+    const roomB1 = await bobDefault.joinRoom({ roomId: created1.id });
+    await Promise.all([roomA1.mesh.waitForPeers(), roomB1.mesh.waitForPeers()]);
+
+    // Mesh RTCPeerConnection received DEFAULT_ICE_SERVERS.
+    expect(roomA1.rtcConfiguration.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+    expect(defaultConfigsA.length).toBe(1);
+    expect(defaultConfigsA[0]?.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+
+    await Promise.all([
+      roomA1.voice.connect({ mode: 'open', vadAutoPoll: false }),
+      roomB1.voice.connect({ mode: 'open', vadAutoPoll: false }),
+    ]);
+    await Promise.all([
+      roomA1.voice.waitForVoicePeers([roomB1.clientId]),
+      roomB1.voice.waitForVoicePeers([roomA1.clientId]),
+    ]);
+
+    // AudioContext must be created and resumed BEFORE getUserMedia resolves.
+    expect(eventOrder.indexOf('audioContext.create')).toBeLessThan(
+      eventOrder.indexOf('getUserMedia')
+    );
+    expect(eventOrder.indexOf('audioContext.resume')).toBeLessThan(
+      eventOrder.indexOf('getUserMedia')
+    );
+
+    // Voice RTCPeerConnection also received DEFAULT_ICE_SERVERS and tracks connectionState.
+    expect(defaultConfigsA.length).toBe(2);
+    expect(defaultConfigsA[1]?.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+    expect(defaultConfigsB.length).toBe(2);
+    expect(defaultConfigsB[1]?.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+    expect(roomA1.voice.getPeerAudioState(roomB1.clientId).connectionState).toBe(
+      'connected'
+    );
+
+    await roomA1.leave();
+    await roomB1.leave();
+    await defaultServer.close();
+
+    // 2. Server-advertised TURN/STUN servers + explicit client override.
+    const serverIceServers: RTCIceServer[] = [
+      { urls: 'stun:stun.example.net:3478' },
+      {
+        urls: 'turn:turn.example.net:3478',
+        username: 'lobby',
+        credential: 'secret',
+      },
+    ];
+    const clientOverrideIceServers: RTCIceServer[] = [
+      { urls: 'stun:custom.client.example:3478' },
+    ];
+    const { server: customServer } = createLobbyServer(world, {
+      iceServers: serverIceServers,
+    });
+    const customAddr = await customServer.listen();
+    const serverConfigs: (RTCConfiguration | undefined)[] = [];
+    const overrideConfigs: (RTCConfiguration | undefined)[] = [];
+
+    const cathyServerIce = await authenticateUser(
+      world,
+      customAddr,
+      'voiceice3',
+      'cathy',
+      {
+        onCreatePc: (cfg) => serverConfigs.push(cfg),
+        createAudioContext: () => new MockAudioContext(),
+        getUserMedia: async () => createMockStream('ice-mic-c').stream,
+      }
+    );
+    const donaldClientOverride = await authenticateUser(
+      world,
+      customAddr,
+      'voiceice4',
+      'donald',
+      {
+        iceServers: clientOverrideIceServers,
+        onCreatePc: (cfg) => overrideConfigs.push(cfg),
+        createAudioContext: () => new MockAudioContext(),
+        getUserMedia: async () => createMockStream('ice-mic-d').stream,
+      }
+    );
+
+    const created2 = await cathyServerIce.createRoom({
+      name: 'Custom ICE Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const roomC = await cathyServerIce.joinRoom({ roomId: created2.id });
+    const roomD = await donaldClientOverride.joinRoom({ roomId: created2.id });
+    await Promise.all([roomC.mesh.waitForPeers(), roomD.mesh.waitForPeers()]);
+
+    expect(roomC.rtcConfiguration.iceServers).toEqual(serverIceServers);
+    expect(serverConfigs[0]?.iceServers).toEqual(serverIceServers);
+    expect(roomD.rtcConfiguration.iceServers).toEqual(clientOverrideIceServers);
+    expect(overrideConfigs[0]?.iceServers).toEqual(clientOverrideIceServers);
+
+    await Promise.all([
+      roomC.voice.connect({ mode: 'open', vadAutoPoll: false }),
+      roomD.voice.connect({ mode: 'open', vadAutoPoll: false }),
+    ]);
+    await Promise.all([
+      roomC.voice.waitForVoicePeers([roomD.clientId]),
+      roomD.voice.waitForVoicePeers([roomC.clientId]),
+    ]);
+    expect(serverConfigs[1]?.iceServers).toEqual(serverIceServers);
+    expect(overrideConfigs[1]?.iceServers).toEqual(clientOverrideIceServers);
+
+    await roomC.leave();
+    await roomD.leave();
+    await customServer.close();
   });
 });
