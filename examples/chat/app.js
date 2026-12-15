@@ -22,6 +22,59 @@ const lobbyView = document.getElementById('lobby-view');
 const chatView = document.getElementById('chat-view');
 
 const SERVER_STORAGE_KEY = 'lobby-chat-example:serverUrl';
+const VOICE_SETTINGS_STORAGE_KEY = 'lobby-chat-example:voiceSettings';
+const DEFAULT_VOICE_SETTINGS = {
+  connected: false,
+  receiveOnly: false,
+  mode: 'voice-activity',
+  muted: false,
+  masterVolume: 1,
+  vadThreshold: 0.02,
+};
+
+function loadVoiceSettings() {
+  try {
+    const raw = localStorage.getItem(VOICE_SETTINGS_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_VOICE_SETTINGS };
+    const parsed = JSON.parse(raw);
+    const validModes = ['voice-activity', 'push-to-talk', 'open'];
+    return {
+      connected: Boolean(parsed.connected),
+      receiveOnly: Boolean(parsed.receiveOnly),
+      mode: validModes.includes(parsed.mode)
+        ? parsed.mode
+        : DEFAULT_VOICE_SETTINGS.mode,
+      muted: Boolean(parsed.muted),
+      masterVolume:
+        typeof parsed.masterVolume === 'number' &&
+        Number.isFinite(parsed.masterVolume)
+          ? Math.min(2, Math.max(0, parsed.masterVolume))
+          : DEFAULT_VOICE_SETTINGS.masterVolume,
+      vadThreshold:
+        typeof parsed.vadThreshold === 'number' &&
+        Number.isFinite(parsed.vadThreshold)
+          ? Math.min(1, Math.max(0, parsed.vadThreshold))
+          : DEFAULT_VOICE_SETTINGS.vadThreshold,
+    };
+  } catch {
+    return { ...DEFAULT_VOICE_SETTINGS };
+  }
+}
+
+let voiceSettings = loadVoiceSettings();
+
+function saveVoiceSettings(patch) {
+  voiceSettings = { ...voiceSettings, ...patch };
+  try {
+    localStorage.setItem(
+      VOICE_SETTINGS_STORAGE_KEY,
+      JSON.stringify(voiceSettings)
+    );
+  } catch {
+    // Ignore storage quota / private mode errors.
+  }
+}
+
 const savedServer = localStorage.getItem(SERVER_STORAGE_KEY);
 if (savedServer) {
   serverUrlInput.value = savedServer;
@@ -88,12 +141,31 @@ function showSection(section) {
   chatView.classList.toggle('hidden', section !== 'chat');
 }
 
+function getLogLevelFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const raw = params.get('log')?.trim().toLowerCase();
+  if (
+    raw === 'silent' ||
+    raw === 'error' ||
+    raw === 'warn' ||
+    raw === 'info' ||
+    raw === 'debug'
+  ) {
+    return raw;
+  }
+  return 'debug';
+}
+
 function createClient() {
   const serverUrl = serverUrlInput.value.trim().replace(/\/$/, '');
   localStorage.setItem(SERVER_STORAGE_KEY, serverUrl);
   // persistSession: true automatically stores the authenticated session in localStorage
   // so reloading the page stays signed in until the player logs out.
-  client = new lobby.LobbyClient({ serverUrl, persistSession: true });
+  client = new lobby.LobbyClient({
+    serverUrl,
+    persistSession: true,
+    logLevel: getLogLevelFromUrl(),
+  });
   return client;
 }
 
@@ -218,17 +290,24 @@ function updateRoleBadge() {
 function updateConnectionBadge(event) {
   const badge = document.getElementById('reconnecting-badge');
   const text = document.getElementById('reconnecting-text');
+  const spinner = badge?.querySelector('.reconnect-spinner');
   if (!badge || !text) return;
   const status = event?.status ?? activeRoom?.connectionStatus ?? 'connected';
   if (status === 'reconnecting') {
     const attemptSuffix =
       event && event.attempt > 1 ? ` (attempt ${event.attempt})` : '';
     text.textContent = `Reconnecting${attemptSuffix}...`;
+    spinner?.classList.remove('hidden');
+    badge.style.cursor = 'default';
+    badge.title = event?.reason ? `Reason: ${event.reason}` : '';
     badge.classList.remove('hidden');
     badge.classList.remove('voice-failed');
     badge.classList.add('reconnecting');
   } else if (status === 'disconnected' && activeRoom) {
-    text.textContent = 'Disconnected';
+    text.textContent = 'Disconnected — click to retry';
+    spinner?.classList.add('hidden');
+    badge.style.cursor = 'pointer';
+    badge.title = 'Click to retry connection';
     badge.classList.remove('hidden');
     badge.classList.remove('reconnecting');
     badge.classList.add('voice-failed');
@@ -643,6 +722,39 @@ async function enterRoom(joinOptions) {
     renderVoiceControls();
     renderParticipants();
     showSection('chat');
+
+    // Apply remembered voice preferences to the controls and auto-reconnect if previously in voice.
+    document.getElementById('voice-mode-select').value = voiceSettings.mode;
+    document.getElementById('voice-master-vol').value = String(
+      voiceSettings.masterVolume
+    );
+    document.getElementById('voice-master-vol-label').textContent =
+      `${Math.round(voiceSettings.masterVolume * 100)}%`;
+    document.getElementById('voice-vad-threshold').value = String(
+      voiceSettings.vadThreshold
+    );
+    document.getElementById('voice-vad-threshold-label').textContent =
+      voiceSettings.vadThreshold.toFixed(3);
+
+    if (voiceSettings.connected) {
+      try {
+        await connectVoiceFromSettings(voiceSettings.receiveOnly);
+        // If auto-connected on page load before a user gesture, resume AudioContext on first interaction.
+        const unlockAudio = () => {
+          if (activeRoom?.voice.connected) {
+            activeRoom.voice.setMasterVolume(activeRoom.voice.masterVolume);
+          }
+          window.removeEventListener('pointerdown', unlockAudio);
+          window.removeEventListener('keydown', unlockAudio);
+        };
+        window.addEventListener('pointerdown', unlockAudio, { once: true });
+        window.addEventListener('keydown', unlockAudio, { once: true });
+      } catch (voiceErr) {
+        showVoiceError(
+          `Could not auto-rejoin voice: ${voiceErr.message} — click Join Voice to reconnect.`
+        );
+      }
+    }
   } catch (err) {
     setRoomCodeInUrl(null);
     showLobbyError(err.message);
@@ -740,6 +852,14 @@ document
   });
 
 document
+  .getElementById('reconnecting-badge')
+  .addEventListener('click', () => {
+    if (activeRoom && activeRoom.connectionStatus === 'disconnected') {
+      void activeRoom.reconnect();
+    }
+  });
+
+document
   .getElementById('leave-room-btn')
   .addEventListener('click', async () => {
     await leaveActiveRoom();
@@ -799,15 +919,31 @@ document
 
 // --- Voice Chat Controls ---
 
+async function connectVoiceFromSettings(receiveOnly) {
+  if (!activeRoom) return;
+  showVoiceError('');
+  if (receiveOnly) {
+    await activeRoom.voice.connect({
+      receiveOnly: true,
+      masterVolume: voiceSettings.masterVolume,
+    });
+  } else {
+    await activeRoom.voice.connect({
+      mode: voiceSettings.mode,
+      muted: voiceSettings.muted,
+      masterVolume: voiceSettings.masterVolume,
+      vadThreshold: voiceSettings.vadThreshold,
+    });
+  }
+}
+
 document
   .getElementById('voice-connect-btn')
   .addEventListener('click', async () => {
     if (!activeRoom) return;
     try {
-      showVoiceError('');
-      await activeRoom.voice.connect({
-        mode: document.getElementById('voice-mode-select').value,
-      });
+      await connectVoiceFromSettings(false);
+      saveVoiceSettings({ connected: true, receiveOnly: false });
     } catch (err) {
       showVoiceError(`Voice connection failed: ${err.message}`);
     }
@@ -818,8 +954,8 @@ document
   .addEventListener('click', async () => {
     if (!activeRoom) return;
     try {
-      showVoiceError('');
-      await activeRoom.voice.connect({ receiveOnly: true });
+      await connectVoiceFromSettings(true);
+      saveVoiceSettings({ connected: true, receiveOnly: true });
     } catch (err) {
       showVoiceError(`Listen-only connection failed: ${err.message}`);
     }
@@ -828,30 +964,39 @@ document
 document
   .getElementById('voice-disconnect-btn')
   .addEventListener('click', () => {
+    saveVoiceSettings({ connected: false, receiveOnly: false });
     activeRoom?.voice.disconnect();
   });
 
 document.getElementById('voice-mute-btn').addEventListener('click', () => {
   if (!activeRoom) return;
-  activeRoom.voice.setMuted(!activeRoom.voice.muted);
+  const nextMuted = !activeRoom.voice.muted;
+  activeRoom.voice.setMuted(nextMuted);
+  saveVoiceSettings({ muted: nextMuted });
 });
 
 document
   .getElementById('voice-mode-select')
   .addEventListener('change', (event) => {
-    activeRoom?.voice.setMode(event.target.value);
+    const mode = event.target.value;
+    saveVoiceSettings({ mode });
+    activeRoom?.voice.setMode(mode);
   });
 
 document
   .getElementById('voice-master-vol')
   .addEventListener('input', (event) => {
-    activeRoom?.voice.setMasterVolume(Number(event.target.value));
+    const masterVolume = Number(event.target.value);
+    saveVoiceSettings({ masterVolume });
+    activeRoom?.voice.setMasterVolume(masterVolume);
   });
 
 document
   .getElementById('voice-vad-threshold')
   .addEventListener('input', (event) => {
-    activeRoom?.voice.setVadConfig({ threshold: Number(event.target.value) });
+    const vadThreshold = Number(event.target.value);
+    saveVoiceSettings({ vadThreshold });
+    activeRoom?.voice.setVadConfig({ threshold: vadThreshold });
   });
 
 const pttBtn = document.getElementById('voice-ptt-btn');

@@ -17,6 +17,13 @@ import {
   type WebSocketInterface,
 } from '../common/interfaces.ts';
 import {
+  createLogger,
+  NOOP_LOGGER,
+  normalizeLogLevel,
+  type LoggerInterface,
+  type LogLevel,
+} from '../common/logger.ts';
+import {
   DEFAULT_ICE_SERVERS,
   PROTOCOL_VERSION,
   type BroadcasterAssignedPayload,
@@ -76,6 +83,8 @@ import {
 
 export {
   DEFAULT_ICE_SERVERS,
+  createLogger,
+  normalizeLogLevel,
   SharedState,
   compareVersion,
   ServerTimeSync,
@@ -115,6 +124,8 @@ export type {
   VoiceConnectOptions,
   VoiceChatConfig,
   VoiceEventMap,
+  LogLevel,
+  LoggerInterface,
 };
 
 export type RoomConnectionStatus =
@@ -156,6 +167,10 @@ export interface LobbyClientConfig {
   broadcasterOnlyWs?: boolean;
   reconnectBaseDelayMs?: number;
   maxReconnectAttempts?: number;
+  reconnectStepTimeoutMs?: number;
+  wsKeepaliveIntervalMs?: number;
+  logLevel?: LogLevel;
+  logger?: LoggerInterface;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
   persistSession?: boolean;
@@ -265,14 +280,24 @@ export class LobbyRoom {
   #connectionStatus: RoomConnectionStatus = 'connected';
   #reconnectBaseDelayMs: number;
   #maxReconnectAttempts: number;
+  #reconnectStepTimeoutMs: number;
+  #wsKeepaliveIntervalMs: number;
+  #keepaliveTimerId: number | null = null;
+  #keepaliveInFlight: boolean = false;
   #reconnectTimerId: number | null = null;
   #cancelReconnectDelay: (() => void) | null = null;
   #pendingRecoveryReason: RoomReconnectReason | null = null;
+  #logger: LoggerInterface;
+  #onWindowOnline: (() => void) | null = null;
 
   #reqCounter: number = 0;
   #pendingRequests: Map<
     string,
-    { resolve: (msg: WireMessage) => void; reject: (err: Error) => void }
+    {
+      resolve: (msg: WireMessage) => void;
+      reject: (err: Error) => void;
+      timerId: number | null;
+    }
   > = new Map();
   #state: SharedState;
   #broadcasterListeners: Set<
@@ -307,6 +332,9 @@ export class LobbyRoom {
     broadcasterOnlyWs: boolean;
     reconnectBaseDelayMs: number;
     maxReconnectAttempts: number;
+    reconnectStepTimeoutMs: number;
+    wsKeepaliveIntervalMs: number;
+    logger?: LoggerInterface;
     partialMeshThreshold?: number;
     partialMeshDegree?: number;
     getUserMedia?: (constraints: {
@@ -335,6 +363,9 @@ export class LobbyRoom {
     this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
     this.#reconnectBaseDelayMs = params.reconnectBaseDelayMs;
     this.#maxReconnectAttempts = params.maxReconnectAttempts;
+    this.#reconnectStepTimeoutMs = params.reconnectStepTimeoutMs;
+    this.#wsKeepaliveIntervalMs = params.wsKeepaliveIntervalMs;
+    this.#logger = params.logger ?? NOOP_LOGGER;
     this.#statsReportIntervalMs = params.statsReportIntervalMs;
     this.#autoStatsReporting = params.autoStatsReporting;
 
@@ -381,6 +412,7 @@ export class LobbyRoom {
         });
       },
       canRelay: () => Boolean(this.#ws && this.#ws.readyState === 1),
+      logger: this.#logger.child ? this.#logger.child('mesh') : this.#logger,
     });
 
     this.#voice = new VoiceChat({
@@ -391,6 +423,7 @@ export class LobbyRoom {
       rtcConfiguration: this.#rtcConfiguration,
       getUserMedia: params.getUserMedia,
       createAudioContext: params.createAudioContext,
+      logger: this.#logger.child ? this.#logger.child('voice') : this.#logger,
     });
 
     params.detachEarlyBuffer?.();
@@ -423,6 +456,11 @@ export class LobbyRoom {
     });
 
     this.#mesh.onPeerDisconnected((disconnectedClientId) => {
+      this.#logger.warn('mesh peer disconnected', {
+        disconnectedClientId,
+        broadcasterClientId: this.#broadcasterClientId,
+        localClientId: this.#clientId,
+      });
       if (
         !this.#left &&
         disconnectedClientId === this.#broadcasterClientId &&
@@ -432,7 +470,13 @@ export class LobbyRoom {
       }
     });
 
-    this.#voice.on('peerconnectionlost', (lostClientId) => {
+    this.#voice.on('peerconnectionlost', (lostClientId, state) => {
+      this.#logger.warn('voice peer connection lost', {
+        lostClientId,
+        state,
+        broadcasterClientId: this.#broadcasterClientId,
+        localClientId: this.#clientId,
+      });
       if (
         !this.#left &&
         lostClientId === this.#broadcasterClientId &&
@@ -486,6 +530,35 @@ export class LobbyRoom {
         this.reportStatsNow();
       }, this.#statsReportIntervalMs);
     }
+
+    if (this.#wsKeepaliveIntervalMs > 0) {
+      this.#keepaliveTimerId = this.#clock.setInterval(() => {
+        void this.#runWsKeepalive();
+      }, this.#wsKeepaliveIntervalMs);
+    }
+
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      this.#onWindowOnline = () => {
+        if (this.#left || this.#reconnecting) return;
+        if (this.#connectionStatus === 'disconnected') {
+          this.#logger.info('browser came back online; retrying connection');
+          void this.#recoverBroadcasterConnection('server-ws-lost');
+        }
+      };
+      window.addEventListener('online', this.#onWindowOnline);
+    }
+
+    this.#logger.info('joined room', {
+      roomId: this.#room.id,
+      clientId: this.#clientId,
+      broadcasterClientId: this.#broadcasterClientId,
+      epoch: this.#epoch,
+      peers: params.joined.peers.map((p) => p.clientId),
+      iceServers: this.#rtcConfiguration.iceServers,
+    });
   }
 
   #attachWsListeners(ws: WebSocketInterface): void {
@@ -493,18 +566,92 @@ export class LobbyRoom {
       if (this.#ws !== ws) return;
       this.#handleWsMessage(event.data as string);
     });
-    ws.addEventListener('close', () => {
+    ws.addEventListener('close', (event) => {
       if (this.#ws !== ws) return;
+      this.#logger.warn('server WebSocket closed', {
+        code: event.code,
+        reason: event.reason,
+        detached: this.#detached,
+        left: this.#left,
+      });
       this.#ws = null;
-      for (const pending of this.#pendingRequests.values()) {
-        pending.reject(new Error('Server WebSocket disconnected'));
-      }
-      this.#pendingRequests.clear();
+      this.#rejectAllPendingRequests('Server WebSocket disconnected');
       if (this.#left || this.#detached) {
         return;
       }
       void this.#recoverBroadcasterConnection('server-ws-lost');
     });
+  }
+
+  #rejectAllPendingRequests(reason: string): void {
+    for (const pending of this.#pendingRequests.values()) {
+      if (pending.timerId !== null) {
+        this.#clock.clearTimeout(pending.timerId);
+      }
+      pending.reject(new Error(reason));
+    }
+    this.#pendingRequests.clear();
+  }
+
+  #forceCloseWs(reason: string): void {
+    const ws = this.#ws;
+    this.#ws = null;
+    this.#rejectAllPendingRequests(reason);
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) {
+      try {
+        ws.close(4008, reason);
+      } catch {
+        // Ignore close errors on dead socket.
+      }
+    }
+  }
+
+  async #runWsKeepalive(): Promise<void> {
+    if (
+      this.#left ||
+      this.#detached ||
+      this.#reconnecting ||
+      this.#keepaliveInFlight ||
+      !this.#ws ||
+      this.#ws.readyState !== 1
+    ) {
+      return;
+    }
+    this.#keepaliveInFlight = true;
+    const timeoutMs = Math.min(
+      10_000,
+      Math.max(1_000, Math.floor(this.#wsKeepaliveIntervalMs / 2))
+    );
+    try {
+      const sendTime = this.#clock.performance.now();
+      const reply = await this.#sendWsRequest(
+        {
+          v: PROTOCOL_VERSION,
+          type: 'ping',
+          payload: { clientSendTime: sendTime },
+        },
+        timeoutMs
+      );
+      if (this.#left) return;
+      const pong = reply.payload as PongPayload;
+      const sample = this.#timeSync.applySample(
+        pong.clientSendTime,
+        pong.serverTime,
+        this.#clock.performance.now()
+      );
+      this.#logger.debug('ws keepalive pong', sample);
+    } catch (err) {
+      if (this.#left || this.#detached || this.#reconnecting) {
+        return;
+      }
+      this.#logger.warn('ws keepalive failed; closing stale WebSocket', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      this.#forceCloseWs('Keepalive timeout');
+      void this.#recoverBroadcasterConnection('server-ws-lost');
+    } finally {
+      this.#keepaliveInFlight = false;
+    }
   }
 
   get room(): RoomSummary {
@@ -640,21 +787,54 @@ export class LobbyRoom {
     }
   }
 
-  async #openServerWs(): Promise<WebSocketInterface> {
+  /**
+   * Manually triggers broadcaster/server recovery (useful e.g. for a "Retry"
+   * button in game UIs if automatic reconnection attempts were exhausted).
+   */
+  async reconnect(): Promise<void> {
+    if (this.#left) {
+      return;
+    }
+    await this.#recoverBroadcasterConnection('server-ws-lost');
+  }
+
+  async #openServerWs(timeoutMs: number): Promise<WebSocketInterface> {
     const wsUrl = `${this.#wsBaseUrl}/ws?v=${PROTOCOL_VERSION}&token=${encodeURIComponent(this.#token)}&clientId=${encodeURIComponent(this.#clientId)}`;
+    this.#logger.debug('opening server WebSocket', {
+      clientId: this.#clientId,
+      timeoutMs,
+    });
     const ws = new this.#WebSocketCtor(wsUrl);
 
     await new Promise<WelcomePayload>((resolve, reject) => {
+      let settled = false;
+      let timerId: number | null = null;
+      const cleanup = () => {
+        ws.removeEventListener('message', onMessage);
+        ws.removeEventListener('close', onClose);
+        if (timerId !== null) {
+          this.#clock.clearTimeout(timerId);
+          timerId = null;
+        }
+      };
       const onMessage = (event: MessageEvent) => {
-        const msg = JSON.parse(event.data as string) as WireMessage;
+        if (settled) return;
+        let msg: WireMessage;
+        try {
+          msg = JSON.parse(event.data as string) as WireMessage;
+        } catch {
+          return;
+        }
         if (msg.type === 'welcome') {
-          ws.removeEventListener('message', onMessage);
-          ws.removeEventListener('close', onClose);
+          settled = true;
+          cleanup();
           resolve(msg.payload as WelcomePayload);
         }
       };
       const onClose = (event: { code?: number; reason?: string }) => {
-        ws.removeEventListener('message', onMessage);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(
           new Error(
             `Reconnect failed (code=${event.code}, reason=${event.reason})`
@@ -663,6 +843,19 @@ export class LobbyRoom {
       };
       ws.addEventListener('message', onMessage);
       ws.addEventListener('close', onClose, { once: true });
+      if (timeoutMs > 0) {
+        timerId = this.#clock.setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          try {
+            ws.close(4008, 'Welcome timeout');
+          } catch {
+            // Ignore close errors.
+          }
+          reject(new Error(`WebSocket welcome timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      }
     });
 
     if (this.#left) {
@@ -673,10 +866,16 @@ export class LobbyRoom {
     this.#ws = ws;
     this.#detached = false;
     this.#attachWsListeners(ws);
+    this.#logger.info('server WebSocket connected', {
+      clientId: this.#clientId,
+    });
     return ws;
   }
 
-  async #waitForPeerMeshRecovery(targetClientId: string): Promise<boolean> {
+  async #waitForPeerMeshRecovery(
+    targetClientId: string,
+    timeoutMs: number
+  ): Promise<boolean> {
     if (this.#mesh.isPeerReady(targetClientId)) {
       return true;
     }
@@ -685,12 +884,23 @@ export class LobbyRoom {
     }
     return new Promise<boolean>((resolve) => {
       let settled = false;
-      const finish = (ok: boolean) => {
+      let timerId: number | null = null;
+      const finish = (ok: boolean, note?: string) => {
         if (settled) return;
         settled = true;
+        if (timerId !== null) {
+          this.#clock.clearTimeout(timerId);
+          timerId = null;
+        }
         unsubReady();
         unsubDisc();
         unsubLeft();
+        if (!ok && note) {
+          this.#logger.warn('mesh recovery waiter finished unsuccessfully', {
+            targetClientId,
+            note,
+          });
+        }
         resolve(ok);
       };
       const unsubReady = this.#mesh.onPeerReady((entry) => {
@@ -700,21 +910,29 @@ export class LobbyRoom {
       });
       const unsubDisc = this.#mesh.onPeerDisconnected((id) => {
         if (id === targetClientId) {
-          finish(false);
+          finish(false, 'peer-disconnected');
         }
       });
       const unsubLeft = this.#mesh.onPeerLeft((id) => {
         if (id === targetClientId) {
-          finish(false);
+          finish(false, 'peer-left');
         }
       });
+      if (timeoutMs > 0) {
+        timerId = this.#clock.setTimeout(() => {
+          finish(false, `timeout-${timeoutMs}ms`);
+        }, timeoutMs);
+      }
       if (this.#mesh.isPeerReady(targetClientId)) {
         finish(true);
       }
     });
   }
 
-  async #waitForPeerVoiceRecovery(targetClientId: string): Promise<boolean> {
+  async #waitForPeerVoiceRecovery(
+    targetClientId: string,
+    timeoutMs: number
+  ): Promise<boolean> {
     if (!this.#voice.connected || this.#left) {
       return true;
     }
@@ -724,12 +942,23 @@ export class LobbyRoom {
     }
     return new Promise<boolean>((resolve) => {
       let settled = false;
-      const finish = (ok: boolean) => {
+      let timerId: number | null = null;
+      const finish = (ok: boolean, note?: string) => {
         if (settled) return;
         settled = true;
+        if (timerId !== null) {
+          this.#clock.clearTimeout(timerId);
+          timerId = null;
+        }
         unsubParticipants();
         unsubState();
         unsubLost();
+        if (!ok && note) {
+          this.#logger.warn('voice recovery waiter finished unsuccessfully', {
+            targetClientId,
+            note,
+          });
+        }
         resolve(ok);
       };
       const check = () => {
@@ -741,16 +970,21 @@ export class LobbyRoom {
         if (!st.voiceJoined || st.connected) {
           finish(true);
         } else if (st.connectionState === 'failed') {
-          finish(false);
+          finish(false, 'voice-failed');
         }
       };
       const unsubParticipants = this.#voice.on('participants', check);
       const unsubState = this.#voice.on('statechange', check);
-      const unsubLost = this.#voice.on('peerconnectionlost', (id) => {
+      const unsubLost = this.#voice.on('peerconnectionlost', (id, st) => {
         if (id === targetClientId) {
-          finish(false);
+          finish(false, `voice-${st}`);
         }
       });
+      if (timeoutMs > 0) {
+        timerId = this.#clock.setTimeout(() => {
+          finish(false, `timeout-${timeoutMs}ms`);
+        }, timeoutMs);
+      }
       check();
     });
   }
@@ -777,6 +1011,9 @@ export class LobbyRoom {
       return;
     }
     if (this.#reconnecting) {
+      this.#logger.debug('recovery already in progress; queueing reason', {
+        reason,
+      });
       this.#pendingRecoveryReason = reason;
       return;
     }
@@ -785,25 +1022,55 @@ export class LobbyRoom {
     this.#pendingRecoveryReason = null;
     this.#state.setReconnecting(true);
     let currentReason: RoomReconnectReason = reason;
+    const stepTimeout = this.#reconnectStepTimeoutMs;
+
+    this.#logger.info('starting broadcaster recovery', {
+      reason,
+      clientId: this.#clientId,
+      broadcasterClientId: this.#broadcasterClientId,
+      epoch: this.#epoch,
+    });
 
     try {
       for (let attempt = 1; attempt <= this.#maxReconnectAttempts; attempt++) {
         if (this.#left) {
           return;
         }
+        this.#logger.info('recovery attempt', {
+          attempt,
+          maxAttempts: this.#maxReconnectAttempts,
+          reason: currentReason,
+          wsReadyState: this.#ws?.readyState ?? null,
+        });
         this.#setConnectionStatus('reconnecting', currentReason, attempt);
 
         try {
           if (!this.#ws || this.#ws.readyState !== 1) {
-            await this.#openServerWs();
+            await this.#openServerWs(stepTimeout);
           }
 
-          const reply = await this.#sendWsRequest({
-            v: PROTOCOL_VERSION,
-            type: 'room.join',
-            roomId: this.#room.id,
-            payload: this.#roomCode ? { code: this.#roomCode } : {},
-          });
+          let reply: WireMessage;
+          try {
+            reply = await this.#sendWsRequest(
+              {
+                v: PROTOCOL_VERSION,
+                type: 'room.join',
+                roomId: this.#room.id,
+                payload: this.#roomCode ? { code: this.#roomCode } : {},
+              },
+              stepTimeout
+            );
+          } catch (joinErr) {
+            // If room.join timed out or failed on an existing WS (e.g. half-open dead socket),
+            // force-close the socket so the next attempt opens a fresh WebSocket.
+            this.#logger.warn('room.join failed during recovery; resetting WS', {
+              attempt,
+              error: joinErr instanceof Error ? joinErr.message : String(joinErr),
+            });
+            this.#forceCloseWs('Recovery join failed');
+            throw joinErr;
+          }
+
           if (this.#left) {
             return;
           }
@@ -814,6 +1081,14 @@ export class LobbyRoom {
 
           this.#broadcasterClientId = joined.broadcasterClientId;
           this.#epoch = joined.epoch;
+          this.#logger.info('server room.joined during recovery', {
+            attempt,
+            prevBroadcaster,
+            newBroadcaster: this.#broadcasterClientId,
+            prevEpoch,
+            newEpoch: this.#epoch,
+            peers: joined.peers.map((p) => p.clientId),
+          });
 
           // Ensure all active server peers are in the mesh directory.
           for (const peer of joined.peers) {
@@ -830,17 +1105,30 @@ export class LobbyRoom {
           if (targetBroadcaster && targetBroadcaster !== this.#clientId) {
             // Either a new broadcaster was elected or we lost our link to the previous one.
             if (!this.#mesh.isPeerReady(targetBroadcaster)) {
+              this.#logger.debug('reconnecting mesh to broadcaster', {
+                targetBroadcaster,
+                attempt,
+              });
               this.#mesh.reconnectPeer(targetBroadcaster);
-              recovered = await this.#waitForPeerMeshRecovery(targetBroadcaster);
+              recovered = await this.#waitForPeerMeshRecovery(
+                targetBroadcaster,
+                stepTimeout
+              );
             }
 
             if (recovered && !this.#left && this.#voice.connected) {
               const voicePeer =
                 this.#voice.getPeerAudioState(targetBroadcaster);
               if (voicePeer.voiceJoined && !voicePeer.connected) {
+                this.#logger.debug('reconnecting voice to broadcaster', {
+                  targetBroadcaster,
+                  attempt,
+                });
                 this.#voice.reconnectPeer(targetBroadcaster);
-                const voiceOk =
-                  await this.#waitForPeerVoiceRecovery(targetBroadcaster);
+                const voiceOk = await this.#waitForPeerVoiceRecovery(
+                  targetBroadcaster,
+                  stepTimeout
+                );
                 if (!voiceOk && attempt < this.#maxReconnectAttempts) {
                   recovered = false;
                 }
@@ -855,6 +1143,12 @@ export class LobbyRoom {
           }
 
           if (recovered) {
+            this.#logger.info('broadcaster recovery succeeded', {
+              attempt,
+              broadcasterClientId: this.#broadcasterClientId,
+              isBroadcaster: this.isBroadcaster,
+              epoch: this.#epoch,
+            });
             this.#state.setReconnecting(false);
             this.#state.onBroadcasterChanged(this.#broadcasterClientId, {
               resync: true,
@@ -889,8 +1183,11 @@ export class LobbyRoom {
             }
             return;
           }
-        } catch {
-          // Will retry below with backoff until maxReconnectAttempts is exhausted.
+        } catch (err) {
+          this.#logger.warn('recovery attempt threw error', {
+            attempt,
+            error: err instanceof Error ? err.message : String(err),
+          });
         }
 
         if (this.#left) {
@@ -902,11 +1199,19 @@ export class LobbyRoom {
             this.#pendingRecoveryReason = null;
           }
           const delayMs = this.#reconnectBaseDelayMs * Math.min(attempt, 4);
+          this.#logger.debug('waiting before next recovery attempt', {
+            nextAttempt: attempt + 1,
+            delayMs,
+          });
           await this.#waitDelay(delayMs);
         }
       }
 
       // Exhausted reconnect attempts.
+      this.#logger.error('broadcaster recovery exhausted all attempts', {
+        attempts: this.#maxReconnectAttempts,
+        reason: currentReason,
+      });
       this.#reconnecting = false;
       this.#state.setReconnecting(false);
       if (!this.#left) {
@@ -1018,6 +1323,18 @@ export class LobbyRoom {
       this.#clock.clearInterval(this.#statsTimerId);
       this.#statsTimerId = null;
     }
+    if (this.#keepaliveTimerId !== null) {
+      this.#clock.clearInterval(this.#keepaliveTimerId);
+      this.#keepaliveTimerId = null;
+    }
+    if (
+      this.#onWindowOnline &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('online', this.#onWindowOnline);
+      this.#onWindowOnline = null;
+    }
     if (this.#cancelReconnectDelay) {
       this.#cancelReconnectDelay();
     } else if (this.#reconnectTimerId !== null) {
@@ -1037,10 +1354,7 @@ export class LobbyRoom {
       this.#ws.close(1000, 'Left room');
     }
     this.#ws = null;
-    for (const pending of this.#pendingRequests.values()) {
-      pending.reject(new Error('Left room'));
-    }
-    this.#pendingRequests.clear();
+    this.#rejectAllPendingRequests('Left room');
   }
 
   #sendWs<T>(msg: WireMessage<T>): void {
@@ -1050,14 +1364,28 @@ export class LobbyRoom {
     this.#ws.send(JSON.stringify(msg));
   }
 
-  #sendWsRequest<T>(msg: WireMessage<T>): Promise<WireMessage> {
+  #sendWsRequest<T>(
+    msg: WireMessage<T>,
+    timeoutMs?: number
+  ): Promise<WireMessage> {
     const id = `r-${++this.#reqCounter}`;
     return new Promise<WireMessage>((resolve, reject) => {
       if (!this.#ws || this.#ws.readyState !== 1) {
         reject(new Error('Server WebSocket is not connected'));
         return;
       }
-      this.#pendingRequests.set(id, { resolve, reject });
+      let timerId: number | null = null;
+      if (timeoutMs && timeoutMs > 0) {
+        timerId = this.#clock.setTimeout(() => {
+          const entry = this.#pendingRequests.get(id);
+          if (!entry) return;
+          this.#pendingRequests.delete(id);
+          entry.reject(
+            new Error(`WebSocket request ${msg.type} timed out after ${timeoutMs}ms`)
+          );
+        }, timeoutMs);
+      }
+      this.#pendingRequests.set(id, { resolve, reject, timerId });
       this.#sendWs({ ...msg, id });
     });
   }
@@ -1103,6 +1431,9 @@ export class LobbyRoom {
     if (msg.id && this.#pendingRequests.has(msg.id)) {
       const pending = this.#pendingRequests.get(msg.id)!;
       this.#pendingRequests.delete(msg.id);
+      if (pending.timerId !== null) {
+        this.#clock.clearTimeout(pending.timerId);
+      }
       if (msg.type === 'error') {
         const err = msg.payload as ErrorPayload;
         pending.reject(new Error(`Server error ${err.code}: ${err.message}`));
@@ -1118,11 +1449,14 @@ export class LobbyRoom {
 
     switch (msg.type) {
       case 'room.peer_joined': {
-        this.#mesh.addPeer(msg.payload as PeerDirectoryEntry);
+        const peer = msg.payload as PeerDirectoryEntry;
+        this.#logger.debug('ws room.peer_joined', { clientId: peer.clientId });
+        this.#mesh.addPeer(peer);
         return;
       }
       case 'room.peer_left': {
         const left = msg.payload as PeerLeftPayload;
+        this.#logger.info('ws room.peer_left', { clientId: left.clientId });
         this.#mesh.removePeer(left.clientId);
         return;
       }
@@ -1148,6 +1482,7 @@ export class LobbyRoom {
       }
       case 'broadcaster.assigned': {
         const assigned = msg.payload as BroadcasterAssignedPayload;
+        this.#logger.info('ws broadcaster.assigned', assigned);
         const prevBroadcaster = this.#broadcasterClientId;
         const prevEpoch = this.#epoch;
         this.#broadcasterClientId = assigned.broadcasterClientId;
@@ -1193,6 +1528,9 @@ export class LobbyClient {
   #broadcasterOnlyWs: boolean;
   #reconnectBaseDelayMs: number;
   #maxReconnectAttempts: number;
+  #reconnectStepTimeoutMs: number;
+  #wsKeepaliveIntervalMs: number;
+  #logger: LoggerInterface;
   #partialMeshThreshold?: number;
   #partialMeshDegree?: number;
   #persistSession: boolean;
@@ -1233,8 +1571,19 @@ export class LobbyClient {
     this.#autoStatsReporting =
       config.autoStatsReporting ?? typeof window !== 'undefined';
     this.#broadcasterOnlyWs = config.broadcasterOnlyWs ?? false;
-    this.#reconnectBaseDelayMs = config.reconnectBaseDelayMs ?? 500;
-    this.#maxReconnectAttempts = config.maxReconnectAttempts ?? 5;
+    this.#reconnectBaseDelayMs = config.reconnectBaseDelayMs ?? 1_000;
+    this.#maxReconnectAttempts = config.maxReconnectAttempts ?? 8;
+    this.#reconnectStepTimeoutMs =
+      config.reconnectStepTimeoutMs ??
+      (typeof window !== 'undefined' ? 8_000 : 0);
+    this.#wsKeepaliveIntervalMs =
+      config.wsKeepaliveIntervalMs ??
+      (typeof window !== 'undefined' ? 25_000 : 0);
+    const defaultLogLevel: LogLevel =
+      typeof window !== 'undefined' ? 'warn' : 'silent';
+    this.#logger =
+      config.logger ??
+      createLogger(normalizeLogLevel(config.logLevel, defaultLogLevel), 'Lobby');
     this.#partialMeshThreshold = config.partialMeshThreshold;
     this.#partialMeshDegree = config.partialMeshDegree;
     this.#persistSession = config.persistSession ?? false;
@@ -1819,6 +2168,9 @@ export class LobbyClient {
       broadcasterOnlyWs: this.#broadcasterOnlyWs,
       reconnectBaseDelayMs: this.#reconnectBaseDelayMs,
       maxReconnectAttempts: this.#maxReconnectAttempts,
+      reconnectStepTimeoutMs: this.#reconnectStepTimeoutMs,
+      wsKeepaliveIntervalMs: this.#wsKeepaliveIntervalMs,
+      logger: this.#logger.child ? this.#logger.child('room') : this.#logger,
       partialMeshThreshold: this.#partialMeshThreshold,
       partialMeshDegree: this.#partialMeshDegree,
       getUserMedia: this.#getUserMedia,

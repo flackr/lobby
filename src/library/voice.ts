@@ -10,6 +10,7 @@ import type {
   RTCPeerConnectionInterface,
   StereoPannerNodeLike,
 } from '../common/interfaces.ts';
+import { NOOP_LOGGER, type LoggerInterface } from '../common/logger.ts';
 import type { PeerMesh } from './mesh.ts';
 
 export type VoiceTransmissionMode = 'open' | 'push-to-talk' | 'voice-activity';
@@ -103,6 +104,7 @@ export interface VoiceChatConfig {
   clock: ClockAPI;
   RTCPeerConnection: RTCPeerConnectionConstructor;
   rtcConfiguration?: RTCConfiguration;
+  logger?: LoggerInterface;
   getUserMedia?: (constraints: {
     audio: boolean | MediaTrackConstraints;
   }) => Promise<MediaStreamLike>;
@@ -290,6 +292,7 @@ function createDefaultAudioContext(): AudioContextLike | null {
 
 export class VoiceChat {
   #config: VoiceChatConfig;
+  #logger: LoggerInterface;
   #connected: boolean = false;
   #destroyed: boolean = false;
   #mode: VoiceTransmissionMode = 'voice-activity';
@@ -352,6 +355,7 @@ export class VoiceChat {
 
   constructor(config: VoiceChatConfig) {
     this.#config = config;
+    this.#logger = config.logger ?? NOOP_LOGGER;
 
     this.#unsubMesh.push(
       config.mesh.onMessage((fromClientId, channel, data) => {
@@ -799,6 +803,9 @@ export class VoiceChat {
     if (!rec || !rec.voiceJoined) {
       return;
     }
+    this.#logger.info('reconnectPeer: re-initiating voice WebRTC offer', {
+      clientId,
+    });
     this.#closePeerConnection(rec);
     void this.#initiateVoiceOffer(rec);
     this.#emitParticipants();
@@ -1138,6 +1145,12 @@ export class VoiceChat {
         prevState !== nextState ||
         rec.connected !== nextConnected
       ) {
+        this.#logger.debug('voice pc state change', {
+          peerId: rec.clientId,
+          connectionState: state,
+          iceConnectionState: iceState,
+          effectiveState: nextState,
+        });
         rec.connectionState = nextState;
         rec.connected = nextConnected;
         this.#emitParticipants();
@@ -1148,6 +1161,10 @@ export class VoiceChat {
             nextState === 'disconnected' ||
             nextState === 'closed')
         ) {
+          this.#logger.warn('voice peer connection lost', {
+            peerId: rec.clientId,
+            state: nextState,
+          });
           for (const listener of this.#listeners.peerconnectionlost) {
             listener(rec.clientId, nextState);
           }
@@ -1173,6 +1190,11 @@ export class VoiceChat {
                 getAudioTracks: () =>
                   event.track.kind === 'audio' ? [event.track] : [],
               };
+      this.#logger.info('remote voice track received', {
+        peerId: rec.clientId,
+        trackId: event.track.id,
+        streamId: stream.id,
+      });
       this.#attachRemoteAudioStream(rec, stream);
       for (const listener of this.#listeners.peertrack) {
         listener(rec.clientId, stream);

@@ -10,9 +10,12 @@ import type {
   StereoPannerNodeLike,
 } from '../../src/common/interfaces.ts';
 import {
+  createLogger,
   LobbyClient,
+  type LogLevel,
   type RoomConnectionEvent,
 } from '../../src/library/index.ts';
+import { MockClock } from '../mock/clock.ts';
 import { MockEnvironment } from '../mock/environment.ts';
 import { clock, createLobbyServer, lobbyDb } from '../mock/lobby.ts';
 
@@ -667,6 +670,344 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
     expect(bobState.log.get()).toEqual(['survived-retry']);
 
     await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('bounds half-open dead WebSocket recovery with step timeout, force-closes stale socket, reconnects cleanly, and logs by verbosity', async () => {
+    const world = new MockEnvironment(clock);
+    const timerClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+
+    const address = await server.listen();
+    const baseUrl = 'https://recover-timeout.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'rec-to-alice',
+      'alice',
+      { latency: 10 }
+    );
+
+    // Create Bob with a wrapped WebSocket so we can simulate a half-open dead WS
+    // (readyState === 1 but silently blackholing sent frames) on the first socket only.
+    const uiBob = world.createClient({ latency: 10 });
+    const netBob = world.createClient({ latency: 10 });
+    const keys = await generateUserKeyPair();
+    const form = new FormData();
+    form.set('username', 'rec-to-bob');
+    form.set('password', 'pw123456');
+    form.set('alias', 'bob');
+    form.set('algorithm', keys.algorithm);
+    form.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+    form.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+    expect(
+      (
+        await uiBob.fetch(`${address}/api/register`, {
+          method: 'POST',
+          body: form,
+        })
+      ).status
+    ).toBe(200);
+
+    let blackholeFirstSocket = false;
+    let socketCount = 0;
+    const BaseWs = netBob.WebSocket;
+    class FlakyWs extends BaseWs {
+      #index: number;
+      constructor(url: string, protocols?: string | string[]) {
+        super(url, protocols);
+        this.#index = ++socketCount;
+      }
+      override send(data: string | Buffer): void {
+        if (this.#index === 1 && blackholeFirstSocket) {
+          // Simulate half-open TCP socket: send() succeeds locally but server never receives it.
+          return;
+        }
+        super.send(data);
+      }
+    }
+
+    const debugLogs: { level: string; args: unknown[] }[] = [];
+    const warnOnlyLogs: { level: string; args: unknown[] }[] = [];
+    const debugLogger = createLogger('debug', 'LobbyTest', {
+      error: (...args) => debugLogs.push({ level: 'error', args }),
+      warn: (...args) => debugLogs.push({ level: 'warn', args }),
+      info: (...args) => debugLogs.push({ level: 'info', args }),
+      debug: (...args) => debugLogs.push({ level: 'debug', args }),
+    });
+    const warnLogger = createLogger('warn', 'LobbyWarn', {
+      error: (...args) => warnOnlyLogs.push({ level: 'error', args }),
+      warn: (...args) => warnOnlyLogs.push({ level: 'warn', args }),
+      info: (...args) => warnOnlyLogs.push({ level: 'info', args }),
+      debug: (...args) => warnOnlyLogs.push({ level: 'debug', args }),
+    });
+    warnLogger.debug('should-be-filtered');
+    warnLogger.info('should-be-filtered');
+    warnLogger.warn('should-be-kept');
+    expect(warnOnlyLogs.map((l) => l.level)).toEqual(['warn']);
+
+    const bobSdk = new LobbyClient({
+      serverUrl: address,
+      fetch: netBob.fetch.bind(netBob),
+      WebSocket: FlakyWs,
+      RTCPeerConnection: netBob.RTCPeerConnection,
+      clock: timerClock.api(),
+      reconnectBaseDelayMs: 100,
+      reconnectStepTimeoutMs: 500,
+      maxReconnectAttempts: 4,
+      logger: debugLogger,
+    });
+    const redirectUri = `${baseUrl}/cb`;
+    const authReq = await bobSdk.buildAuthorizeUrl({
+      redirectUri,
+      scopes: ['profile', 'rooms'],
+    });
+    const params = new URL(
+      authReq.url.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        scope: 'profile rooms',
+        state: authReq.state,
+        code_challenge: params.get('code_challenge'),
+        code_challenge_method: 'S256',
+      }),
+    });
+    const { code } = (await approveResp.json()) as { code: string };
+    await bobSdk.exchangeAuthCode({
+      code,
+      redirectUri,
+      codeVerifier: authReq.codeVerifier,
+    });
+
+    const created = await alice.sdk.createRoom({
+      name: 'Half-Open WS Timeout Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bobSdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    const bobState = bobRoom.defineState(roomDefaults);
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    const events: RoomConnectionEvent[] = [];
+    let cachedWrite: Promise<void> | null = null;
+    const recovered = new Promise<void>((resolve) => {
+      bobRoom.onConnectionChange((ev) => {
+        events.push(ev);
+        if (ev.status === 'reconnecting' && ev.attempt === 1) {
+          cachedWrite = bobState.ordered.log.push('recovered-from-half-open-ws');
+        }
+        if (ev.status === 'connected' && events.length >= 2) {
+          resolve();
+        }
+      });
+    });
+
+    // Blackhole Bob's first WS (half-open dead socket!) AND drop Bob's WebRTC link to Alice.
+    blackholeFirstSocket = true;
+    world.dropWebRTC(netBob, alice.netClient, 'failed', 'data');
+    await clock.advanceUntilIdle();
+
+    // Attempt 1 is waiting on dead socket #1; advancing 499ms does NOT time out yet.
+    await timerClock.advanceBy(499);
+    expect(events.map((e) => `${e.status}:${e.attempt}`)).toEqual([
+      'reconnecting:1',
+    ]);
+    expect(socketCount).toBe(1);
+
+    // At 500ms the step timeout fires, force-closes dead socket #1, and schedules 100ms backoff.
+    await timerClock.advanceBy(1);
+    await clock.advanceUntilIdle();
+    await timerClock.advanceBy(100);
+
+    // Attempt 2 opens fresh socket #2, completes room.join + WebRTC reconnect, and flushes cached writes!
+    await recovered;
+    expect(cachedWrite).not.toBeNull();
+    await cachedWrite;
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+
+    expect(socketCount).toBe(2);
+    expect(events.map((e) => `${e.status}:${e.attempt}`)).toEqual([
+      'reconnecting:1',
+      'reconnecting:2',
+      'connected:0',
+    ]);
+    expect(aliceState.log.get()).toEqual(['recovered-from-half-open-ws']);
+    expect(bobState.log.get()).toEqual(['recovered-from-half-open-ws']);
+    expect(
+      debugLogs.some(
+        (entry) =>
+          entry.level === 'warn' &&
+          String(entry.args[1]).includes('room.join failed during recovery')
+      )
+    ).toBe(true);
+
+    // Also verify createLogger supports 'silent' cleanly.
+    const silentLevels: LogLevel[] = ['silent'];
+    const silentSink: unknown[] = [];
+    const silentLogger = createLogger(silentLevels[0], 'Silent', {
+      error: (a) => silentSink.push(a),
+      warn: (a) => silentSink.push(a),
+    });
+    silentLogger.error('nope');
+    silentLogger.warn('nope');
+    expect(silentSink).toEqual([]);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('WS keepalive detects a dead half-open WebSocket proactively and recovers deterministically', async () => {
+    const world = new MockEnvironment(clock);
+    const timerClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+
+    const address = await server.listen();
+
+    const uiBob = world.createClient({ latency: 5 });
+    const netBob = world.createClient({ latency: 5 });
+    const keys = await generateUserKeyPair();
+    const form = new FormData();
+    form.set('username', 'rec-ka-bob');
+    form.set('password', 'pw123456');
+    form.set('alias', 'bob');
+    form.set('algorithm', keys.algorithm);
+    form.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+    form.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+    expect(
+      (
+        await uiBob.fetch(`${address}/api/register`, {
+          method: 'POST',
+          body: form,
+        })
+      ).status
+    ).toBe(200);
+
+    let blackholeFirstSocket = false;
+    let socketCount = 0;
+    const BaseWs = netBob.WebSocket;
+    class KeepaliveWs extends BaseWs {
+      #index: number;
+      constructor(url: string, protocols?: string | string[]) {
+        super(url, protocols);
+        this.#index = ++socketCount;
+      }
+      override send(data: string | Buffer): void {
+        if (this.#index === 1 && blackholeFirstSocket) {
+          return;
+        }
+        super.send(data);
+      }
+    }
+
+    let resolveHealthyPong!: () => void;
+    const healthyPong = new Promise<void>((resolve) => {
+      resolveHealthyPong = resolve;
+    });
+    const kaLogger = createLogger('debug', 'KeepaliveTest', {
+      error: () => {},
+      warn: () => {},
+      info: () => {},
+      debug: (...args) => {
+        if (String(args[1]).includes('ws keepalive pong')) {
+          resolveHealthyPong();
+        }
+      },
+    });
+
+    const bobSdk = new LobbyClient({
+      serverUrl: address,
+      fetch: netBob.fetch.bind(netBob),
+      WebSocket: KeepaliveWs,
+      RTCPeerConnection: netBob.RTCPeerConnection,
+      clock: timerClock.api(),
+      wsKeepaliveIntervalMs: 4_000,
+      reconnectBaseDelayMs: 100,
+      reconnectStepTimeoutMs: 1_000,
+      maxReconnectAttempts: 3,
+      logger: kaLogger,
+    });
+
+    const redirectUri = 'https://recover-ka.example/cb';
+    const authReq = await bobSdk.buildAuthorizeUrl({
+      redirectUri,
+      scopes: ['profile', 'rooms'],
+    });
+    const params = new URL(
+      authReq.url.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        scope: 'profile rooms',
+        state: authReq.state,
+        code_challenge: params.get('code_challenge'),
+        code_challenge_method: 'S256',
+      }),
+    });
+    const { code } = (await approveResp.json()) as { code: string };
+    await bobSdk.exchangeAuthCode({
+      code,
+      redirectUri,
+      codeVerifier: authReq.codeVerifier,
+    });
+
+    const created = await bobSdk.createRoom({
+      name: 'Keepalive Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const bobRoom = await bobSdk.joinRoom({ roomId: created.id });
+    expect(socketCount).toBe(1);
+
+    const events: RoomConnectionEvent[] = [];
+    bobRoom.onConnectionChange((ev) => events.push(ev));
+
+    // Healthy keepalive ping at t+4s succeeds with no reconnect.
+    await timerClock.advanceBy(4_000);
+    await healthyPong;
+    expect(socketCount).toBe(1);
+    expect(events).toEqual([]);
+
+    // Now blackhole socket #1 -> next keepalive ping at t+8s times out after 2s,
+    // closes dead socket #1, and automatically reconnects onto socket #2!
+    blackholeFirstSocket = true;
+    const reconnected = new Promise<void>((resolve) => {
+      bobRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+
+    await timerClock.advanceBy(4_000); // fires keepalive ping
+    await timerClock.advanceBy(2_000); // fires pong timeout -> closes socket #1 -> opens socket #2
+    await reconnected;
+
+    expect(socketCount).toBe(2);
+    expect(events.map((e) => e.status)).toEqual(['reconnecting', 'connected']);
+    expect(bobRoom.isServerWsConnected).toBe(true);
+    expect(bobRoom.connectionStatus).toBe('connected');
+
+    await bobRoom.leave();
     await server.close();
   });
 });

@@ -53,6 +53,7 @@ export interface SignalingHandlerConfig {
   iceServers?: RTCIceServer[];
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
+  wsHeartbeatIntervalMs?: number;
 }
 
 interface TrafficSample {
@@ -72,6 +73,13 @@ interface ConnectedClient {
   rooms: Set<number>;
   detachedRooms: Set<number>;
   closed: boolean;
+  isAlive: boolean;
+}
+
+interface HeartbeatCapableSocket extends WebSocketInterface {
+  ping?: () => void;
+  terminate?: () => void;
+  on?: (event: string, listener: () => void) => void;
 }
 
 interface RoomRuntimeState {
@@ -140,10 +148,12 @@ export class SignalingHandler {
   #startedAtMs: number;
   #statsStreamIntervalMs: number;
   #statsRateWindowMs: number;
+  #wsHeartbeatIntervalMs: number;
   #clients: Map<string, ConnectedClient> = new Map();
   #rooms: Map<number, RoomRuntimeState> = new Map();
   #statsSubscribers: Set<WebSocketInterface> = new Set();
   #statsTimerId: number | null = null;
+  #heartbeatTimerId: number | null = null;
 
   #serverMessagesTotal: number = 0;
   #serverBytesTotal: number = 0;
@@ -158,16 +168,49 @@ export class SignalingHandler {
     this.#startedAtMs = this.#clock.performance.now();
     this.#statsStreamIntervalMs = config.statsStreamIntervalMs ?? 1_000;
     this.#statsRateWindowMs = config.statsRateWindowMs ?? 5_000;
+    this.#wsHeartbeatIntervalMs = config.wsHeartbeatIntervalMs ?? 0;
   }
 
   attach(wss: WebSocketServerInterface): void {
     wss.on('connection', (socket: WebSocketInterface, req?: http.IncomingMessage) => {
       void this.#handleConnection(socket, req);
     });
+    if (this.#wsHeartbeatIntervalMs > 0 && this.#heartbeatTimerId === null) {
+      this.#heartbeatTimerId = this.#clock.setInterval(() => {
+        this.#sweepDeadSockets();
+      }, this.#wsHeartbeatIntervalMs);
+    }
+  }
+
+  #sweepDeadSockets(): void {
+    for (const client of Array.from(this.#clients.values())) {
+      const sock = client.socket as HeartbeatCapableSocket;
+      if (typeof sock.ping !== 'function') {
+        continue;
+      }
+      if (!client.isAlive) {
+        if (typeof sock.terminate === 'function') {
+          sock.terminate();
+        } else {
+          sock.close(4008, 'Heartbeat timeout');
+        }
+        continue;
+      }
+      client.isAlive = false;
+      try {
+        sock.ping();
+      } catch {
+        // Ignore ping errors; socket will be terminated on next sweep or close event.
+      }
+    }
   }
 
   stop(): void {
     this.#stopStatsStreamTimer();
+    if (this.#heartbeatTimerId !== null) {
+      this.#clock.clearInterval(this.#heartbeatTimerId);
+      this.#heartbeatTimerId = null;
+    }
     for (const sub of Array.from(this.#statsSubscribers)) {
       if (sub.readyState === 1) {
         sub.close(1001, 'Server shutting down');
@@ -451,7 +494,14 @@ export class SignalingHandler {
       rooms: new Set(),
       detachedRooms: new Set(),
       closed: false,
+      isAlive: true,
     };
+    const rawSock = socket as HeartbeatCapableSocket;
+    if (typeof rawSock.on === 'function') {
+      rawSock.on('pong', () => {
+        client.isAlive = true;
+      });
+    }
     connectedClient = client;
     this.#clients.set(clientId, client);
 
@@ -510,6 +560,7 @@ export class SignalingHandler {
     if (client.closed) {
       return;
     }
+    client.isAlive = true;
 
     const byteLength =
       typeof raw === 'string' ? Buffer.byteLength(raw, 'utf8') : raw.byteLength;

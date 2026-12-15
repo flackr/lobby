@@ -99,6 +99,8 @@ async function run() {
     },
     maintenanceIntervalMs:
       parseInt(process.env.MAINTENANCE_INTERVAL_MS, 10) || 60 * 60 * 1000,
+    wsHeartbeatIntervalMs:
+      parseInt(process.env.WS_HEARTBEAT_INTERVAL_MS, 10) || 30_000,
   });
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
   const cleanup = async (options: { cleanup?: boolean; exit?: boolean }) => {

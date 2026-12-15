@@ -56,6 +56,7 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   │   ├── types.ts             # Shared data types (User, Session, Keys, Auth, Friends, Rooms)
 │   │   ├── crypto.ts            # Shared Web Crypto ECDSA P-256 keygen, canonicalization, sign/verify helpers
 │   │   ├── hlc.ts               # ServerTimeSync (RTT-compensated offset) and HybridLogicalClock (HLC)
+│   │   ├── logger.ts            # Configurable verbosity logger (`silent` | `error` | `warn` | `info` | `debug`)
 │   │   ├── protocol.ts          # Versioned WebSocket wire protocol constants & message types (v1)
 │   │   ├── priority_queue.ts    # Binary-heap PriorityQueue<T> (used by MockClock, etc.)
 │   │   └── util.ts              # Shared helper functions

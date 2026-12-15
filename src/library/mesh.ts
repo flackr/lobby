@@ -9,6 +9,7 @@ import type {
   RTCPeerConnectionConstructor,
   RTCPeerConnectionInterface,
 } from '../common/interfaces.ts';
+import { NOOP_LOGGER, type LoggerInterface } from '../common/logger.ts';
 import type { PeerDirectoryEntry } from '../common/protocol.ts';
 import type { SignedEnvelope } from '../common/types.ts';
 
@@ -45,6 +46,7 @@ export interface PeerMeshConfig {
     data: unknown
   ) => void;
   canRelay?: () => boolean;
+  logger?: LoggerInterface;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
 }
@@ -173,6 +175,7 @@ function isStatsTelemetryData(data: unknown): boolean {
 
 export class PeerMesh {
   #config: PeerMeshConfig;
+  #logger: LoggerInterface;
   #directory: Map<string, PeerDirectoryEntry> = new Map();
   #peers: Map<string, PeerConnectionRecord> = new Map();
   #pendingOffers: Map<string, RTCSessionDescriptionInit> = new Map();
@@ -195,6 +198,7 @@ export class PeerMesh {
 
   constructor(config: PeerMeshConfig) {
     this.#config = config;
+    this.#logger = config.logger ?? NOOP_LOGGER;
   }
 
   onMessage(listener: MeshMessageListener): () => void {
@@ -405,8 +409,14 @@ export class PeerMesh {
     }
     const entry = this.#directory.get(clientId);
     if (!entry) {
+      this.#logger.warn('reconnectPeer skipped: peer not in directory', {
+        clientId,
+      });
       return;
     }
+    this.#logger.info('reconnectPeer: initiating fresh WebRTC offer', {
+      clientId,
+    });
     const existing = this.#peers.get(clientId);
     if (existing) {
       this.#saveOutboundQueue(clientId, existing.outboundQueue);
@@ -466,9 +476,17 @@ export class PeerMesh {
         // impolite peer (lower clientId) ignores the incoming offer; otherwise
         // replace any stale/prior PC cleanly so reconnect offers always succeed.
         if (record.offerPending && this.#config.localClientId < fromClientId) {
+          this.#logger.debug('offer glare: impolite side ignoring offer', {
+            fromClientId,
+          });
           return;
         }
         if (record.offerPending || record.everReady || record.pc.remoteDescription) {
+          this.#logger.debug('replacing existing peer connection on incoming offer', {
+            fromClientId,
+            offerPending: record.offerPending,
+            everReady: record.everReady,
+          });
           this.#saveOutboundQueue(fromClientId, record.outboundQueue);
           this.#peers.delete(fromClientId);
           record.closed = true;
@@ -754,18 +772,34 @@ export class PeerMesh {
           ? iceState
           : rawState;
 
+      this.#logger.debug('pc state change', {
+        peerId: entry.clientId,
+        connectionState: rawState,
+        iceConnectionState: iceState,
+        effectiveState: state,
+        everReady: record.everReady,
+        viaRelay: record.viaRelay,
+      });
+
       if (state === 'failed') {
         const canRelay =
           Boolean(this.#config.sendRelay) &&
           (this.#config.canRelay ? this.#config.canRelay() : true);
         if (!record.everReady && canRelay) {
           // Initial direct WebRTC failed (e.g. symmetric NAT) -> fall back to server WebSocket relay.
+          this.#logger.info('direct WebRTC failed; falling back to WS relay', {
+            peerId: entry.clientId,
+          });
           record.viaRelay = true;
           record.verified = true;
           this.#promotePeerReady(record);
           return;
         }
         if (!record.viaRelay) {
+          this.#logger.warn('established direct WebRTC link failed', {
+            peerId: entry.clientId,
+            canRelay,
+          });
           record.ready = false;
           record.closed = true;
           this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
@@ -910,6 +944,10 @@ export class PeerMesh {
         return;
       }
       if (name === 'ordered' || name === 'eventual') {
+        this.#logger.warn('data channel closed unexpectedly', {
+          peerId: record.entry.clientId,
+          channel: name,
+        });
         record.ready = false;
         record.closed = true;
         this.#saveOutboundQueue(record.entry.clientId, record.outboundQueue);
@@ -1047,6 +1085,10 @@ export class PeerMesh {
     record.ready = true;
     record.everReady = true;
     record.offerPending = false;
+    this.#logger.info('peer mesh ready', {
+      peerId: record.entry.clientId,
+      viaRelay: record.viaRelay,
+    });
 
     const outbound = record.outboundQueue.splice(0);
     for (const item of outbound) {
