@@ -453,8 +453,11 @@ export class SharedState {
   #eventsSinceSnapshot: number = 0;
   #opCounter: number = 0;
   #appliedOrderedOps: Set<string> = new Set();
+  #committedOrderedEvents: Map<string, OrderedEventWire> = new Map();
   #appliedEventualOps: Set<string> = new Set();
   #pendingConfirmations: Map<string, PendingOrderedConfirmation> = new Map();
+  #pendingEventualOps: EventualOpWire[] = [];
+  #reconnecting: boolean = false;
   #outboundQueue: Promise<void> = Promise.resolve();
   #broadcasterProposalChain: Promise<void> = Promise.resolve();
   #broadcasterCommitChain: Promise<void> = Promise.resolve();
@@ -734,6 +737,10 @@ export class SharedState {
       );
       if (this.#destroyed) return;
       const wire: EventualOpWire = { kind: 'eventual.op', envelope };
+      if (this.#reconnecting) {
+        this.#pendingEventualOps.push(wire);
+        return;
+      }
       this.#host.mesh.broadcast('eventual', wire);
     });
     this.#outboundQueue = sendTask.catch(() => {});
@@ -766,7 +773,42 @@ export class SharedState {
     this.#eventsSinceSnapshot = 0;
   }
 
-  onBroadcasterChanged(newBroadcasterClientId: string | null): void {
+  /**
+   * Pauses or resumes outbound state dispatch while the room is recovering its
+   * broadcaster connection. While reconnecting, ordered proposals and eventual
+   * mutations are cached locally and flushed once recovery completes.
+   */
+  setReconnecting(reconnecting: boolean): void {
+    if (this.#destroyed) return;
+    this.#reconnecting = reconnecting;
+    if (!reconnecting) {
+      this.#flushPendingEventualOps();
+    }
+  }
+
+  /**
+   * Merges server snapshot/events received during a reconnect rejoin without
+   * clobbering local cached eventual edits.
+   */
+  applyServerHydration(
+    snapshot: RoomEventRecord | null,
+    events: RoomEventRecord[]
+  ): void {
+    if (this.#destroyed) return;
+    this.#hydrateFromServerRecords(snapshot, events, this.#isReady);
+  }
+
+  #flushPendingEventualOps(): void {
+    const queued = this.#pendingEventualOps.splice(0);
+    for (const wire of queued) {
+      this.#host.mesh.broadcast('eventual', wire);
+    }
+  }
+
+  onBroadcasterChanged(
+    newBroadcasterClientId: string | null,
+    options: { resync?: boolean } = {}
+  ): void {
     if (this.#destroyed) return;
 
     this.#syncSnapshotTimer();
@@ -778,12 +820,26 @@ export class SharedState {
     ) {
       this.#markReady();
     } else if (
-      !this.#isReady &&
+      (!this.#isReady || options.resync) &&
       this.#host.persistenceMode === 'p2p_only' &&
-      newBroadcasterClientId
+      newBroadcasterClientId &&
+      newBroadcasterClientId !== this.#host.localClientId
     ) {
       const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
       this.#host.mesh.sendTo(newBroadcasterClientId, 'ordered', req);
+    }
+
+    if (this.#reconnecting) {
+      return;
+    }
+
+    this.#flushPendingEventualOps();
+    if (options.resync) {
+      const syncMsg: CrdtSyncWire = {
+        kind: 'crdt.sync',
+        tree: serializeTreeNode(this.#root),
+      };
+      this.#host.mesh.broadcast('eventual', syncMsg);
     }
 
     for (const pending of this.#pendingConfirmations.values()) {
@@ -824,6 +880,8 @@ export class SharedState {
       pending.reject(new Error('SharedState destroyed'));
     }
     this.#pendingConfirmations.clear();
+    this.#pendingEventualOps = [];
+    this.#committedOrderedEvents.clear();
     this.#listeners.clear();
     this.#markReady();
   }
@@ -1501,6 +1559,10 @@ export class SharedState {
           resolve,
           reject,
         });
+        if (this.#reconnecting) {
+          // Cached in #pendingConfirmations until broadcaster recovery completes.
+          return;
+        }
         const broadcasterId = this.#host.getBroadcasterClientId();
         if (!broadcasterId || broadcasterId === this.#host.localClientId) {
           this.#enqueueBroadcasterProposal(envelope, this.#host.localClientId);
@@ -1543,6 +1605,21 @@ export class SharedState {
     }
 
     if (this.#appliedOrderedOps.has(envelope.payload.opId)) {
+      const prior = this.#committedOrderedEvents.get(envelope.payload.opId);
+      if (prior && proposerClientId !== this.#host.localClientId) {
+        this.#host.mesh.sendTo(proposerClientId, 'ordered', prior);
+        if (
+          this.#host.persistenceMode === 'persisted' &&
+          this.#persistedSeq >= prior.seq
+        ) {
+          const persistedMsg: OrderedPersistedWire = {
+            kind: 'ordered.persisted',
+            epoch: prior.epoch,
+            lastSeq: this.#persistedSeq,
+          };
+          this.#host.mesh.sendTo(proposerClientId, 'ordered', persistedMsg);
+        }
+      }
       return;
     }
 
@@ -1591,6 +1668,13 @@ export class SharedState {
       ...(op.value !== undefined ? { value: cloneValue(op.value) } : {}),
     });
 
+    this.#committedOrderedEvents.set(op.opId, eventWire);
+    if (this.#committedOrderedEvents.size > 500) {
+      const oldest = this.#committedOrderedEvents.keys().next().value;
+      if (oldest !== undefined) {
+        this.#committedOrderedEvents.delete(oldest);
+      }
+    }
     this.#host.mesh.broadcast('ordered', eventWire);
 
     if (this.#host.persistenceMode === 'persisted') {
@@ -1676,7 +1760,8 @@ export class SharedState {
 
   #hydrateFromServerRecords(
     snapshot: RoomEventRecord | null,
-    events: RoomEventRecord[]
+    events: RoomEventRecord[],
+    merge: boolean = false
   ): void {
     if (snapshot && snapshot.event_data) {
       const data = snapshot.event_data as {
@@ -1684,7 +1769,11 @@ export class SharedState {
         state?: SerializedSharedState;
       };
       if (data.state) {
-        this.#applySnapshot(data.state, 'snapshot');
+        if (merge) {
+          this.#mergeSnapshot(data.state, 'snapshot');
+        } else {
+          this.#applySnapshot(data.state, 'snapshot');
+        }
       } else if (typeof data.lastSeq === 'number') {
         this.#lastSeq = Math.max(this.#lastSeq, data.lastSeq);
         this.#persistedSeq = Math.max(this.#persistedSeq, data.lastSeq);
@@ -1766,6 +1855,30 @@ export class SharedState {
       { op: 'snapshot', source, seq: snapshot.lastSeq },
       true
     );
+  }
+
+  #mergeSnapshot(
+    snapshot: SerializedSharedState,
+    source: 'snapshot' | 'remote'
+  ): void {
+    this.#lastSeq = Math.max(this.#lastSeq, snapshot.lastSeq);
+    if (this.#host.persistenceMode === 'persisted') {
+      this.#persistedSeq = Math.max(this.#persistedSeq, snapshot.lastSeq);
+    }
+    if (snapshot.hlcWatermark) {
+      this.#host.hlc.importWatermark(snapshot.hlcWatermark);
+    }
+    if (snapshot.tree) {
+      const changedPaths: string[][] = [];
+      this.#mergeSerializedTree(this.#root, snapshot.tree, [], changedPaths);
+      for (const p of changedPaths) {
+        this.#notifyChange(
+          p,
+          { op: 'snapshot', source, seq: snapshot.lastSeq },
+          false
+        );
+      }
+    }
   }
 
   #mergeSerializedTree(
@@ -2054,8 +2167,12 @@ export class SharedState {
         return;
       }
       case 'sync.snapshot_response': {
-        this.#applySnapshot(msg.snapshot, 'snapshot');
-        this.#markReady();
+        if (this.#isReady) {
+          this.#mergeSnapshot(msg.snapshot, 'snapshot');
+        } else {
+          this.#applySnapshot(msg.snapshot, 'snapshot');
+          this.#markReady();
+        }
         return;
       }
     }

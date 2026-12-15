@@ -733,6 +733,7 @@ export class SignalingHandler {
       this.#rooms.set(room.id, roomState);
     }
 
+    const wasAlreadyInRoom = roomState.peers.has(client.clientId);
     roomState.peers.set(client.clientId, client);
     roomState.reportedPeerCount = Math.max(
       roomState.reportedPeerCount,
@@ -775,16 +776,18 @@ export class SignalingHandler {
       },
     });
 
-    // Notify other active peers in the room.
-    const selfEntry = this.#toPeerDirectoryEntry(client);
-    for (const [peerClientId, peer] of roomState.peers) {
-      if (peerClientId === client.clientId) continue;
-      this.#send<PeerDirectoryEntry>(peer.socket, {
-        v: PROTOCOL_VERSION,
-        type: 'room.peer_joined',
-        roomId: room.id,
-        payload: selfEntry,
-      });
+    // Notify other active peers in the room when a newly joined or returning peer arrives.
+    if (!wasAlreadyInRoom) {
+      const selfEntry = this.#toPeerDirectoryEntry(client);
+      for (const [peerClientId, peer] of roomState.peers) {
+        if (peerClientId === client.clientId) continue;
+        this.#send<PeerDirectoryEntry>(peer.socket, {
+          v: PROTOCOL_VERSION,
+          type: 'room.peer_joined',
+          roomId: room.id,
+          payload: selfEntry,
+        });
+      }
     }
     this.#broadcastStatsUpdate();
   }

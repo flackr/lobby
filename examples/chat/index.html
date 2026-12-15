@@ -129,6 +129,26 @@
         background: var(--danger);
         color: #fff;
       }
+      .badge.reconnecting {
+        background: #d97706;
+        color: #fff;
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+      }
+      .reconnect-spinner {
+        width: 10px;
+        height: 10px;
+        border: 2px solid rgba(255, 255, 255, 0.4);
+        border-top-color: #fff;
+        border-radius: 50%;
+        animation: lobby-spin 0.8s linear infinite;
+      }
+      @keyframes lobby-spin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
       .room-list,
       .participant-list {
         list-style: none;
@@ -319,6 +339,10 @@
               </button>
               <span id="chat-room-mode" class="badge"></span>
               <span id="chat-role-badge" class="badge"></span>
+              <span id="reconnecting-badge" class="badge reconnecting hidden">
+                <span class="reconnect-spinner"></span>
+                <span id="reconnecting-text">Reconnecting...</span>
+              </span>
             </div>
           </div>
           <div class="row">

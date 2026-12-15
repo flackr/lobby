@@ -215,6 +215,28 @@ function updateRoleBadge() {
       : `Peer (epoch ${activeRoom.epoch})`;
 }
 
+function updateConnectionBadge(event) {
+  const badge = document.getElementById('reconnecting-badge');
+  const text = document.getElementById('reconnecting-text');
+  if (!badge || !text) return;
+  const status = event?.status ?? activeRoom?.connectionStatus ?? 'connected';
+  if (status === 'reconnecting') {
+    const attemptSuffix =
+      event && event.attempt > 1 ? ` (attempt ${event.attempt})` : '';
+    text.textContent = `Reconnecting${attemptSuffix}...`;
+    badge.classList.remove('hidden');
+    badge.classList.remove('voice-failed');
+    badge.classList.add('reconnecting');
+  } else if (status === 'disconnected' && activeRoom) {
+    text.textContent = 'Disconnected';
+    badge.classList.remove('hidden');
+    badge.classList.remove('reconnecting');
+    badge.classList.add('voice-failed');
+  } else {
+    badge.classList.add('hidden');
+  }
+}
+
 function renderVoiceControls() {
   const voice = activeRoom?.voice;
   const connected = Boolean(voice?.connected);
@@ -573,6 +595,7 @@ async function enterRoom(joinOptions) {
       }),
       activeState.presence.on((node) => renderTyping(node.get() || {})),
       activeRoom.onBroadcasterChange(updateRoleBadge),
+      activeRoom.onConnectionChange(updateConnectionBadge),
       activeRoom.mesh.onPeerLeft((leftClientId) => {
         void activeState?.transient.presence.at(leftClientId).delete();
       }),
@@ -608,6 +631,7 @@ async function enterRoom(joinOptions) {
     document.getElementById('chat-room-mode').textContent =
       activeRoom.room.persistence_mode;
     updateRoleBadge();
+    updateConnectionBadge({ status: activeRoom.connectionStatus, attempt: 0 });
 
     // Encode the room code in the URL so the address bar (or Copy Invite Link) can be shared directly.
     setRoomCodeInUrl(activeRoom.room.code || null);

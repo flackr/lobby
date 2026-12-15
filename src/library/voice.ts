@@ -144,6 +144,7 @@ export interface VoiceEventMap {
   level: (level: number, speaking: boolean) => void;
   participants: (participants: VoicePeerState[]) => void;
   peertrack: (clientId: string, stream: MediaStreamLike) => void;
+  peerconnectionlost: (clientId: string, state: VoiceConnectionState) => void;
 }
 
 interface RemoteAudioPipeline {
@@ -168,6 +169,7 @@ interface RemotePeerVoiceRecord {
   pc: RTCPeerConnectionInterface | null;
   pendingIce: RTCIceCandidateInit[];
   connected: boolean;
+  offerPending: boolean;
   connectionState: VoiceConnectionState;
   pipeline: RemoteAudioPipeline | null;
 }
@@ -345,6 +347,7 @@ export class VoiceChat {
     level: new Set(),
     participants: new Set(),
     peertrack: new Set(),
+    peerconnectionlost: new Set(),
   };
 
   constructor(config: VoiceChatConfig) {
@@ -630,6 +633,7 @@ export class VoiceChat {
     this.#listeners.level.clear();
     this.#listeners.participants.clear();
     this.#listeners.peertrack.clear();
+    this.#listeners.peerconnectionlost.clear();
   }
 
   setMuted(muted: boolean): void {
@@ -777,6 +781,27 @@ export class VoiceChat {
       (a.alias || a.clientId).localeCompare(b.alias || b.clientId)
     );
     return list;
+  }
+
+  /**
+   * Re-establishes the voice WebRTC peer connection to `clientId` (e.g. after
+   * a dropped/failed ICE connection or broadcaster recovery).
+   */
+  reconnectPeer(clientId: string): void {
+    if (
+      !this.#connected ||
+      this.#destroyed ||
+      clientId === this.#config.localClientId
+    ) {
+      return;
+    }
+    const rec = this.#peers.get(clientId);
+    if (!rec || !rec.voiceJoined) {
+      return;
+    }
+    this.#closePeerConnection(rec);
+    void this.#initiateVoiceOffer(rec);
+    this.#emitParticipants();
   }
 
   /**
@@ -956,6 +981,7 @@ export class VoiceChat {
         pc: null,
         pendingIce: [],
         connected: false,
+        offerPending: false,
         connectionState: 'idle',
         pipeline: null,
       };
@@ -1006,6 +1032,9 @@ export class VoiceChat {
           return;
         }
         rec.voiceJoined = true;
+        if (rec.offerPending && this.#config.localClientId < fromClientId) {
+          return;
+        }
         await this.#acceptVoiceOffer(rec, msg.sdp);
         return;
       }
@@ -1013,6 +1042,7 @@ export class VoiceChat {
         if (!this.#connected || !rec.pc) {
           return;
         }
+        rec.offerPending = false;
         await rec.pc.setRemoteDescription(msg.sdp);
         await this.#flushPendingIce(rec);
         return;
@@ -1094,10 +1124,7 @@ export class VoiceChat {
       const state = pc.connectionState;
       const iceState = pc.iceConnectionState;
       let nextState: VoiceConnectionState = state;
-      if (
-        (state === 'new' || state === 'connecting') &&
-        (iceState === 'failed' || iceState === 'disconnected')
-      ) {
+      if (iceState === 'failed' || iceState === 'disconnected') {
         nextState = iceState;
       } else if (
         (state === 'new' || state === 'connecting') &&
@@ -1106,13 +1133,25 @@ export class VoiceChat {
         nextState = 'connected';
       }
       const nextConnected = nextState === 'connected';
+      const prevState = rec.connectionState;
       if (
-        rec.connectionState !== nextState ||
+        prevState !== nextState ||
         rec.connected !== nextConnected
       ) {
         rec.connectionState = nextState;
         rec.connected = nextConnected;
         this.#emitParticipants();
+        if (
+          this.#connected &&
+          rec.voiceJoined &&
+          (nextState === 'failed' ||
+            nextState === 'disconnected' ||
+            nextState === 'closed')
+        ) {
+          for (const listener of this.#listeners.peerconnectionlost) {
+            listener(rec.clientId, nextState);
+          }
+        }
       }
     };
 
@@ -1146,9 +1185,11 @@ export class VoiceChat {
 
   async #initiateVoiceOffer(rec: RemotePeerVoiceRecord): Promise<void> {
     const pc = this.#createVoicePeerConnection(rec);
+    rec.offerPending = true;
     const offer = await pc.createOffer();
     if (rec.pc !== pc || !this.#connected) return;
     await pc.setLocalDescription(offer);
+    if (rec.pc !== pc || !this.#connected) return;
     this.#sendVoiceMessage(rec.clientId, {
       __lobbyVoice: 'offer',
       sdp: offer,
@@ -1249,6 +1290,7 @@ export class VoiceChat {
     this.#teardownRemotePipeline(rec);
     rec.pendingIce = [];
     rec.connected = false;
+    rec.offerPending = false;
     rec.connectionState = 'idle';
     if (rec.pc) {
       const pc = rec.pc;

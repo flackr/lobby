@@ -268,6 +268,75 @@ describe('mock environment', () => {
       pc.close();
       expect(pc.iceConnectionState).toBe('closed');
     });
+
+    test('dropWebRTC transitions active data or media peer connections to failed', async () => {
+      const world = new MockEnvironment();
+      const clientA = world.createClient({ latency: 10 });
+      const clientB = world.createClient({ latency: 10 });
+
+      const connectPair = async (withDataChannel: boolean) => {
+        const pcA = new clientA.RTCPeerConnection();
+        const pcB = new clientB.RTCPeerConnection();
+        if (withDataChannel) {
+          pcA.createDataChannel('ch');
+        }
+        const gather = (pc: RTCPeerConnectionInterface) =>
+          new Promise<RTCIceCandidateInit[]>((resolve) => {
+            const list: RTCIceCandidateInit[] = [];
+            const fn = (ev: RTCPeerConnectionIceEvent) => {
+              if (ev.candidate) list.push(ev.candidate);
+              else {
+                pc.removeEventListener('icecandidate', fn);
+                resolve(list);
+              }
+            };
+            pc.addEventListener('icecandidate', fn);
+          });
+        const aIce = gather(pcA);
+        const bIce = gather(pcB);
+        const connected = new Promise<void>((resolve) => {
+          const check = () => {
+            if (
+              pcA.connectionState === 'connected' &&
+              pcB.connectionState === 'connected'
+            ) {
+              resolve();
+            }
+          };
+          pcA.addEventListener('connectionstatechange', check);
+          pcB.addEventListener('connectionstatechange', check);
+        });
+        const offer = await pcA.createOffer();
+        await pcA.setLocalDescription(offer);
+        await pcB.setRemoteDescription(offer);
+        const answer = await pcB.createAnswer();
+        await pcB.setLocalDescription(answer);
+        await pcA.setRemoteDescription(answer);
+        for (const c of await aIce) await pcB.addIceCandidate(c);
+        for (const c of await bIce) await pcA.addIceCandidate(c);
+        await connected;
+        return { pcA, pcB };
+      };
+
+      const dataPair = await connectPair(true);
+      const mediaPair = await connectPair(false);
+
+      // Dropping only 'media' leaves 'data' connected and fails 'media' on both ends.
+      const mediaBFailed = new Promise<void>((resolve) => {
+        mediaPair.pcB.addEventListener('connectionstatechange', () => {
+          if (mediaPair.pcB.connectionState === 'failed') resolve();
+        });
+      });
+      expect(world.dropWebRTC(clientA, clientB, 'failed', 'media')).toBe(1);
+      expect(mediaPair.pcA.connectionState).toBe('failed');
+      expect(dataPair.pcA.connectionState).toBe('connected');
+      await mediaBFailed;
+      expect(mediaPair.pcB.connectionState).toBe('failed');
+      expect(dataPair.pcB.connectionState).toBe('connected');
+
+      dataPair.pcA.close();
+      dataPair.pcB.close();
+    });
   });
   describe('server', () => {
     test('Can simulate a fetch from a server with latency', async () => {

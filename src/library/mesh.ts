@@ -44,6 +44,7 @@ export interface PeerMeshConfig {
     channel: MeshChannelName,
     data: unknown
   ) => void;
+  canRelay?: () => boolean;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
 }
@@ -87,6 +88,8 @@ interface PeerConnectionRecord {
   verified: boolean;
   viaRelay: boolean;
   ready: boolean;
+  everReady: boolean;
+  offerPending: boolean;
   closed: boolean;
   outboundQueue: { channel: MeshChannelName; data: unknown }[];
   inboundBuffer: { channel: MeshChannelName; data: unknown }[];
@@ -174,6 +177,10 @@ export class PeerMesh {
   #peers: Map<string, PeerConnectionRecord> = new Map();
   #pendingOffers: Map<string, RTCSessionDescriptionInit> = new Map();
   #pendingEarlyIce: Map<string, RTCIceCandidateInit[]> = new Map();
+  #savedOutboundQueues: Map<
+    string,
+    { channel: MeshChannelName; data: unknown }[]
+  > = new Map();
   #messageListeners: Set<MeshMessageListener> = new Set();
   #peerReadyListeners: Set<MeshPeerListener> = new Set();
   #peerLeftListeners: Set<MeshPeerLeftListener> = new Set();
@@ -371,6 +378,7 @@ export class PeerMesh {
     this.#directory.delete(clientId);
     this.#pendingOffers.delete(clientId);
     this.#pendingEarlyIce.delete(clientId);
+    this.#savedOutboundQueues.delete(clientId);
     const record = this.#peers.get(clientId);
     if (record) {
       this.#peers.delete(clientId);
@@ -385,6 +393,41 @@ export class PeerMesh {
     if (!this.#closed && this.#isPartialMeshMode()) {
       this.#reconcileConnections();
     }
+  }
+
+  /**
+   * Tears down any existing WebRTC connection to `clientId` and initiates a fresh
+   * offer/answer + Web Crypto auth handshake while preserving queued outbound messages.
+   */
+  reconnectPeer(clientId: string): void {
+    if (this.#closed || clientId === this.#config.localClientId) {
+      return;
+    }
+    const entry = this.#directory.get(clientId);
+    if (!entry) {
+      return;
+    }
+    const existing = this.#peers.get(clientId);
+    if (existing) {
+      this.#saveOutboundQueue(clientId, existing.outboundQueue);
+      this.#peers.delete(clientId);
+      if (!existing.closed) {
+        existing.closed = true;
+        existing.pc.close();
+      }
+    }
+    const record = this.#createPeerRecord(entry);
+    void this.#initiateOffer(record);
+  }
+
+  #saveOutboundQueue(
+    clientId: string,
+    items: { channel: MeshChannelName; data: unknown }[]
+  ): void {
+    if (items.length === 0) return;
+    const existing = this.#savedOutboundQueues.get(clientId) || [];
+    existing.push(...items);
+    this.#savedOutboundQueues.set(clientId, existing);
   }
 
   async handleSignal(
@@ -409,6 +452,36 @@ export class PeerMesh {
       return;
     }
     let record = this.#peers.get(fromClientId);
+    if (type === 'signal.offer') {
+      const entry = this.#directory.get(fromClientId);
+      if (!entry) {
+        this.#pendingOffers.set(
+          fromClientId,
+          data as RTCSessionDescriptionInit
+        );
+        return;
+      }
+      if (record && !record.closed) {
+        // Glare resolution: if both sides sent offers simultaneously, the
+        // impolite peer (lower clientId) ignores the incoming offer; otherwise
+        // replace any stale/prior PC cleanly so reconnect offers always succeed.
+        if (record.offerPending && this.#config.localClientId < fromClientId) {
+          return;
+        }
+        if (record.offerPending || record.everReady || record.pc.remoteDescription) {
+          this.#saveOutboundQueue(fromClientId, record.outboundQueue);
+          this.#peers.delete(fromClientId);
+          record.closed = true;
+          record.pc.close();
+          record = this.#createPeerRecord(entry);
+        }
+      } else if (!record) {
+        record = this.#createPeerRecord(entry);
+      }
+      await this.#acceptOffer(record, data as RTCSessionDescriptionInit);
+      return;
+    }
+
     if (!record) {
       const entry = this.#directory.get(fromClientId);
       if (!entry) return;
@@ -418,12 +491,8 @@ export class PeerMesh {
       return;
     }
 
-    if (type === 'signal.offer') {
-      await this.#acceptOffer(record, data as RTCSessionDescriptionInit);
-      return;
-    }
-
     if (type === 'signal.answer') {
+      record.offerPending = false;
       await record.pc.setRemoteDescription(data as RTCSessionDescriptionInit);
       await this.#flushPendingIce(record);
       return;
@@ -533,6 +602,16 @@ export class PeerMesh {
       this.#sendDirect(direct, channel, message);
       return;
     }
+    // If target is a direct neighbor currently disconnected/reconnecting, queue non-transient messages.
+    if (
+      this.#directory.has(targetClientId) &&
+      this.#getDesiredNeighbors().has(targetClientId)
+    ) {
+      if (channel !== 'transient') {
+        this.#saveOutboundQueue(targetClientId, [{ channel, data: message }]);
+      }
+      return;
+    }
     // Partial mesh multi-hop routing to a non-adjacent peer.
     if (this.#directory.has(targetClientId) && this.#peers.size > 0) {
       const envelope = this.#nextForwardEnvelope(message, targetClientId);
@@ -575,6 +654,7 @@ export class PeerMesh {
     }
     this.#peers.clear();
     this.#directory.clear();
+    this.#savedOutboundQueues.clear();
     this.#messageListeners.clear();
     this.#peerReadyListeners.clear();
     this.#peerLeftListeners.clear();
@@ -633,6 +713,8 @@ export class PeerMesh {
       this.#config.rtcConfiguration
     );
     const nonceBytes = this.#config.crypto.getRandomValues(new Uint8Array(16));
+    const savedQueue = this.#savedOutboundQueues.get(entry.clientId) || [];
+    this.#savedOutboundQueues.delete(entry.clientId);
     const record: PeerConnectionRecord = {
       entry,
       pc,
@@ -643,8 +725,10 @@ export class PeerMesh {
       verified: false,
       viaRelay: false,
       ready: false,
+      everReady: false,
+      offerPending: false,
       closed: false,
-      outboundQueue: [],
+      outboundQueue: savedQueue,
       inboundBuffer: [],
     };
     this.#peers.set(entry.clientId, record);
@@ -659,19 +743,57 @@ export class PeerMesh {
       }
     });
 
-    pc.addEventListener('connectionstatechange', () => {
+    const handleConnectionState = () => {
       if (record.closed || this.#closed) {
         return;
       }
-      if (pc.connectionState === 'failed' && this.#config.sendRelay) {
-        // Direct WebRTC failed (e.g. symmetric NAT) -> fall back to server WebSocket relay.
-        record.viaRelay = true;
-        record.verified = true;
-        this.#promotePeerReady(record);
+      const rawState = pc.connectionState;
+      const iceState = pc.iceConnectionState;
+      const state =
+        iceState === 'failed' || iceState === 'disconnected'
+          ? iceState
+          : rawState;
+
+      if (state === 'failed') {
+        const canRelay =
+          Boolean(this.#config.sendRelay) &&
+          (this.#config.canRelay ? this.#config.canRelay() : true);
+        if (!record.everReady && canRelay) {
+          // Initial direct WebRTC failed (e.g. symmetric NAT) -> fall back to server WebSocket relay.
+          record.viaRelay = true;
+          record.verified = true;
+          this.#promotePeerReady(record);
+          return;
+        }
+        if (!record.viaRelay) {
+          record.ready = false;
+          record.closed = true;
+          this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
+          this.#peers.delete(entry.clientId);
+          pc.close();
+          for (const listener of this.#peerDisconnectedListeners) {
+            listener(entry.clientId);
+          }
+        }
         return;
       }
-      if (pc.connectionState === 'closed' && !record.viaRelay) {
+
+      if (state === 'disconnected' && record.everReady && !record.viaRelay) {
+        record.ready = false;
         record.closed = true;
+        this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
+        this.#peers.delete(entry.clientId);
+        pc.close();
+        for (const listener of this.#peerDisconnectedListeners) {
+          listener(entry.clientId);
+        }
+        return;
+      }
+
+      if (state === 'closed' && !record.viaRelay) {
+        record.ready = false;
+        record.closed = true;
+        this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
         this.#peers.delete(entry.clientId);
         // Do not delete from #directory here: in partial-mesh mode, a non-neighbor
         // link may be pruned while the peer remains in the room.
@@ -682,7 +804,10 @@ export class PeerMesh {
           listener(entry.clientId);
         }
       }
-    });
+    };
+
+    pc.addEventListener('connectionstatechange', handleConnectionState);
+    pc.addEventListener('iceconnectionstatechange', handleConnectionState);
 
     pc.addEventListener('datachannel', (event) => {
       const channel = event.channel as unknown as RTCDataChannelInterface;
@@ -700,12 +825,15 @@ export class PeerMesh {
   }
 
   async #initiateOffer(record: PeerConnectionRecord): Promise<void> {
+    record.offerPending = true;
     for (const def of MESH_CHANNELS) {
       const channel = record.pc.createDataChannel(def.name, def.init);
       this.#attachChannel(record, def.name, channel);
     }
     const offer = await record.pc.createOffer();
+    if (record.closed) return;
     await record.pc.setLocalDescription(offer);
+    if (record.closed) return;
     this.#config.sendSignal('signal.offer', record.entry.clientId, offer);
   }
 
@@ -775,6 +903,22 @@ export class PeerMesh {
       }
 
       this.#deliverOrForward(record.entry.clientId, name, parsed);
+    });
+
+    channel.addEventListener('close', () => {
+      if (record.closed || this.#closed || record.viaRelay || !record.everReady) {
+        return;
+      }
+      if (name === 'ordered' || name === 'eventual') {
+        record.ready = false;
+        record.closed = true;
+        this.#saveOutboundQueue(record.entry.clientId, record.outboundQueue);
+        this.#peers.delete(record.entry.clientId);
+        record.pc.close();
+        for (const listener of this.#peerDisconnectedListeners) {
+          listener(record.entry.clientId);
+        }
+      }
     });
 
     if (channel.readyState === 'open') {
@@ -901,6 +1045,8 @@ export class PeerMesh {
       return;
     }
     record.ready = true;
+    record.everReady = true;
+    record.offerPending = false;
 
     const outbound = record.outboundQueue.splice(0);
     for (const item of outbound) {

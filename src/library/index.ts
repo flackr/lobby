@@ -117,6 +117,25 @@ export type {
   VoiceEventMap,
 };
 
+export type RoomConnectionStatus =
+  | 'connected'
+  | 'reconnecting'
+  | 'disconnected';
+
+export type RoomReconnectReason =
+  | 'broadcaster-mesh-lost'
+  | 'broadcaster-voice-lost'
+  | 'server-ws-lost'
+  | 'broadcaster-changed';
+
+export interface RoomConnectionEvent {
+  status: RoomConnectionStatus;
+  reason?: RoomReconnectReason;
+  broadcasterClientId: string | null;
+  epoch: number;
+  attempt: number;
+}
+
 export interface LobbyClientConfig {
   serverUrl: string;
   fetch?: typeof fetch;
@@ -135,6 +154,8 @@ export interface LobbyClientConfig {
   statsReportIntervalMs?: number;
   autoStatsReporting?: boolean;
   broadcasterOnlyWs?: boolean;
+  reconnectBaseDelayMs?: number;
+  maxReconnectAttempts?: number;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
   persistSession?: boolean;
@@ -241,6 +262,12 @@ export class LobbyRoom {
   #pendingP2pBytes: number = 0;
   #detached: boolean = false;
   #reconnecting: boolean = false;
+  #connectionStatus: RoomConnectionStatus = 'connected';
+  #reconnectBaseDelayMs: number;
+  #maxReconnectAttempts: number;
+  #reconnectTimerId: number | null = null;
+  #cancelReconnectDelay: (() => void) | null = null;
+  #pendingRecoveryReason: RoomReconnectReason | null = null;
 
   #reqCounter: number = 0;
   #pendingRequests: Map<
@@ -251,6 +278,7 @@ export class LobbyRoom {
   #broadcasterListeners: Set<
     (broadcasterClientId: string | null, epoch: number) => void
   > = new Set();
+  #connectionListeners: Set<(event: RoomConnectionEvent) => void> = new Set();
   #left: boolean = false;
 
   constructor(params: {
@@ -277,6 +305,8 @@ export class LobbyRoom {
     statsReportIntervalMs: number;
     autoStatsReporting: boolean;
     broadcasterOnlyWs: boolean;
+    reconnectBaseDelayMs: number;
+    maxReconnectAttempts: number;
     partialMeshThreshold?: number;
     partialMeshDegree?: number;
     getUserMedia?: (constraints: {
@@ -303,6 +333,8 @@ export class LobbyRoom {
     this.#broadcasterClientId = params.joined.broadcasterClientId;
     this.#epoch = params.joined.epoch;
     this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
+    this.#reconnectBaseDelayMs = params.reconnectBaseDelayMs;
+    this.#maxReconnectAttempts = params.maxReconnectAttempts;
     this.#statsReportIntervalMs = params.statsReportIntervalMs;
     this.#autoStatsReporting = params.autoStatsReporting;
 
@@ -348,6 +380,7 @@ export class LobbyRoom {
           payload: { targetClientId, channel, data },
         });
       },
+      canRelay: () => Boolean(this.#ws && this.#ws.readyState === 1),
     });
 
     this.#voice = new VoiceChat({
@@ -392,10 +425,20 @@ export class LobbyRoom {
     this.#mesh.onPeerDisconnected((disconnectedClientId) => {
       if (
         !this.#left &&
-        this.#detached &&
-        disconnectedClientId === this.#broadcasterClientId
+        disconnectedClientId === this.#broadcasterClientId &&
+        this.#broadcasterClientId !== this.#clientId
       ) {
-        void this.#reconnectForFailover();
+        void this.#recoverBroadcasterConnection('broadcaster-mesh-lost');
+      }
+    });
+
+    this.#voice.on('peerconnectionlost', (lostClientId) => {
+      if (
+        !this.#left &&
+        lostClientId === this.#broadcasterClientId &&
+        this.#broadcasterClientId !== this.#clientId
+      ) {
+        void this.#recoverBroadcasterConnection('broadcaster-voice-lost');
       }
     });
 
@@ -447,7 +490,20 @@ export class LobbyRoom {
 
   #attachWsListeners(ws: WebSocketInterface): void {
     ws.addEventListener('message', (event) => {
+      if (this.#ws !== ws) return;
       this.#handleWsMessage(event.data as string);
+    });
+    ws.addEventListener('close', () => {
+      if (this.#ws !== ws) return;
+      this.#ws = null;
+      for (const pending of this.#pendingRequests.values()) {
+        pending.reject(new Error('Server WebSocket disconnected'));
+      }
+      this.#pendingRequests.clear();
+      if (this.#left || this.#detached) {
+        return;
+      }
+      void this.#recoverBroadcasterConnection('server-ws-lost');
     });
   }
 
@@ -473,6 +529,14 @@ export class LobbyRoom {
 
   get isServerWsConnected(): boolean {
     return Boolean(this.#ws && this.#ws.readyState === 1);
+  }
+
+  get connectionStatus(): RoomConnectionStatus {
+    return this.#connectionStatus;
+  }
+
+  get isReconnecting(): boolean {
+    return this.#connectionStatus === 'reconnecting';
   }
 
   get epoch(): number {
@@ -520,6 +584,39 @@ export class LobbyRoom {
   }
 
   /**
+   * Subscribes to room connection status changes (`'connected'`, `'reconnecting'`,
+   * `'disconnected'`), enabling game UIs to display a reconnecting indicator while
+   * broadcaster recovery is in progress and local changes are cached.
+   */
+  onConnectionChange(
+    listener: (event: RoomConnectionEvent) => void
+  ): () => void {
+    this.#connectionListeners.add(listener);
+    return () => this.#connectionListeners.delete(listener);
+  }
+
+  #setConnectionStatus(
+    status: RoomConnectionStatus,
+    reason?: RoomReconnectReason,
+    attempt: number = 0
+  ): void {
+    if (this.#connectionStatus === status && status !== 'reconnecting') {
+      return;
+    }
+    this.#connectionStatus = status;
+    const event: RoomConnectionEvent = {
+      status,
+      ...(reason ? { reason } : {}),
+      broadcasterClientId: this.#broadcasterClientId,
+      epoch: this.#epoch,
+      attempt,
+    };
+    for (const listener of this.#connectionListeners) {
+      listener(event);
+    }
+  }
+
+  /**
    * Detaches this non-broadcaster peer's WebSocket connection to the lobby server
    * while remaining active in the peer-to-peer WebRTC mesh. Automatically reconnects
    * if the current broadcaster disconnects.
@@ -543,90 +640,287 @@ export class LobbyRoom {
     }
   }
 
-  async #reconnectForFailover(): Promise<void> {
-    if (this.#left || this.#reconnecting || !this.#detached) {
-      return;
-    }
-    this.#reconnecting = true;
-    try {
-      const wsUrl = `${this.#wsBaseUrl}/ws?v=${PROTOCOL_VERSION}&token=${encodeURIComponent(this.#token)}&clientId=${encodeURIComponent(this.#clientId)}`;
-      const ws = new this.#WebSocketCtor(wsUrl);
+  async #openServerWs(): Promise<WebSocketInterface> {
+    const wsUrl = `${this.#wsBaseUrl}/ws?v=${PROTOCOL_VERSION}&token=${encodeURIComponent(this.#token)}&clientId=${encodeURIComponent(this.#clientId)}`;
+    const ws = new this.#WebSocketCtor(wsUrl);
 
-      await new Promise<WelcomePayload>((resolve, reject) => {
-        const onMessage = (event: MessageEvent) => {
-          const msg = JSON.parse(event.data as string) as WireMessage;
-          if (msg.type === 'welcome') {
-            ws.removeEventListener('message', onMessage);
-            ws.removeEventListener('close', onClose);
-            resolve(msg.payload as WelcomePayload);
-          }
-        };
-        const onClose = (event: { code?: number; reason?: string }) => {
-          ws.removeEventListener('message', onMessage);
-          reject(
-            new Error(
-              `Reconnect failed (code=${event.code}, reason=${event.reason})`
-            )
-          );
-        };
-        ws.addEventListener('message', onMessage);
-        ws.addEventListener('close', onClose, { once: true });
-      });
-
-      const joined = await new Promise<RoomJoinedPayload>((resolve, reject) => {
-        const onMessage = (event: MessageEvent) => {
-          const msg = JSON.parse(event.data as string) as WireMessage;
-          if (msg.id !== 'failover-join') return;
+    await new Promise<WelcomePayload>((resolve, reject) => {
+      const onMessage = (event: MessageEvent) => {
+        const msg = JSON.parse(event.data as string) as WireMessage;
+        if (msg.type === 'welcome') {
           ws.removeEventListener('message', onMessage);
           ws.removeEventListener('close', onClose);
-          if (msg.type === 'error') {
-            const err = msg.payload as ErrorPayload;
-            reject(
-              new Error(`Failover rejoin failed (${err.code}): ${err.message}`)
-            );
-            return;
+          resolve(msg.payload as WelcomePayload);
+        }
+      };
+      const onClose = (event: { code?: number; reason?: string }) => {
+        ws.removeEventListener('message', onMessage);
+        reject(
+          new Error(
+            `Reconnect failed (code=${event.code}, reason=${event.reason})`
+          )
+        );
+      };
+      ws.addEventListener('message', onMessage);
+      ws.addEventListener('close', onClose, { once: true });
+    });
+
+    if (this.#left) {
+      ws.close(1000, 'Left room');
+      throw new Error('Left room');
+    }
+
+    this.#ws = ws;
+    this.#detached = false;
+    this.#attachWsListeners(ws);
+    return ws;
+  }
+
+  async #waitForPeerMeshRecovery(targetClientId: string): Promise<boolean> {
+    if (this.#mesh.isPeerReady(targetClientId)) {
+      return true;
+    }
+    if (this.#left) {
+      return false;
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        unsubReady();
+        unsubDisc();
+        unsubLeft();
+        resolve(ok);
+      };
+      const unsubReady = this.#mesh.onPeerReady((entry) => {
+        if (entry.clientId === targetClientId) {
+          finish(true);
+        }
+      });
+      const unsubDisc = this.#mesh.onPeerDisconnected((id) => {
+        if (id === targetClientId) {
+          finish(false);
+        }
+      });
+      const unsubLeft = this.#mesh.onPeerLeft((id) => {
+        if (id === targetClientId) {
+          finish(false);
+        }
+      });
+      if (this.#mesh.isPeerReady(targetClientId)) {
+        finish(true);
+      }
+    });
+  }
+
+  async #waitForPeerVoiceRecovery(targetClientId: string): Promise<boolean> {
+    if (!this.#voice.connected || this.#left) {
+      return true;
+    }
+    const current = this.#voice.getPeerAudioState(targetClientId);
+    if (!current.voiceJoined || current.connected) {
+      return true;
+    }
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        unsubParticipants();
+        unsubState();
+        unsubLost();
+        resolve(ok);
+      };
+      const check = () => {
+        if (this.#left || !this.#voice.connected) {
+          finish(true);
+          return;
+        }
+        const st = this.#voice.getPeerAudioState(targetClientId);
+        if (!st.voiceJoined || st.connected) {
+          finish(true);
+        } else if (st.connectionState === 'failed') {
+          finish(false);
+        }
+      };
+      const unsubParticipants = this.#voice.on('participants', check);
+      const unsubState = this.#voice.on('statechange', check);
+      const unsubLost = this.#voice.on('peerconnectionlost', (id) => {
+        if (id === targetClientId) {
+          finish(false);
+        }
+      });
+      check();
+    });
+  }
+
+  #waitDelay(ms: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        if (this.#reconnectTimerId !== null) {
+          this.#clock.clearTimeout(this.#reconnectTimerId);
+          this.#reconnectTimerId = null;
+        }
+        this.#cancelReconnectDelay = null;
+        resolve();
+      };
+      this.#cancelReconnectDelay = done;
+      this.#reconnectTimerId = this.#clock.setTimeout(done, ms);
+    });
+  }
+
+  async #recoverBroadcasterConnection(
+    reason: RoomReconnectReason
+  ): Promise<void> {
+    if (this.#left) {
+      return;
+    }
+    if (this.#reconnecting) {
+      this.#pendingRecoveryReason = reason;
+      return;
+    }
+
+    this.#reconnecting = true;
+    this.#pendingRecoveryReason = null;
+    this.#state.setReconnecting(true);
+    let currentReason: RoomReconnectReason = reason;
+
+    try {
+      for (let attempt = 1; attempt <= this.#maxReconnectAttempts; attempt++) {
+        if (this.#left) {
+          return;
+        }
+        this.#setConnectionStatus('reconnecting', currentReason, attempt);
+
+        try {
+          if (!this.#ws || this.#ws.readyState !== 1) {
+            await this.#openServerWs();
           }
-          resolve(msg.payload as RoomJoinedPayload);
-        };
-        const onClose = () => {
-          ws.removeEventListener('message', onMessage);
-          reject(new Error('WebSocket closed during failover rejoin'));
-        };
-        ws.addEventListener('message', onMessage);
-        ws.addEventListener('close', onClose, { once: true });
-        ws.send(
-          JSON.stringify({
+
+          const reply = await this.#sendWsRequest({
             v: PROTOCOL_VERSION,
             type: 'room.join',
-            id: 'failover-join',
             roomId: this.#room.id,
             payload: this.#roomCode ? { code: this.#roomCode } : {},
-          })
+          });
+          if (this.#left) {
+            return;
+          }
+
+          const joined = reply.payload as RoomJoinedPayload;
+          const prevBroadcaster = this.#broadcasterClientId;
+          const prevEpoch = this.#epoch;
+
+          this.#broadcasterClientId = joined.broadcasterClientId;
+          this.#epoch = joined.epoch;
+
+          // Ensure all active server peers are in the mesh directory.
+          for (const peer of joined.peers) {
+            this.#mesh.addPeer(peer);
+          }
+
+          if (this.#room.persistence_mode === 'persisted') {
+            this.#state.applyServerHydration(joined.snapshot, joined.events);
+          }
+
+          const targetBroadcaster = this.#broadcasterClientId;
+          let recovered = true;
+
+          if (targetBroadcaster && targetBroadcaster !== this.#clientId) {
+            // Either a new broadcaster was elected or we lost our link to the previous one.
+            if (!this.#mesh.isPeerReady(targetBroadcaster)) {
+              this.#mesh.reconnectPeer(targetBroadcaster);
+              recovered = await this.#waitForPeerMeshRecovery(targetBroadcaster);
+            }
+
+            if (recovered && !this.#left && this.#voice.connected) {
+              const voicePeer =
+                this.#voice.getPeerAudioState(targetBroadcaster);
+              if (voicePeer.voiceJoined && !voicePeer.connected) {
+                this.#voice.reconnectPeer(targetBroadcaster);
+                const voiceOk =
+                  await this.#waitForPeerVoiceRecovery(targetBroadcaster);
+                if (!voiceOk && attempt < this.#maxReconnectAttempts) {
+                  recovered = false;
+                }
+              }
+            }
+          } else if (!targetBroadcaster) {
+            recovered = false;
+          }
+
+          if (this.#left) {
+            return;
+          }
+
+          if (recovered) {
+            this.#state.setReconnecting(false);
+            this.#state.onBroadcasterChanged(this.#broadcasterClientId, {
+              resync: true,
+            });
+            if (
+              prevBroadcaster !== this.#broadcasterClientId ||
+              prevEpoch !== this.#epoch
+            ) {
+              for (const listener of this.#broadcasterListeners) {
+                listener(this.#broadcasterClientId, this.#epoch);
+              }
+            }
+            this.#reconnecting = false;
+            this.#setConnectionStatus('connected', undefined, 0);
+
+            const queuedReason = this.#pendingRecoveryReason;
+            this.#pendingRecoveryReason = null;
+            if (queuedReason && this.#broadcasterClientId !== this.#clientId) {
+              const meshDown =
+                this.#broadcasterClientId !== null &&
+                !this.#mesh.isPeerReady(this.#broadcasterClientId);
+              const voiceDown =
+                this.#voice.connected &&
+                this.#broadcasterClientId !== null &&
+                this.#voice.getPeerAudioState(this.#broadcasterClientId)
+                  .voiceJoined &&
+                !this.#voice.getPeerAudioState(this.#broadcasterClientId)
+                  .connected;
+              if (meshDown || voiceDown) {
+                void this.#recoverBroadcasterConnection(queuedReason);
+              }
+            }
+            return;
+          }
+        } catch {
+          // Will retry below with backoff until maxReconnectAttempts is exhausted.
+        }
+
+        if (this.#left) {
+          return;
+        }
+        if (attempt < this.#maxReconnectAttempts) {
+          if (this.#pendingRecoveryReason) {
+            currentReason = this.#pendingRecoveryReason;
+            this.#pendingRecoveryReason = null;
+          }
+          const delayMs = this.#reconnectBaseDelayMs * Math.min(attempt, 4);
+          await this.#waitDelay(delayMs);
+        }
+      }
+
+      // Exhausted reconnect attempts.
+      this.#reconnecting = false;
+      this.#state.setReconnecting(false);
+      if (!this.#left) {
+        this.#setConnectionStatus(
+          'disconnected',
+          currentReason,
+          this.#maxReconnectAttempts
         );
-      });
-
-      if (this.#left) {
-        ws.close(1000, 'Left room');
-        return;
-      }
-
-      this.#ws = ws;
-      this.#detached = false;
-      this.#attachWsListeners(ws);
-
-      this.#broadcasterClientId = joined.broadcasterClientId;
-      this.#epoch = joined.epoch;
-      for (const peer of joined.peers) {
-        this.#mesh.addPeer(peer);
-      }
-      if (this.#state) {
-        this.#state.onBroadcasterChanged(this.#broadcasterClientId);
-      }
-      for (const listener of this.#broadcasterListeners) {
-        listener(this.#broadcasterClientId, this.#epoch);
       }
     } finally {
-      this.#reconnecting = false;
+      if (this.#reconnecting) {
+        this.#reconnecting = false;
+        this.#state.setReconnecting(false);
+      }
     }
   }
 
@@ -724,6 +1018,13 @@ export class LobbyRoom {
       this.#clock.clearInterval(this.#statsTimerId);
       this.#statsTimerId = null;
     }
+    if (this.#cancelReconnectDelay) {
+      this.#cancelReconnectDelay();
+    } else if (this.#reconnectTimerId !== null) {
+      this.#clock.clearTimeout(this.#reconnectTimerId);
+      this.#reconnectTimerId = null;
+    }
+    this.#setConnectionStatus('disconnected', undefined, 0);
     this.#state.destroy();
     this.#voice.destroy();
     this.#mesh.close();
@@ -847,13 +1148,24 @@ export class LobbyRoom {
       }
       case 'broadcaster.assigned': {
         const assigned = msg.payload as BroadcasterAssignedPayload;
+        const prevBroadcaster = this.#broadcasterClientId;
+        const prevEpoch = this.#epoch;
         this.#broadcasterClientId = assigned.broadcasterClientId;
         this.#epoch = assigned.epoch;
-        if (this.#state) {
+        if (!assigned.broadcasterClientId) {
+          void this.#recoverBroadcasterConnection('broadcaster-changed');
+          return;
+        }
+        if (this.#state && !this.#reconnecting) {
           this.#state.onBroadcasterChanged(this.#broadcasterClientId);
         }
-        for (const listener of this.#broadcasterListeners) {
-          listener(this.#broadcasterClientId, this.#epoch);
+        if (
+          prevBroadcaster !== this.#broadcasterClientId ||
+          prevEpoch !== this.#epoch
+        ) {
+          for (const listener of this.#broadcasterListeners) {
+            listener(this.#broadcasterClientId, this.#epoch);
+          }
         }
         return;
       }
@@ -879,6 +1191,8 @@ export class LobbyClient {
   #statsReportIntervalMs: number;
   #autoStatsReporting: boolean;
   #broadcasterOnlyWs: boolean;
+  #reconnectBaseDelayMs: number;
+  #maxReconnectAttempts: number;
   #partialMeshThreshold?: number;
   #partialMeshDegree?: number;
   #persistSession: boolean;
@@ -919,6 +1233,8 @@ export class LobbyClient {
     this.#autoStatsReporting =
       config.autoStatsReporting ?? typeof window !== 'undefined';
     this.#broadcasterOnlyWs = config.broadcasterOnlyWs ?? false;
+    this.#reconnectBaseDelayMs = config.reconnectBaseDelayMs ?? 500;
+    this.#maxReconnectAttempts = config.maxReconnectAttempts ?? 5;
     this.#partialMeshThreshold = config.partialMeshThreshold;
     this.#partialMeshDegree = config.partialMeshDegree;
     this.#persistSession = config.persistSession ?? false;
@@ -1501,6 +1817,8 @@ export class LobbyClient {
       statsReportIntervalMs: this.#statsReportIntervalMs,
       autoStatsReporting: this.#autoStatsReporting,
       broadcasterOnlyWs: this.#broadcasterOnlyWs,
+      reconnectBaseDelayMs: this.#reconnectBaseDelayMs,
+      maxReconnectAttempts: this.#maxReconnectAttempts,
       partialMeshThreshold: this.#partialMeshThreshold,
       partialMeshDegree: this.#partialMeshDegree,
       getUserMedia: this.#getUserMedia,

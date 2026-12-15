@@ -71,6 +71,20 @@ export class MockEnvironment {
     return this.#blockedWebRtcPairs.has(this.#pairKey(a, b));
   }
 
+  /**
+   * Simulates a mid-session WebRTC failure or disconnect on active peer
+   * connections between `a` and `b`. `kind` can filter to `'data'` (mesh data
+   * channels), `'media'` (voice/media tracks only), or `'all'`.
+   */
+  dropWebRTC(
+    a: MockClient,
+    b: MockClient,
+    state: 'failed' | 'disconnected' = 'failed',
+    kind: 'all' | 'data' | 'media' = 'all'
+  ): number {
+    return a._dropWebRTCConnectionsTo(b, state, kind);
+  }
+
   createClient(options: Partial<ClientOptions> = {}): MockClient {
     options.ip = options.ip || generateIp(this.#nextClientId);
     options.address = options.address || `client-${this.#nextClientId++}`;
@@ -272,6 +286,11 @@ export class MockClient {
   #latency: Map<MockClient, number> = new Map();
   #listeners: Map<number, MockServer> = new Map();
   #listeningWebRTCConnections: Map<string, RTCPeerConnectionInterface> = new Map();
+  #activeWebRTCConnections: Set<{
+    remoteClient: () => MockClient | null;
+    isMediaOnly: () => boolean;
+    drop: (state: 'failed' | 'disconnected') => void;
+  }> = new Set();
   #cookies: {[key: string]: {[key: string]: string}} = {};
 
   get ip(): string {
@@ -523,10 +542,21 @@ export class MockClient {
         delivered: boolean;
       }[] = [];
       #configuration: RTCConfiguration;
+      #registryEntry: {
+        remoteClient: () => MockClient | null;
+        isMediaOnly: () => boolean;
+        drop: (state: 'failed' | 'disconnected') => void;
+      };
 
       constructor(configuration?: RTCConfiguration) {
         super();
         this.#configuration = configuration ? { ...configuration } : {};
+        this.#registryEntry = {
+          remoteClient: () => this.#remoteClient,
+          isMediaOnly: () => this.#dataChannels.length === 0,
+          drop: (state) => this._dropInternal(state),
+        };
+        client.#activeWebRTCConnections.add(this.#registryEntry);
       }
       getConfiguration(): RTCConfiguration {
         return { ...this.#configuration };
@@ -680,6 +710,47 @@ export class MockClient {
           'connectionstatechange',
           new Event('connectionstatechange')
         );
+        this.dispatchInternal(
+          'iceconnectionstatechange',
+          new Event('iceconnectionstatechange')
+        );
+      }
+      _dropInternal(state: 'failed' | 'disconnected'): void {
+        if (
+          this.#connectionState === 'closed' ||
+          this.#connectionState === 'failed'
+        ) {
+          return;
+        }
+        const remote = this.#remoteConnection;
+        const remoteClient = this.#remoteClient;
+        this.#remoteConnection = null;
+        this.#remoteClient = null;
+        client.#activeWebRTCConnections.delete(this.#registryEntry);
+        this.#connectionState = state;
+        for (const dc of this.#dataChannels) {
+          if (dc && dc.readyState !== 'closed') {
+            dc.close();
+          }
+        }
+        this.dispatchInternal(
+          'connectionstatechange',
+          new Event('connectionstatechange')
+        );
+        this.dispatchInternal(
+          'iceconnectionstatechange',
+          new Event('iceconnectionstatechange')
+        );
+        if (
+          remote &&
+          remoteClient &&
+          remote.connectionState !== 'closed' &&
+          remote.connectionState !== 'failed'
+        ) {
+          client.#environment.clock.api().setTimeout(() => {
+            remote._dropInternal(state);
+          }, client.latencyTo(remoteClient));
+        }
       }
       connectInternal(remote: MockRTCPeerConnection, remoteClient: MockClient) {
         this.#remoteConnection = remote;
@@ -690,6 +761,7 @@ export class MockClient {
         if (this.#connectionState === 'closed') {
           return;
         }
+        client.#activeWebRTCConnections.delete(this.#registryEntry);
         const remote = this.#remoteConnection;
         const remoteClient = this.#remoteClient;
         this.#remoteConnection = null;
@@ -919,6 +991,21 @@ export class MockClient {
 
   listen(port: number, server: MockServer) {
     this.#listeners.set(port, server);
+  }
+  _dropWebRTCConnectionsTo(
+    other: MockClient,
+    state: 'failed' | 'disconnected',
+    kind: 'all' | 'data' | 'media'
+  ): number {
+    let count = 0;
+    for (const entry of Array.from(this.#activeWebRTCConnections)) {
+      if (entry.remoteClient() !== other) continue;
+      if (kind === 'data' && entry.isMediaOnly()) continue;
+      if (kind === 'media' && !entry.isMediaOnly()) continue;
+      entry.drop(state);
+      count++;
+    }
+    return count;
   }
 
   unlisten(port: number, server: MockServer) {
