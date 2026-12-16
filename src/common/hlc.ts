@@ -31,6 +31,7 @@ export class ServerTimeSync {
   #clock: ClockAPI;
   #offsetMs: number = 0;
   #bestRttMs: number = Number.POSITIVE_INFINITY;
+  #lastRttMs: number = Number.POSITIVE_INFINITY;
   #initialized: boolean = false;
 
   constructor(clock: ClockAPI = defaultClockAPI) {
@@ -43,6 +44,10 @@ export class ServerTimeSync {
 
   get bestRttMs(): number {
     return this.#bestRttMs;
+  }
+
+  get lastRttMs(): number {
+    return this.#lastRttMs;
   }
 
   get initialized(): boolean {
@@ -69,6 +74,7 @@ export class ServerTimeSync {
     clientReceiveTime: number = this.#clock.performance.now()
   ): { rttMs: number; offsetMs: number } {
     const rttMs = Math.max(0, clientReceiveTime - clientSendTime);
+    this.#lastRttMs = rttMs;
     const midpointLocal = clientSendTime + rttMs / 2;
     const sampleOffset = serverTimeMs - midpointLocal;
 

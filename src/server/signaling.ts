@@ -19,6 +19,8 @@ import type {
   RelayPayload,
   RoomJoinedPayload,
   RoomJoinPayload,
+  RoomUpdatedPayload,
+  RoomUpdatePayload,
   SignalPayload,
   SnapshotCommittedPayload,
   SnapshotCommitPayload,
@@ -35,6 +37,7 @@ import {
 import type {
   PersistenceMode,
   RoomEventType,
+  RoomSummary,
   Session,
   UserPublicKey,
 } from '../common/types.ts';
@@ -217,6 +220,14 @@ export class SignalingHandler {
       }
     }
     this.#statsSubscribers.clear();
+  }
+
+  getActivePlayerCount(roomId: number): number {
+    const room = this.#rooms.get(roomId);
+    if (!room) {
+      return 0;
+    }
+    return Math.max(room.peers.size, room.reportedPeerCount);
   }
 
   getLiveStats(): LiveStatsSnapshot {
@@ -620,6 +631,11 @@ export class SignalingHandler {
         return;
       }
 
+      case 'room.update': {
+        await this.#handleRoomUpdate(client, msg);
+        return;
+      }
+
       case 'room.detach': {
         if (msg.roomId === undefined) {
           this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
@@ -731,6 +747,128 @@ export class SignalingHandler {
     }
     this.#recordP2pTraffic(p2pMessages, p2pBytes);
     this.#broadcastStatsUpdate();
+  }
+
+  async #handleRoomUpdate(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): Promise<void> {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    if (roomState.broadcasterClientId !== client.clientId) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Forbidden: Only the active broadcaster can update room metadata over signaling',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    const payload = (msg.payload || {}) as RoomUpdatePayload;
+    const hasDescription = payload.description !== undefined;
+    const hasName = payload.name !== undefined;
+    if (!hasDescription && !hasName) {
+      this.#sendError(
+        client.socket,
+        400,
+        'Missing description or name to update',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    const nextDescription: string | null | undefined = payload.description;
+    if (hasDescription && nextDescription !== null) {
+      if (typeof nextDescription !== 'string' || nextDescription.length > 4096) {
+        this.#sendError(
+          client.socket,
+          400,
+          'Invalid room description',
+          msg.id,
+          msg.roomId
+        );
+        return;
+      }
+    }
+
+    let nextName: string | undefined;
+    if (hasName) {
+      if (
+        typeof payload.name !== 'string' ||
+        payload.name.trim().length === 0 ||
+        payload.name.trim().length > 255
+      ) {
+        this.#sendError(
+          client.socket,
+          400,
+          'Invalid room name',
+          msg.id,
+          msg.roomId
+        );
+        return;
+      }
+      nextName = payload.name.trim();
+    }
+
+    const updatedRes = await this.#config.db.query<RoomSummary>(
+      `UPDATE rooms
+       SET description = CASE WHEN $1::boolean THEN $2 ELSE description END,
+           name = COALESCE($3, name),
+           updated_at = now()
+       WHERE id = $4 AND closed_at IS NULL
+       RETURNING id, code, creator_user_id, url, base_url, name, description,
+                 visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
+      [hasDescription, nextDescription ?? null, nextName ?? null, msg.roomId]
+    );
+    if (updatedRes.rows.length === 0) {
+      this.#sendError(
+        client.socket,
+        404,
+        'Room not found or closed',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    const updatedRoom: RoomSummary = {
+      ...updatedRes.rows[0],
+      active_players: this.getActivePlayerCount(msg.roomId),
+    };
+
+    // Reply to the requesting broadcaster (with msg.id) and notify other peers.
+    this.#send<RoomUpdatedPayload>(client.socket, {
+      v: PROTOCOL_VERSION,
+      type: 'room.updated',
+      ...(msg.id ? { id: msg.id } : {}),
+      roomId: msg.roomId,
+      payload: { room: updatedRoom },
+    });
+    for (const [peerClientId, peer] of roomState.peers) {
+      if (peerClientId === client.clientId) continue;
+      this.#send<RoomUpdatedPayload>(peer.socket, {
+        v: PROTOCOL_VERSION,
+        type: 'room.updated',
+        roomId: msg.roomId,
+        payload: { room: updatedRoom },
+      });
+    }
   }
 
   async #handleRoomJoin(

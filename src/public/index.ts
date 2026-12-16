@@ -238,17 +238,24 @@ async function renderAuthorizeScreen() {
   }
 
   if (pendingAuthRequest) {
-    let originLabel = pendingAuthRequest.redirectUri;
+    let appLabel = pendingAuthRequest.baseUrl || pendingAuthRequest.redirectUri;
     try {
-      originLabel = new URL(pendingAuthRequest.redirectUri).origin;
+      const parsed = new URL(appLabel);
+      const path =
+        parsed.pathname === '/'
+          ? ''
+          : parsed.pathname.endsWith('/')
+            ? parsed.pathname.slice(0, -1)
+            : parsed.pathname;
+      appLabel = `${parsed.origin}${path}`;
     } catch {
       // Keep raw string if invalid; server will reject on submit.
     }
     if (titleEl) {
-      titleEl.textContent = `Authorize ${originLabel}`;
+      titleEl.textContent = `Authorize ${appLabel}`;
     }
     if (subtitleEl) {
-      subtitleEl.textContent = `${originLabel} is requesting access to your Lobby account (${userInfo.user.alias}).`;
+      subtitleEl.textContent = `${appLabel} is requesting access to your Lobby account (${userInfo.user.alias}).`;
     }
     if (scopesEl) {
       scopesEl.innerHTML = '';

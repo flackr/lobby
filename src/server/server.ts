@@ -746,7 +746,11 @@ export class Server {
           res.end(JSON.stringify({ message: 'Forbidden: Missing rooms scope' }));
           return;
         }
-        const rooms = await this.#roomsHandler.listRooms(session);
+        const rawRooms = await this.#roomsHandler.listRooms(session);
+        const rooms = rawRooms.map((room) => ({
+          ...room,
+          active_players: this.#signalingHandler.getActivePlayerCount(room.id),
+        }));
         res.writeHead(200, {
           ...headers,
           'Content-Type': 'application/json',

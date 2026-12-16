@@ -67,7 +67,7 @@ console.log('Signed in as', auth.user.alias);
 
 ### Scopes & Room Isolation
 - **`profile`**: Read the player's alias, username, and signing key.
-- **`rooms`** / **`rooms:read`**: Create, list, and join rooms **scoped to your game's `base_url`** (derived automatically from your origin, or pass `baseUrl` for path-scoped apps like `https://user.github.io/my-game`).
+- **`rooms`** / **`rooms:read`**: Create, list, and join rooms **scoped to your game's `base_url`** (derived automatically from your page's origin + path excluding query parameters and hash, e.g. `https://user.github.io/my-game`, or pass `baseUrl` explicitly to broaden to a parent path prefix).
 - **`friends:read`**: Read-only access to the player's unidirectional friends list.
 
 ---

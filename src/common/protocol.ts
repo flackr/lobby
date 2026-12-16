@@ -49,6 +49,15 @@ export interface RoomJoinPayload {
   code?: string;
 }
 
+export interface RoomUpdatePayload {
+  description?: string | null;
+  name?: string;
+}
+
+export interface RoomUpdatedPayload {
+  room: RoomSummary;
+}
+
 export interface PeerDirectoryEntry {
   clientId: string;
   userId: number;

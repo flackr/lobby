@@ -36,6 +36,8 @@ import {
   type PongPayload,
   type RelayPayload,
   type RoomJoinedPayload,
+  type RoomUpdatedPayload,
+  type RoomUpdatePayload,
   type SignalPayload,
   type SnapshotCommittedPayload,
   type StatsReportPayload,
@@ -145,6 +147,42 @@ export interface RoomConnectionEvent {
   broadcasterClientId: string | null;
   epoch: number;
   attempt: number;
+}
+
+export interface RoomDescriptionChange {
+  op: 'set' | 'sync';
+  value: string | null;
+  previousValue: string | null;
+  source: 'local' | 'remote';
+  fromClientId?: string;
+  fromUserId?: number;
+}
+
+export interface SyncedRoomDescription {
+  get(): string | null;
+  set(value: string | null): Promise<void>;
+  on(
+    listener: (
+      node: SyncedRoomDescription,
+      change: RoomDescriptionChange
+    ) => void
+  ): () => void;
+}
+
+interface RoomDescriptionSetWire {
+  __lobbyRoomMeta: 'description.set';
+  reqId?: string;
+  value: string | null;
+  hlc: HlcTimestamp;
+  fromClientId: string;
+  fromUserId: number;
+}
+
+interface RoomDescriptionAckWire {
+  __lobbyRoomMeta: 'description.ack';
+  reqId: string;
+  value: string | null;
+  hlc: HlcTimestamp | null;
 }
 
 export interface LobbyClientConfig {
@@ -304,6 +342,26 @@ export class LobbyRoom {
     (broadcasterClientId: string | null, epoch: number) => void
   > = new Set();
   #connectionListeners: Set<(event: RoomConnectionEvent) => void> = new Set();
+  #descriptionValue: string | null = null;
+  #descriptionPersistedValue: string | null = null;
+  #descriptionHlc: HlcTimestamp | null = null;
+  #descriptionListeners: Set<
+    (node: SyncedRoomDescription, change: RoomDescriptionChange) => void
+  > = new Set();
+  #descriptionNode: SyncedRoomDescription;
+  #descReqCounter: number = 0;
+  #pendingDescRequests: Map<
+    string,
+    {
+      reqId: string;
+      value: string | null;
+      hlc: HlcTimestamp;
+      resolve: () => void;
+      reject: (err: Error) => void;
+    }
+  > = new Map();
+  #pendingRemoteDescAcks: Array<{ toClientId: string; reqId: string }> = [];
+  #descriptionPersistInFlight: boolean = false;
   #left: boolean = false;
 
   constructor(params: {
@@ -350,6 +408,16 @@ export class LobbyRoom {
     this.#roomCode = params.roomCode;
     this.#WebSocketCtor = params.WebSocket;
     this.#room = params.joined.room;
+    this.#descriptionValue = params.joined.room.description ?? null;
+    this.#descriptionPersistedValue = this.#descriptionValue;
+    this.#descriptionNode = {
+      get: () => this.#descriptionValue,
+      set: (value: string | null) => this.#setDescription(value),
+      on: (listener) => {
+        this.#descriptionListeners.add(listener);
+        return () => this.#descriptionListeners.delete(listener);
+      },
+    };
     this.#clientId = params.welcome.clientId;
     this.#userId = params.welcome.userId;
     this.#kid = params.kid;
@@ -429,11 +497,15 @@ export class LobbyRoom {
     params.detachEarlyBuffer?.();
     this.#attachWsListeners(this.#ws);
 
-    this.#mesh.onMessage((_fromClientId, _channel, data) => {
+    this.#mesh.onMessage((fromClientId, _channel, data) => {
+      if (this.#left || !data || typeof data !== 'object') {
+        return;
+      }
+      if ('__lobbyRoomMeta' in data) {
+        this.#handleRoomMetaMessage(fromClientId, data);
+        return;
+      }
       if (
-        !this.#left &&
-        data &&
-        typeof data === 'object' &&
         '__lobbyStats' in data &&
         (data as { __lobbyStats?: string }).__lobbyStats === 'p2p'
       ) {
@@ -452,6 +524,27 @@ export class LobbyRoom {
             : 0;
         this.#pendingP2pMessages += msgs;
         this.#pendingP2pBytes += bytes;
+      }
+    });
+
+    this.#mesh.onPeerReady((peer) => {
+      if (this.#left) return;
+      if (this.#descriptionHlc !== null) {
+        const syncMsg: RoomDescriptionSetWire = {
+          __lobbyRoomMeta: 'description.set',
+          value: this.#descriptionValue,
+          hlc: this.#descriptionHlc,
+          fromClientId: this.#clientId,
+          fromUserId: this.#userId,
+        };
+        this.#mesh.sendTo(peer.clientId, 'eventual', syncMsg);
+      }
+      if (
+        !this.isBroadcaster &&
+        peer.clientId === this.#broadcasterClientId &&
+        this.#pendingDescRequests.size > 0
+      ) {
+        this.#onDescriptionBroadcasterSync();
       }
     });
 
@@ -723,11 +816,296 @@ export class LobbyRoom {
     return this.#timeSync;
   }
 
+  /**
+   * Returns the current Lobby-synchronized server timestamp in milliseconds.
+   * All clients connected to the Lobby server share this clock (RTT-compensated).
+   */
+  now(): number {
+    return this.#timeSync.now();
+  }
+
+  /**
+   * Returns the latest measured round-trip time to the Lobby server in ms,
+   * or `null` if no RTT sample has been collected yet.
+   */
+  get rttMs(): number | null {
+    const rtt = Number.isFinite(this.#timeSync.lastRttMs)
+      ? this.#timeSync.lastRttMs
+      : this.#timeSync.bestRttMs;
+    return Number.isFinite(rtt) ? Math.round(rtt) : null;
+  }
+
   onBroadcasterChange(
     listener: (broadcasterClientId: string | null, epoch: number) => void
   ): () => void {
     this.#broadcasterListeners.add(listener);
     return () => this.#broadcasterListeners.delete(listener);
+  }
+
+  /**
+   * Synchronized room description variable (`get()`, `set()`, `on()`).
+   * Any peer in the room can update it over the P2P mesh; the active broadcaster
+   * automatically persists the latest value to `rooms.description` in PostgreSQL.
+   */
+  get description(): SyncedRoomDescription {
+    return this.#descriptionNode;
+  }
+
+  #applyDescriptionValue(
+    value: string | null,
+    hlc: HlcTimestamp | null,
+    meta: {
+      op: 'set' | 'sync';
+      source: 'local' | 'remote';
+      fromClientId?: string;
+      fromUserId?: number;
+    }
+  ): boolean {
+    if (
+      hlc !== null &&
+      this.#descriptionHlc !== null &&
+      compareHlc(hlc, this.#descriptionHlc) <= 0
+    ) {
+      return false;
+    }
+    const previousValue = this.#descriptionValue;
+    if (hlc !== null) {
+      this.#descriptionHlc = hlc;
+    }
+    this.#descriptionValue = value;
+    this.#room = { ...this.#room, description: value };
+    if (value !== previousValue) {
+      const change: RoomDescriptionChange = {
+        op: meta.op,
+        value,
+        previousValue,
+        source: meta.source,
+        ...(meta.fromClientId ? { fromClientId: meta.fromClientId } : {}),
+        ...(meta.fromUserId !== undefined
+          ? { fromUserId: meta.fromUserId }
+          : {}),
+      };
+      for (const listener of this.#descriptionListeners) {
+        listener(this.#descriptionNode, change);
+      }
+    }
+    return true;
+  }
+
+  #setDescription(value: string | null): Promise<void> {
+    if (this.#left) {
+      return Promise.reject(new Error('Left room'));
+    }
+    if (value !== null && (typeof value !== 'string' || value.length > 4096)) {
+      return Promise.reject(new Error('Invalid room description'));
+    }
+    const hlc = this.#hlc.tick();
+    const reqId = `${this.#clientId}:desc:${++this.#descReqCounter}`;
+    this.#applyDescriptionValue(value, hlc, {
+      op: 'set',
+      source: 'local',
+      fromClientId: this.#clientId,
+      fromUserId: this.#userId,
+    });
+
+    const wire: RoomDescriptionSetWire = {
+      __lobbyRoomMeta: 'description.set',
+      reqId,
+      value,
+      hlc,
+      fromClientId: this.#clientId,
+      fromUserId: this.#userId,
+    };
+    this.#mesh.broadcast('eventual', wire);
+
+    return new Promise<void>((resolve, reject) => {
+      this.#pendingDescRequests.set(reqId, {
+        reqId,
+        value,
+        hlc,
+        resolve,
+        reject,
+      });
+      if (this.isBroadcaster) {
+        void this.#scheduleDescriptionPersist();
+      }
+    });
+  }
+
+  #handleRoomMetaMessage(fromClientId: string, data: unknown): void {
+    const raw = data as {
+      __lobbyRoomMeta?: string;
+      reqId?: unknown;
+      value?: unknown;
+      hlc?: HlcTimestamp | null;
+      fromClientId?: unknown;
+      fromUserId?: unknown;
+    };
+    if (raw.__lobbyRoomMeta === 'description.set') {
+      const value: string | null | undefined =
+        raw.value === null
+          ? null
+          : typeof raw.value === 'string'
+            ? raw.value
+            : undefined;
+      if (value === undefined || (typeof value === 'string' && value.length > 4096)) {
+        return;
+      }
+      if (!raw.hlc || typeof raw.hlc.physical !== 'number') {
+        return;
+      }
+      this.#hlc.receive(raw.hlc);
+      const entry = this.#mesh.getPeerEntry(fromClientId);
+      this.#applyDescriptionValue(value, raw.hlc, {
+        op: 'set',
+        source: 'remote',
+        fromClientId,
+        fromUserId:
+          entry?.userId ??
+          (typeof raw.fromUserId === 'number' ? raw.fromUserId : undefined),
+      });
+      if (this.isBroadcaster) {
+        if (typeof raw.reqId === 'string' && raw.reqId.length > 0) {
+          this.#pendingRemoteDescAcks.push({
+            toClientId: fromClientId,
+            reqId: raw.reqId,
+          });
+        }
+        void this.#scheduleDescriptionPersist();
+      }
+      return;
+    }
+
+    if (raw.__lobbyRoomMeta === 'description.ack') {
+      const ackValue: string | null | undefined =
+        raw.value === null
+          ? null
+          : typeof raw.value === 'string'
+            ? raw.value
+            : undefined;
+      if (
+        raw.hlc &&
+        typeof raw.hlc.physical === 'number' &&
+        ackValue !== undefined
+      ) {
+        this.#hlc.receive(raw.hlc);
+        this.#applyDescriptionValue(ackValue, raw.hlc, {
+          op: 'sync',
+          source: 'remote',
+          fromClientId,
+        });
+      }
+      if (typeof raw.reqId === 'string') {
+        const pending = this.#pendingDescRequests.get(raw.reqId);
+        if (pending) {
+          this.#pendingDescRequests.delete(raw.reqId);
+          pending.resolve();
+        }
+      }
+    }
+  }
+
+  async #scheduleDescriptionPersist(): Promise<void> {
+    if (this.#descriptionPersistInFlight) {
+      return;
+    }
+    this.#descriptionPersistInFlight = true;
+    try {
+      while (
+        !this.#left &&
+        this.isBroadcaster &&
+        this.#ws &&
+        this.#ws.readyState === 1 &&
+        (this.#descriptionValue !== this.#descriptionPersistedValue ||
+          this.#pendingDescRequests.size > 0 ||
+          this.#pendingRemoteDescAcks.length > 0)
+      ) {
+        const targetValue = this.#descriptionValue;
+        const targetHlc = this.#descriptionHlc;
+        const localReqIds = Array.from(this.#pendingDescRequests.keys());
+        const remoteAcks = this.#pendingRemoteDescAcks.splice(
+          0,
+          this.#pendingRemoteDescAcks.length
+        );
+
+        try {
+          if (targetValue !== this.#descriptionPersistedValue) {
+            const reply = await this.#sendWsRequest<RoomUpdatePayload>({
+              v: PROTOCOL_VERSION,
+              type: 'room.update',
+              roomId: this.#room.id,
+              payload: { description: targetValue },
+            });
+            const updated = (reply.payload as RoomUpdatedPayload).room;
+            this.#descriptionPersistedValue = targetValue;
+            this.#room = {
+              ...updated,
+              description: this.#descriptionValue,
+            };
+          }
+        } catch (err) {
+          // Put remote acks back if we lost connection transiently; reject on hard client errors.
+          const msg = err instanceof Error ? err.message : String(err);
+          const isHardError =
+            msg.includes('Server error 400') ||
+            msg.includes('Server error 404');
+          if (isHardError) {
+            for (const reqId of localReqIds) {
+              const pending = this.#pendingDescRequests.get(reqId);
+              if (pending) {
+                this.#pendingDescRequests.delete(reqId);
+                pending.reject(err instanceof Error ? err : new Error(msg));
+              }
+            }
+          } else {
+            this.#pendingRemoteDescAcks.unshift(...remoteAcks);
+          }
+          break;
+        }
+
+        for (const reqId of localReqIds) {
+          const pending = this.#pendingDescRequests.get(reqId);
+          if (pending) {
+            this.#pendingDescRequests.delete(reqId);
+            pending.resolve();
+          }
+        }
+        for (const ack of remoteAcks) {
+          const ackMsg: RoomDescriptionAckWire = {
+            __lobbyRoomMeta: 'description.ack',
+            reqId: ack.reqId,
+            value: this.#descriptionValue,
+            hlc: targetHlc,
+          };
+          this.#mesh.sendTo(ack.toClientId, 'eventual', ackMsg);
+        }
+      }
+    } finally {
+      this.#descriptionPersistInFlight = false;
+    }
+  }
+
+  #onDescriptionBroadcasterSync(): void {
+    if (this.#left) return;
+    if (this.isBroadcaster) {
+      void this.#scheduleDescriptionPersist();
+      return;
+    }
+    const broadcasterId = this.#broadcasterClientId;
+    if (!broadcasterId || this.#pendingDescRequests.size === 0) {
+      return;
+    }
+    for (const pending of this.#pendingDescRequests.values()) {
+      const wire: RoomDescriptionSetWire = {
+        __lobbyRoomMeta: 'description.set',
+        reqId: pending.reqId,
+        value: pending.value,
+        hlc: pending.hlc,
+        fromClientId: this.#clientId,
+        fromUserId: this.#userId,
+      };
+      this.#mesh.sendTo(broadcasterId, 'eventual', wire);
+    }
   }
 
   /**
@@ -1153,6 +1531,7 @@ export class LobbyRoom {
             this.#state.onBroadcasterChanged(this.#broadcasterClientId, {
               resync: true,
             });
+            this.#onDescriptionBroadcasterSync();
             if (
               prevBroadcaster !== this.#broadcasterClientId ||
               prevEpoch !== this.#epoch
@@ -1355,6 +1734,11 @@ export class LobbyRoom {
     }
     this.#ws = null;
     this.#rejectAllPendingRequests('Left room');
+    for (const pending of this.#pendingDescRequests.values()) {
+      pending.reject(new Error('Left room'));
+    }
+    this.#pendingDescRequests.clear();
+    this.#pendingRemoteDescAcks = [];
   }
 
   #sendWs<T>(msg: WireMessage<T>): void {
@@ -1480,6 +1864,29 @@ export class LobbyRoom {
         }
         return;
       }
+      case 'room.updated': {
+        const updated = (msg.payload as RoomUpdatedPayload)?.room;
+        if (updated && updated.id === this.#room.id) {
+          const serverDesc = updated.description ?? null;
+          if (this.#descriptionHlc === null) {
+            this.#descriptionPersistedValue = serverDesc;
+            this.#room = updated;
+            this.#applyDescriptionValue(serverDesc, null, {
+              op: 'sync',
+              source: 'remote',
+            });
+          } else {
+            if (serverDesc === this.#descriptionValue) {
+              this.#descriptionPersistedValue = serverDesc;
+            }
+            this.#room = {
+              ...updated,
+              description: this.#descriptionValue,
+            };
+          }
+        }
+        return;
+      }
       case 'broadcaster.assigned': {
         const assigned = msg.payload as BroadcasterAssignedPayload;
         this.#logger.info('ws broadcaster.assigned', assigned);
@@ -1493,6 +1900,7 @@ export class LobbyRoom {
         }
         if (this.#state && !this.#reconnecting) {
           this.#state.onBroadcasterChanged(this.#broadcasterClientId);
+          this.#onDescriptionBroadcasterSync();
         }
         if (
           prevBroadcaster !== this.#broadcasterClientId ||

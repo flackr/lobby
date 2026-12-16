@@ -614,4 +614,71 @@ describe('friends, base_url approval policies & room management', () => {
 
     await server.close();
   });
+
+  test('Inherits origin base_url policies for subpaths while honoring more-specific path overrides', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'denied',
+    });
+    const address = await server.listen();
+
+    // Origin is approved for persisted, but /blocked is explicitly denied.
+    await server.rooms.setBaseUrlPolicy('https://pages.example', 'persisted');
+    await server.rooms.setBaseUrlPolicy(
+      'https://pages.example/blocked',
+      'denied'
+    );
+
+    const uiClient = world.createClient();
+    await registerAndGetUser(uiClient, address, 'prefix-alice', 'Alice');
+
+    const wormyClient = world.createClient();
+    const blockedClient = world.createClient();
+
+    const wormyToken = await authorizeGame(
+      uiClient,
+      wormyClient,
+      address,
+      'https://pages.example/wormy'
+    );
+    const blockedToken = await authorizeGame(
+      uiClient,
+      blockedClient,
+      address,
+      'https://pages.example/blocked'
+    );
+
+    // Subpath /wormy inherits persisted policy from https://pages.example.
+    let resp = await wormyClient.fetch(`${address}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${wormyToken.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Wormy Room',
+        visibility: 'public',
+        persistence_mode: 'persisted',
+      }),
+    });
+    expect(resp.status).toBe(200);
+
+    // Subpath /blocked uses its more specific 'denied' override.
+    resp = await blockedClient.fetch(`${address}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${blockedToken.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Blocked Room',
+        visibility: 'public',
+        persistence_mode: 'p2p_only',
+      }),
+    });
+    expect(resp.status).toBe(403);
+
+    await server.close();
+  });
 });

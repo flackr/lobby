@@ -113,6 +113,7 @@ export interface RoomSummary {
   visibility: RoomVisibility;
   persistence_mode: PersistenceMode;
   broadcaster_epoch: number;
+  active_players?: number;
   created_at: Date;
   updated_at: Date;
   closed_at: Date | null;

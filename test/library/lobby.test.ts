@@ -521,4 +521,144 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     await Promise.all([bobRoom.leave(), cathyRoom.leave()]);
     await server.close();
   });
+
+  test('Exposes synchronized room.now()/rttMs, active_players in listRooms, and broadcaster room.updateDescription', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://meta-sync.example';
+
+    const alice = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'meta-alice',
+      'Alice',
+      { latency: 15, clockSkewMs: -3_000 }
+    );
+    const bob = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'meta-bob',
+      'Bob',
+      { latency: 45, clockSkewMs: 5_000 }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Wormy Meta Test',
+      description: JSON.stringify({ speed: 4, level: 1 }),
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    // Before anyone connects over signaling WS, active_players is 0.
+    let listed = await bob.sdk.listRooms();
+    let entry = listed.find((r) => r.id === created.id);
+    expect(entry?.active_players).toBe(0);
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    // Synchronized time room.now() matches closely across clients with different latencies.
+    expect(Math.abs(aliceRoom.now() - bobRoom.now())).toBeLessThanOrEqual(5);
+    expect(aliceRoom.rttMs).toBeGreaterThanOrEqual(0);
+    expect(bobRoom.rttMs).toBeGreaterThanOrEqual(0);
+
+    // listRooms reports 2 active players.
+    listed = await bob.sdk.listRooms();
+    entry = listed.find((r) => r.id === created.id);
+    expect(entry?.active_players).toBe(2);
+
+    // Initial description is hydrated from the room summary.
+    expect(aliceRoom.description.get()).toBe(JSON.stringify({ speed: 4, level: 1 }));
+    expect(bobRoom.description.get()).toBe(JSON.stringify({ speed: 4, level: 1 }));
+
+    const aliceDescEvents: Array<{ value: string | null; source: string }> = [];
+    const bobDescEvents: Array<{ value: string | null; source: string }> = [];
+    aliceRoom.description.on((node, change) => {
+      aliceDescEvents.push({ value: node.get(), source: change.source });
+    });
+    bobRoom.description.on((node, change) => {
+      bobDescEvents.push({ value: node.get(), source: change.source });
+    });
+
+    // Any client (even a non-broadcaster!) can update room.description over P2P,
+    // and the broadcaster persists it to PostgreSQL!
+    const bobP2pMeta = JSON.stringify({ speed: 4, level: 2, playing: 2 });
+    await bobRoom.description.set(bobP2pMeta);
+    await clock.advanceUntilIdle();
+
+    expect(bobRoom.description.get()).toBe(bobP2pMeta);
+    expect(aliceRoom.description.get()).toBe(bobP2pMeta);
+    expect(aliceRoom.room.description).toBe(bobP2pMeta);
+    expect(bobDescEvents).toEqual([{ value: bobP2pMeta, source: 'local' }]);
+    expect(aliceDescEvents).toEqual([{ value: bobP2pMeta, source: 'remote' }]);
+
+    listed = await bob.sdk.listRooms();
+    entry = listed.find((r) => r.id === created.id);
+    expect(entry?.description).toBe(bobP2pMeta);
+
+    // Works even when non-broadcaster has detached its server WS (pure P2P -> broadcaster -> DB)!
+    bobRoom.detachServerWs();
+    expect(bobRoom.isServerWsConnected).toBe(false);
+    const bobDetachedMeta = JSON.stringify({ speed: 4, level: 3, playing: 2 });
+    await bobRoom.description.set(bobDetachedMeta);
+    await clock.advanceUntilIdle();
+
+    expect(aliceRoom.description.get()).toBe(bobDetachedMeta);
+    listed = await alice.sdk.listRooms();
+    entry = listed.find((r) => r.id === created.id);
+    expect(entry?.description).toBe(bobDetachedMeta);
+
+    // Broadcaster updates description -> synced over P2P to peers and persisted to DB.
+    const nextMeta = JSON.stringify({ speed: 4, level: 4, playing: 2 });
+    await aliceRoom.description.set(nextMeta);
+    await clock.advanceUntilIdle();
+
+    expect(aliceRoom.description.get()).toBe(nextMeta);
+    expect(bobRoom.description.get()).toBe(nextMeta);
+    expect(bobRoom.room.description).toBe(nextMeta);
+    expect(bobDescEvents[bobDescEvents.length - 1]).toEqual({
+      value: nextMeta,
+      source: 'remote',
+    });
+
+    listed = await alice.sdk.listRooms();
+    entry = listed.find((r) => r.id === created.id);
+    expect(entry?.description).toBe(nextMeta);
+
+    // After Alice leaves and Bob reconnects & is promoted to broadcaster, Bob persists directly!
+    const bobPromoted = new Promise<void>((resolve) => {
+      bobRoom.onBroadcasterChange((bcId) => {
+        if (bcId === bobRoom.clientId) resolve();
+      });
+    });
+    await aliceRoom.leave();
+    await bobPromoted;
+
+    listed = await bob.sdk.listRooms();
+    entry = listed.find((r) => r.id === created.id);
+    expect(entry?.active_players).toBe(1);
+
+    const bobMeta = JSON.stringify({ speed: 4, level: 5, playing: 1 });
+    await bobRoom.description.set(bobMeta);
+    listed = await bob.sdk.listRooms();
+    entry = listed.find((r) => r.id === created.id);
+    expect(entry?.description).toBe(bobMeta);
+
+    await bobRoom.leave();
+    listed = await bob.sdk.listRooms();
+    entry = listed.find((r) => r.id === created.id);
+    expect(entry?.active_players).toBe(0);
+
+    await server.close();
+  });
 });

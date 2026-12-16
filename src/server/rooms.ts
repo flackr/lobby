@@ -73,6 +73,28 @@ function normalizeUrlBase(rawUrl: string): string | null {
   }
 }
 
+function getBaseUrlPolicyCandidates(baseUrl: string): string[] {
+  const normalized = normalizeUrlBase(baseUrl);
+  if (!normalized) {
+    return [baseUrl];
+  }
+  const parsed = new URL(normalized);
+  const candidates: string[] = [];
+  let path =
+    parsed.pathname === '/'
+      ? ''
+      : parsed.pathname.endsWith('/')
+        ? parsed.pathname.slice(0, -1)
+        : parsed.pathname;
+  while (path.length > 0) {
+    candidates.push(`${parsed.origin}${path}`);
+    const lastSlash = path.lastIndexOf('/');
+    path = lastSlash > 0 ? path.slice(0, lastSlash) : '';
+  }
+  candidates.push(parsed.origin);
+  return candidates;
+}
+
 export class RoomsHandler {
   #config: RoomsHandlerConfig;
 
@@ -81,13 +103,27 @@ export class RoomsHandler {
   }
 
   async getEffectiveApprovalLevel(baseUrl: string): Promise<ApprovalLevel> {
+    const candidates = getBaseUrlPolicyCandidates(baseUrl);
+    const placeholders = candidates.map((_, idx) => `$${idx + 1}`).join(', ');
     const result = await this.#config.db.query<{
+      base_url: string;
       approval_level: ApprovalLevel;
-    }>(`SELECT approval_level FROM base_url_policies WHERE base_url = $1;`, [
-      baseUrl,
-    ]);
+    }>(
+      `SELECT base_url, approval_level
+       FROM base_url_policies
+       WHERE base_url IN (${placeholders});`,
+      candidates
+    );
     if (result.rows.length > 0) {
-      return result.rows[0].approval_level;
+      const byUrl = new Map(
+        result.rows.map((row) => [row.base_url, row.approval_level])
+      );
+      for (const candidate of candidates) {
+        const level = byUrl.get(candidate);
+        if (level) {
+          return level;
+        }
+      }
     }
     return this.#config.defaultBaseUrlApproval;
   }
@@ -154,11 +190,7 @@ export class RoomsHandler {
     } else if (input.baseUrl) {
       baseUrl = normalizeUrlBase(input.baseUrl);
     } else if (input.url) {
-      try {
-        baseUrl = new URL(input.url).origin;
-      } catch {
-        baseUrl = null;
-      }
+      baseUrl = normalizeUrlBase(input.url);
     }
 
     if (!baseUrl) {

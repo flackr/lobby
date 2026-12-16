@@ -188,10 +188,14 @@ function resolveBaseUrl(
     return null;
   }
 
+  const redirectPath = normalizeBasePath(parsedRedirect.pathname);
   if (!explicitBaseUrl) {
     return {
       redirectUri: parsedRedirect.toString(),
-      baseUrl: parsedRedirect.origin,
+      baseUrl:
+        redirectPath === '/'
+          ? parsedRedirect.origin
+          : `${parsedRedirect.origin}${redirectPath}`,
     };
   }
 
@@ -205,7 +209,6 @@ function resolveBaseUrl(
     return null;
   }
   const basePath = normalizeBasePath(parsedBase.pathname);
-  const redirectPath = normalizeBasePath(parsedRedirect.pathname);
   if (
     basePath !== '/' &&
     redirectPath !== basePath &&

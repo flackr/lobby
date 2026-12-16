@@ -68,7 +68,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
 
     const verifier = 'a-very-long-deterministic-pkce-code-verifier-1234567890';
     const challenge = await computePkceChallenge(verifier);
-    const redirectUri = 'https://game-a.example/callback';
+    const redirectUri = 'https://game-a.example/wormy/?room=XYZ';
 
     // User approves authorization in Lobby UI (first-party cookie session).
     let response = await lobbyUiClient.fetch(`${address}/api/auth/authorize`, {
@@ -91,7 +91,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
       state: string;
     };
     expect(authData.code).toBeTruthy();
-    expect(authData.baseUrl).toBe('https://game-a.example');
+    expect(authData.baseUrl).toBe('https://game-a.example/wormy');
     expect(authData.scopes).toEqual(['profile', 'rooms']);
     expect(authData.state).toBe('xyz-state');
 
@@ -133,7 +133,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
     const tokenData = (await response.json()) as AuthTokenResponse;
     expect(tokenData.token).toBeTruthy();
     expect(tokenData.tokenType).toBe('Bearer');
-    expect(tokenData.baseUrl).toBe('https://game-a.example');
+    expect(tokenData.baseUrl).toBe('https://game-a.example/wormy');
     expect(tokenData.scopes).toEqual(['profile', 'rooms']);
     expect(tokenData.user.username).toBe('oauth-pkce-user');
     expect(tokenData.key?.privateKeyJwk).toEqual(keys.privateKeyJwk);
@@ -215,11 +215,11 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
     const userInfo = (await userInfoResp.json()) as UserInfo;
     const userId = userInfo.user.id;
 
-    // Seed public rooms belonging to two different game base_urls.
+    // Seed public rooms belonging to two different paths on the same domain.
     await lobbyDb.query(
       `INSERT INTO rooms (creator_user_id, url, base_url, name, visibility)
-       VALUES ($1, 'https://game-a.example/room/1', 'https://game-a.example', 'Game A Match', 'public'),
-              ($1, 'https://game-b.example/room/1', 'https://game-b.example', 'Game B Match', 'public');`,
+       VALUES ($1, 'https://games.example/wormy', 'https://games.example/wormy', 'Wormy Match', 'public'),
+              ($1, 'https://games.example/foo', 'https://games.example/foo', 'Foo Match', 'public');`,
       [userId]
     );
 
@@ -249,35 +249,35 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
 
     const tokenA = await issueBearerToken(
       gameAClient,
-      'https://game-a.example/cb',
+      'https://games.example/wormy/?room=ABC',
       'profile rooms'
     );
     const tokenB = await issueBearerToken(
       gameBClient,
-      'https://game-b.example/cb',
+      'https://games.example/foo/',
       'rooms:read'
     );
     const tokenProfileOnly = await issueBearerToken(
       profileOnlyClient,
-      'https://game-a.example/profile-only',
+      'https://games.example/profile-only',
       'profile'
     );
 
-    // Game A token sees ONLY Game A's rooms.
+    // Wormy token sees ONLY /wormy rooms (not /foo on the same host).
     let resp = await gameAClient.fetch(`${address}/api/rooms`, {
       headers: { Authorization: `Bearer ${tokenA.token}` },
     });
     expect(resp.status).toBe(200);
     const roomsA = ((await resp.json()) as { rooms: RoomSummary[] }).rooms;
-    expect(roomsA.map((r) => r.name)).toEqual(['Game A Match']);
+    expect(roomsA.map((r) => r.name)).toEqual(['Wormy Match']);
 
-    // Game B token sees ONLY Game B's rooms (and lacks `profile` scope).
+    // Foo token sees ONLY /foo rooms (and lacks `profile` scope).
     resp = await gameBClient.fetch(`${address}/api/rooms`, {
       headers: { Authorization: `Bearer ${tokenB.token}` },
     });
     expect(resp.status).toBe(200);
     const roomsB = ((await resp.json()) as { rooms: RoomSummary[] }).rooms;
-    expect(roomsB.map((r) => r.name)).toEqual(['Game B Match']);
+    expect(roomsB.map((r) => r.name)).toEqual(['Foo Match']);
 
     resp = await gameBClient.fetch(`${address}/api/userinfo`, {
       headers: { Authorization: `Bearer ${tokenB.token}` },
@@ -292,7 +292,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
     const scopedUserInfo = (await resp.json()) as UserInfo;
     expect(scopedUserInfo.user.username).toBe('oauth-scope-user');
     expect(scopedUserInfo.sessions).toEqual([]);
-    expect(scopedUserInfo.baseUrl).toBe('https://game-a.example');
+    expect(scopedUserInfo.baseUrl).toBe('https://games.example/profile-only');
     expect(scopedUserInfo.scopes).toEqual(['profile']);
 
     resp = await profileOnlyClient.fetch(`${address}/api/rooms`, {
@@ -366,14 +366,14 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
       baseUrl: string;
     };
     expect(gameSessionMeta.firstParty).toBe(false);
-    expect(gameSessionMeta.baseUrl).toBe('https://game-revoke.example');
+    expect(gameSessionMeta.baseUrl).toBe('https://game-revoke.example/cb');
 
     // Lobby UI lists both first-party and delegated sessions.
     resp = await lobbyUiClient.fetch(`${address}/api/userinfo`);
     const uiInfo = (await resp.json()) as UserInfo;
     const lobbySession = uiInfo.sessions.find((s) => !s.url);
     const delegatedSession = uiInfo.sessions.find(
-      (s) => s.url === 'https://game-revoke.example'
+      (s) => s.url === 'https://game-revoke.example/cb'
     );
     expect(lobbySession).toBeDefined();
     expect(delegatedSession).toBeDefined();
