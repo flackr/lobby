@@ -43,6 +43,7 @@ export interface PingPayload {
 export interface PongPayload {
   clientSendTime: number;
   serverTime: number;
+  roomTime?: number;
 }
 
 export interface RoomJoinPayload {
@@ -68,6 +69,7 @@ export interface PeerDirectoryEntry {
 
 export interface RoomJoinedPayload {
   room: RoomSummary;
+  roomTime: number;
   peers: PeerDirectoryEntry[];
   broadcasterClientId: string | null;
   epoch: number;

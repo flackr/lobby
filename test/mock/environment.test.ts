@@ -460,5 +460,47 @@ describe('mock environment', () => {
       ws.close();
       await new Promise((resolve) => server.close(resolve));
     });
+
+    test('Preserves listeners added while removing the last listener inside a message handler', async () => {
+      const world = new MockEnvironment();
+      const hostname = 'swap.test';
+      const clientServer = world.createClient({ address: hostname });
+      const server = clientServer.createServer((_req, res) => {
+        res.writeHead(200);
+        res.end('');
+      });
+      const wss = new clientServer.WebSocketServer({ server });
+      let serverWs: WebSocketInterface | null = null;
+      wss.on('connection', (ws) => {
+        serverWs = ws;
+        ws.send('first');
+      });
+      await new Promise((resolve) => {
+        server.listen(8002, hostname, BACKLOG, resolve.bind(null, server));
+      });
+
+      const client = world.createClient({ latency: 20 });
+      const ws = new client.WebSocket(`ws://${hostname}:8002`);
+      const received: string[] = [];
+      const secondDone = new Promise<void>((resolve) => {
+        const secondListener = (ev: MessageEvent) => {
+          received.push(`second:${String(ev.data)}`);
+          resolve();
+        };
+        const firstListener = (ev: MessageEvent) => {
+          received.push(`first:${String(ev.data)}`);
+          ws.removeEventListener('message', firstListener);
+          ws.addEventListener('message', secondListener);
+          serverWs!.send('second');
+        };
+        ws.addEventListener('message', firstListener);
+      });
+
+      await secondDone;
+      expect(received).toEqual(['first:first', 'second:second']);
+
+      ws.close();
+      await new Promise((resolve) => server.close(resolve));
+    });
   });
 });

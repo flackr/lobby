@@ -93,6 +93,8 @@ interface RoomRuntimeState {
   epoch: number;
   lastSeq: number;
   reportedPeerCount: number;
+  accumulatedPlayTimeMs: number;
+  activeClockStartMs: number | null;
 }
 
 function requestIpFromUpgrade(req: http.IncomingMessage): string {
@@ -149,11 +151,13 @@ export class SignalingHandler {
   #config: SignalingHandlerConfig;
   #clock: ClockAPI;
   #startedAtMs: number;
+  #serverClockEpochOffsetMs: number | null = null;
   #statsStreamIntervalMs: number;
   #statsRateWindowMs: number;
   #wsHeartbeatIntervalMs: number;
   #clients: Map<string, ConnectedClient> = new Map();
   #rooms: Map<number, RoomRuntimeState> = new Map();
+  #lastKnownPlayTimeMs: Map<number, number> = new Map();
   #statsSubscribers: Set<WebSocketInterface> = new Set();
   #statsTimerId: number | null = null;
   #heartbeatTimerId: number | null = null;
@@ -228,6 +232,25 @@ export class SignalingHandler {
       return 0;
     }
     return Math.max(room.peers.size, room.reportedPeerCount);
+  }
+
+  #getRoomPlayTime(roomState: RoomRuntimeState): number {
+    if (roomState.activeClockStartMs !== null) {
+      const elapsed = Math.max(
+        0,
+        this.#clock.performance.now() - roomState.activeClockStartMs
+      );
+      return Math.floor(roomState.accumulatedPlayTimeMs + elapsed);
+    }
+    return Math.floor(roomState.accumulatedPlayTimeMs);
+  }
+
+  getRoomPlayTimeMs(roomId: number): number | null {
+    const room = this.#rooms.get(roomId);
+    if (!room) {
+      return null;
+    }
+    return this.#getRoomPlayTime(room);
   }
 
   getLiveStats(): LiveStatsSnapshot {
@@ -394,10 +417,16 @@ export class SignalingHandler {
   }
 
   async #getServerTime(): Promise<number> {
-    const res = await this.#config.db.query<{ server_time: string }>(
-      `SELECT (EXTRACT(EPOCH FROM now()) * 1000)::BIGINT AS server_time;`
+    if (this.#serverClockEpochOffsetMs === null) {
+      const res = await this.#config.db.query<{ server_time: string }>(
+        `SELECT (EXTRACT(EPOCH FROM now()) * 1000)::BIGINT AS server_time;`
+      );
+      this.#serverClockEpochOffsetMs =
+        Number(res.rows[0].server_time) - this.#clock.performance.now();
+    }
+    return Math.floor(
+      this.#serverClockEpochOffsetMs + this.#clock.performance.now()
     );
-    return Number(res.rows[0].server_time);
   }
 
   async #handleConnection(
@@ -604,6 +633,23 @@ export class SignalingHandler {
     switch (msg.type) {
       case 'ping': {
         const payload = (msg.payload || {}) as PingPayload;
+        const targetRoom =
+          msg.roomId !== undefined ? this.#rooms.get(msg.roomId) : undefined;
+        if (targetRoom && targetRoom.peers.has(client.clientId)) {
+          const roomTime = this.#getRoomPlayTime(targetRoom);
+          this.#send<PongPayload>(client.socket, {
+            v: PROTOCOL_VERSION,
+            type: 'pong',
+            ...(msg.id ? { id: msg.id } : {}),
+            roomId: msg.roomId,
+            payload: {
+              clientSendTime: payload.clientSendTime ?? 0,
+              serverTime: roomTime,
+              roomTime,
+            },
+          });
+          return;
+        }
         const serverTime = await this.#getServerTime();
         this.#send<PongPayload>(client.socket, {
           v: PROTOCOL_VERSION,
@@ -826,15 +872,23 @@ export class SignalingHandler {
       nextName = payload.name.trim();
     }
 
+    const currentPlayTimeMs = this.#getRoomPlayTime(roomState);
     const updatedRes = await this.#config.db.query<RoomSummary>(
       `UPDATE rooms
        SET description = CASE WHEN $1::boolean THEN $2 ELSE description END,
            name = COALESCE($3, name),
+           play_time_ms = $4,
            updated_at = now()
-       WHERE id = $4 AND closed_at IS NULL
+       WHERE id = $5 AND closed_at IS NULL
        RETURNING id, code, creator_user_id, url, base_url, name, description,
-                 visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
-      [hasDescription, nextDescription ?? null, nextName ?? null, msg.roomId]
+                 visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
+      [
+        hasDescription,
+        nextDescription ?? null,
+        nextName ?? null,
+        currentPlayTimeMs,
+        msg.roomId,
+      ]
     );
     if (updatedRes.rows.length === 0) {
       this.#sendError(
@@ -849,6 +903,7 @@ export class SignalingHandler {
 
     const updatedRoom: RoomSummary = {
       ...updatedRes.rows[0],
+      play_time_ms: Number(updatedRes.rows[0].play_time_ms ?? currentPlayTimeMs),
       active_players: this.getActivePlayerCount(msg.roomId),
     };
 
@@ -910,6 +965,10 @@ export class SignalingHandler {
     // to prevent split-brain when multiple peers join or reconnect concurrently.
     let roomState = this.#rooms.get(room.id);
     if (!roomState) {
+      const initialPlayTimeMs = Math.max(
+        Number(room.play_time_ms ?? 0),
+        this.#lastKnownPlayTimeMs.get(room.id) ?? 0
+      );
       roomState = {
         roomId: room.id,
         persistenceMode: room.persistence_mode,
@@ -918,8 +977,12 @@ export class SignalingHandler {
         epoch: room.broadcaster_epoch,
         lastSeq: initialLastSeq,
         reportedPeerCount: 0,
+        accumulatedPlayTimeMs: initialPlayTimeMs,
+        activeClockStartMs: this.#clock.performance.now(),
       };
       this.#rooms.set(room.id, roomState);
+    } else if (roomState.activeClockStartMs === null) {
+      roomState.activeClockStartMs = this.#clock.performance.now();
     }
 
     const wasAlreadyInRoom = roomState.peers.has(client.clientId);
@@ -948,6 +1011,7 @@ export class SignalingHandler {
     const peers = Array.from(roomState.peers.values()).map((peer) =>
       this.#toPeerDirectoryEntry(peer)
     );
+    const roomTime = this.#getRoomPlayTime(roomState);
 
     this.#send<RoomJoinedPayload>(client.socket, {
       v: PROTOCOL_VERSION,
@@ -955,7 +1019,12 @@ export class SignalingHandler {
       ...(msg.id ? { id: msg.id } : {}),
       roomId: room.id,
       payload: {
-        room: { ...room, broadcaster_epoch: roomState.epoch },
+        room: {
+          ...room,
+          broadcaster_epoch: roomState.epoch,
+          play_time_ms: roomTime,
+        },
+        roomTime,
         peers,
         broadcasterClientId: roomState.broadcasterClientId,
         epoch: roomState.epoch,
@@ -1282,8 +1351,8 @@ export class SignalingHandler {
     }
 
     await this.#config.db.query(
-      `UPDATE rooms SET updated_at = now() WHERE id = $1;`,
-      [roomState.roomId]
+      `UPDATE rooms SET play_time_ms = $1, updated_at = now() WHERE id = $2;`,
+      [this.#getRoomPlayTime(roomState), roomState.roomId]
     );
 
     this.#send<EventsCommittedPayload>(client.socket, {
@@ -1372,8 +1441,8 @@ export class SignalingHandler {
       roomState.lastSeq = payload.lastSeq;
     }
     await this.#config.db.query(
-      `UPDATE rooms SET updated_at = now() WHERE id = $1;`,
-      [roomState.roomId]
+      `UPDATE rooms SET play_time_ms = $1, updated_at = now() WHERE id = $2;`,
+      [this.#getRoomPlayTime(roomState), roomState.roomId]
     );
 
     this.#send<SnapshotCommittedPayload>(client.socket, {
@@ -1400,6 +1469,15 @@ export class SignalingHandler {
       return;
     }
     roomState.peers.delete(client.clientId);
+    if (roomState.peers.size === 0 && roomState.activeClockStartMs !== null) {
+      const frozen = this.#getRoomPlayTime(roomState);
+      roomState.accumulatedPlayTimeMs = frozen;
+      roomState.activeClockStartMs = null;
+      this.#lastKnownPlayTimeMs.set(
+        roomId,
+        Math.max(this.#lastKnownPlayTimeMs.get(roomId) ?? 0, frozen)
+      );
+    }
     if (roomState.reportedPeerCount > 0) {
       roomState.reportedPeerCount = Math.max(
         roomState.peers.size,
@@ -1437,10 +1515,36 @@ export class SignalingHandler {
         this.#broadcastBroadcasterAssigned(roomState);
       } else {
         roomState.broadcasterClientId = null;
-        this.#rooms.delete(roomId);
+        const frozenPlayTimeMs = this.#getRoomPlayTime(roomState);
+        roomState.accumulatedPlayTimeMs = frozenPlayTimeMs;
+        roomState.activeClockStartMs = null;
+        this.#lastKnownPlayTimeMs.set(
+          roomId,
+          Math.max(this.#lastKnownPlayTimeMs.get(roomId) ?? 0, frozenPlayTimeMs)
+        );
+        await this.#config.db.query(
+          `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1) WHERE id = $2;`,
+          [frozenPlayTimeMs, roomId]
+        );
+        if (roomState.peers.size === 0) {
+          this.#rooms.delete(roomId);
+        }
       }
     } else if (roomState.peers.size === 0) {
-      this.#rooms.delete(roomId);
+      const frozenPlayTimeMs = this.#getRoomPlayTime(roomState);
+      roomState.accumulatedPlayTimeMs = frozenPlayTimeMs;
+      roomState.activeClockStartMs = null;
+      this.#lastKnownPlayTimeMs.set(
+        roomId,
+        Math.max(this.#lastKnownPlayTimeMs.get(roomId) ?? 0, frozenPlayTimeMs)
+      );
+      await this.#config.db.query(
+        `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1) WHERE id = $2;`,
+        [frozenPlayTimeMs, roomId]
+      );
+      if (roomState.peers.size === 0) {
+        this.#rooms.delete(roomId);
+      }
     }
     this.#broadcastStatsUpdate();
   }

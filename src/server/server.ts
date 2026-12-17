@@ -747,10 +747,17 @@ export class Server {
           return;
         }
         const rawRooms = await this.#roomsHandler.listRooms(session);
-        const rooms = rawRooms.map((room) => ({
-          ...room,
-          active_players: this.#signalingHandler.getActivePlayerCount(room.id),
-        }));
+        const rooms = rawRooms.map((room) => {
+          const livePlayTime = this.#signalingHandler.getRoomPlayTimeMs(room.id);
+          return {
+            ...room,
+            play_time_ms:
+              livePlayTime !== null
+                ? livePlayTime
+                : Number(room.play_time_ms ?? 0),
+            active_players: this.#signalingHandler.getActivePlayerCount(room.id),
+          };
+        });
         res.writeHead(200, {
           ...headers,
           'Content-Type': 'application/json',

@@ -55,6 +55,16 @@ export class ServerTimeSync {
   }
 
   /**
+   * Resets calibration state (e.g. after rejoining a room whose active clock may have paused).
+   */
+  reset(): void {
+    this.#initialized = false;
+    this.#bestRttMs = Number.POSITIVE_INFINITY;
+    this.#lastRttMs = Number.POSITIVE_INFINITY;
+    this.#offsetMs = 0;
+  }
+
+  /**
    * Seeds initial offset from a one-way server timestamp (e.g. token response or welcome).
    */
   seed(serverTimeMs: number): void {

@@ -187,6 +187,7 @@ interface RoomDescriptionAckWire {
 
 export interface LobbyClientConfig {
   serverUrl: string;
+  baseUrl?: string;
   fetch?: typeof fetch;
   WebSocket?: new (
     url: string,
@@ -721,6 +722,7 @@ export class LobbyRoom {
         {
           v: PROTOCOL_VERSION,
           type: 'ping',
+          roomId: this.#room.id,
           payload: { clientSendTime: sendTime },
         },
         timeoutMs
@@ -729,7 +731,7 @@ export class LobbyRoom {
       const pong = reply.payload as PongPayload;
       const sample = this.#timeSync.applySample(
         pong.clientSendTime,
-        pong.serverTime,
+        pong.roomTime ?? pong.serverTime,
         this.#clock.performance.now()
       );
       this.#logger.debug('ws keepalive pong', sample);
@@ -1459,6 +1461,10 @@ export class LobbyRoom {
 
           this.#broadcasterClientId = joined.broadcasterClientId;
           this.#epoch = joined.epoch;
+          if (typeof joined.roomTime === 'number') {
+            this.#timeSync.reset();
+            this.#timeSync.seed(joined.roomTime);
+          }
           this.#logger.info('server room.joined during recovery', {
             attempt,
             prevBroadcaster,
@@ -1634,13 +1640,14 @@ export class LobbyRoom {
     const reply = await this.#sendWsRequest({
       v: PROTOCOL_VERSION,
       type: 'ping',
+      roomId: this.#room.id,
       payload: { clientSendTime: sendTime },
     });
     const pong = reply.payload as PongPayload;
     const receiveTime = this.#clock.performance.now();
     return this.#timeSync.applySample(
       pong.clientSendTime,
-      pong.serverTime,
+      pong.roomTime ?? pong.serverTime,
       receiveTime
     );
   }
@@ -1916,8 +1923,27 @@ export class LobbyRoom {
   }
 }
 
+function normalizeScopeUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    const path =
+      parsed.pathname === '/'
+        ? ''
+        : parsed.pathname.endsWith('/')
+          ? parsed.pathname.slice(0, -1)
+          : parsed.pathname;
+    return `${parsed.origin}${path}`;
+  } catch {
+    return null;
+  }
+}
+
 export class LobbyClient {
   #serverUrl: string;
+  #baseUrl: string | null;
   #fetch: typeof fetch;
   #WebSocket: new (
     url: string,
@@ -1953,6 +1979,9 @@ export class LobbyClient {
 
   constructor(config: LobbyClientConfig) {
     this.#serverUrl = config.serverUrl.replace(/\/$/, '');
+    this.#baseUrl = config.baseUrl
+      ? normalizeScopeUrl(config.baseUrl)
+      : null;
     this.#fetch = config.fetch || globalThis.fetch.bind(globalThis);
     this.#WebSocket =
       config.WebSocket ||
@@ -2019,12 +2048,28 @@ export class LobbyClient {
     throw new Error('redirectUri is required outside of a browser environment');
   }
 
+  #resolveScopeBaseUrl(): string | null {
+    if (this.#baseUrl) {
+      return this.#baseUrl;
+    }
+    if (typeof window !== 'undefined' && window.location?.href) {
+      return normalizeScopeUrl(window.location.href);
+    }
+    return null;
+  }
+
   #pkceStorageKey(): string {
-    return `lobby:pkce:${this.#serverUrl}`;
+    const scope = this.#resolveScopeBaseUrl();
+    return scope
+      ? `lobby:pkce:${this.#serverUrl}:${scope}`
+      : `lobby:pkce:${this.#serverUrl}`;
   }
 
   #sessionStorageKey(): string {
-    return `lobby:session:${this.#serverUrl}`;
+    const scope = this.#resolveScopeBaseUrl();
+    return scope
+      ? `lobby:session:${this.#serverUrl}:${scope}`
+      : `lobby:session:${this.#serverUrl}`;
   }
 
   #resolveStorage(storage?: StorageLike): StorageLike {
@@ -2072,8 +2117,9 @@ export class LobbyClient {
       code_challenge_method: 'S256',
       mode: options.mode || 'redirect',
     });
-    if (options.baseUrl) {
-      params.set('base_url', options.baseUrl);
+    const effectiveBaseUrl = options.baseUrl ?? this.#baseUrl;
+    if (effectiveBaseUrl) {
+      params.set('base_url', effectiveBaseUrl);
     }
 
     return {
@@ -2287,6 +2333,15 @@ export class LobbyClient {
       target.removeItem(this.#sessionStorageKey());
       return null;
     }
+    const expectedScope = this.#resolveScopeBaseUrl();
+    if (
+      expectedScope &&
+      saved.baseUrl &&
+      normalizeScopeUrl(saved.baseUrl) !== expectedScope
+    ) {
+      target.removeItem(this.#sessionStorageKey());
+      return null;
+    }
 
     if (options.verify !== false) {
       const scopes = Array.isArray(saved.scopes) ? saved.scopes : [];
@@ -2480,39 +2535,8 @@ export class LobbyClient {
 
     this.#timeSync.seed(welcome.serverTime);
 
-    // Perform an initial RTT-compensated time sync before joining the room.
-    const pingSendTime = this.#clock.performance.now();
-    const pong = await new Promise<PongPayload>((resolve, reject) => {
-      const onMessage = (event: MessageEvent) => {
-        const msg = JSON.parse(event.data as string) as WireMessage;
-        if (msg.type === 'pong' && msg.id === 'init-ping') {
-          ws.removeEventListener('message', onMessage);
-          ws.removeEventListener('close', onClose);
-          resolve(msg.payload as PongPayload);
-        }
-      };
-      const onClose = () => {
-        ws.removeEventListener('message', onMessage);
-        reject(new Error('WebSocket closed during time sync'));
-      };
-      ws.addEventListener('message', onMessage);
-      ws.addEventListener('close', onClose, { once: true });
-      ws.send(
-        JSON.stringify({
-          v: PROTOCOL_VERSION,
-          type: 'ping',
-          id: 'init-ping',
-          payload: { clientSendTime: pingSendTime },
-        })
-      );
-    });
-    this.#timeSync.applySample(
-      pong.clientSendTime,
-      pong.serverTime,
-      this.#clock.performance.now()
-    );
-
-    // Join the room over signaling WebSocket.
+    // Join the room over signaling WebSocket first so the room's active play-time
+    // clock is running before we perform the RTT-compensated room time sync.
     // Buffer any room/signaling messages arriving before LobbyRoom attaches its listener.
     const earlyMessages: string[] = [];
     const bufferEarlyMessage = (event: MessageEvent) => {
@@ -2553,6 +2577,56 @@ export class LobbyClient {
       );
     });
 
+    // Each room runs on its own monotonic active play-time clock (starts at 0,
+    // advances only while clients are connected). Calibrate via RTT ping/pong.
+    const roomTimeSync = new ServerTimeSync(this.#clock);
+    if (typeof joined.roomTime === 'number') {
+      roomTimeSync.seed(joined.roomTime);
+    }
+    const pingSendTime = this.#clock.performance.now();
+    const pong = await new Promise<PongPayload>((resolve, reject) => {
+      const onMessage = (event: MessageEvent) => {
+        const raw = event.data as string;
+        const msg = JSON.parse(raw) as WireMessage;
+        if (msg.type === 'pong' && msg.id === 'init-ping') {
+          ws.removeEventListener('message', onMessage);
+          ws.removeEventListener('close', onClose);
+          resolve(msg.payload as PongPayload);
+        }
+      };
+      const onClose = () => {
+        ws.removeEventListener('message', onMessage);
+        reject(new Error('WebSocket closed during time sync'));
+      };
+      ws.addEventListener('message', onMessage);
+      ws.addEventListener('close', onClose, { once: true });
+      ws.send(
+        JSON.stringify({
+          v: PROTOCOL_VERSION,
+          type: 'ping',
+          id: 'init-ping',
+          roomId: joined.room.id,
+          payload: { clientSendTime: pingSendTime },
+        })
+      );
+    });
+    // Strip the init-ping pong if bufferEarlyMessage also captured it.
+    for (let i = earlyMessages.length - 1; i >= 0; i--) {
+      try {
+        const parsed = JSON.parse(earlyMessages[i]) as WireMessage;
+        if (parsed.type === 'pong' && parsed.id === 'init-ping') {
+          earlyMessages.splice(i, 1);
+        }
+      } catch {
+        // Ignore non-JSON.
+      }
+    }
+    roomTimeSync.applySample(
+      pong.clientSendTime,
+      pong.roomTime ?? pong.serverTime,
+      this.#clock.performance.now()
+    );
+
     return new LobbyRoom({
       ws,
       wsBaseUrl: this.#serverUrl.replace(/^http/, 'ws'),
@@ -2565,7 +2639,7 @@ export class LobbyClient {
       privateKey,
       clock: this.#clock,
       crypto: this.#crypto,
-      timeSync: this.#timeSync,
+      timeSync: roomTimeSync,
       RTCPeerConnection: this.#RTCPeerConnection,
       rtcConfiguration: this.#rtcConfiguration,
       snapshotIntervalMs: this.#snapshotIntervalMs,

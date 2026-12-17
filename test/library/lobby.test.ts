@@ -661,4 +661,105 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
 
     await server.close();
   });
+
+  test('Per-room play-time clock starts at 0, pauses while empty, resumes on rejoin, and is isolated per room', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://playtime-clock.example/wormy';
+
+    const alice = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'playtime-alice',
+      'Alice',
+      { latency: 10, clockSkewMs: -4_000 }
+    );
+    const bob = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'playtime-bob',
+      'Bob',
+      { latency: 30, clockSkewMs: 6_000 }
+    );
+
+    const created1 = await alice.sdk.createRoom({
+      name: 'Playtime Room 1',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    expect(created1.play_time_ms).toBe(0);
+
+    // Waiting 30 minutes BEFORE anyone ever connects does not advance play time.
+    await clock.advanceBy(30 * 60 * 1000);
+
+    const aliceRoom1 = await alice.sdk.joinRoom({ roomId: created1.id });
+    const bobRoom1 = await bob.sdk.joinRoom({ roomId: created1.id });
+    await Promise.all([
+      aliceRoom1.waitForMesh([aliceRoom1.clientId, bobRoom1.clientId]),
+      bobRoom1.waitForMesh([aliceRoom1.clientId, bobRoom1.clientId]),
+    ]);
+
+    // Starts near 0 (not wall-clock epoch) and agrees across skewed local clocks!
+    expect(aliceRoom1.now()).toBeGreaterThanOrEqual(0);
+    expect(aliceRoom1.now()).toBeLessThan(1_000);
+    expect(Math.abs(aliceRoom1.now() - bobRoom1.now())).toBeLessThanOrEqual(5);
+
+    // Advance 10 seconds while active -> both peers advance by ~10s.
+    const t0 = aliceRoom1.now();
+    await clock.advanceBy(10_000);
+    expect(aliceRoom1.now() - t0).toBe(10_000);
+    expect(Math.abs(aliceRoom1.now() - bobRoom1.now())).toBeLessThanOrEqual(5);
+
+    // All players leave -> play_time_ms freezes and persists to DB!
+    const playTimeBeforeEmpty = aliceRoom1.now();
+    await aliceRoom1.leave();
+    await bobRoom1.leave();
+    await clock.advanceUntilIdle();
+
+    // Advance 1 full hour while the room is empty -> play_time_ms MUST NOT advance!
+    await clock.advanceBy(60 * 60 * 1000);
+    let listed = await alice.sdk.listRooms();
+    let entry1 = listed.find((r) => r.id === created1.id);
+    expect(entry1?.active_players).toBe(0);
+    expect(entry1?.play_time_ms).toBeGreaterThanOrEqual(playTimeBeforeEmpty);
+    expect(entry1?.play_time_ms).toBeLessThan(playTimeBeforeEmpty + 1_000);
+
+    // Alice rejoins room 1 -> clock resumes right where it paused (~10s, NOT +1 hour!).
+    const aliceRejoined = await alice.sdk.joinRoom({ roomId: created1.id });
+    expect(aliceRejoined.now()).toBeGreaterThanOrEqual(playTimeBeforeEmpty);
+    expect(aliceRejoined.now()).toBeLessThan(playTimeBeforeEmpty + 1_000);
+
+    // Simultaneously join a brand-new room 2 -> room 2 has its own clock starting at ~0!
+    const created2 = await alice.sdk.createRoom({
+      name: 'Playtime Room 2',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom2 = await alice.sdk.joinRoom({ roomId: created2.id });
+    expect(aliceRoom2.now()).toBeGreaterThanOrEqual(0);
+    expect(aliceRoom2.now()).toBeLessThan(1_000);
+    expect(aliceRejoined.now()).toBeGreaterThanOrEqual(10_000);
+
+    // Advancing 5s advances both active rooms independently.
+    const r1Before = aliceRejoined.now();
+    const r2Before = aliceRoom2.now();
+    await clock.advanceBy(5_000);
+    expect(aliceRejoined.now() - r1Before).toBe(5_000);
+    expect(aliceRoom2.now() - r2Before).toBe(5_000);
+
+    listed = await alice.sdk.listRooms();
+    entry1 = listed.find((r) => r.id === created1.id);
+    const entry2 = listed.find((r) => r.id === created2.id);
+    expect(entry1?.play_time_ms).toBeGreaterThanOrEqual(15_000);
+    expect(entry2?.play_time_ms).toBeGreaterThanOrEqual(5_000);
+    expect(entry2?.play_time_ms).toBeLessThan(7_000);
+
+    await Promise.all([aliceRejoined.leave(), aliceRoom2.leave()]);
+    await server.close();
+  });
 });

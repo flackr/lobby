@@ -95,6 +95,13 @@ function getBaseUrlPolicyCandidates(baseUrl: string): string[] {
   return candidates;
 }
 
+function normalizeRoomRow(row: RoomSummary): RoomSummary {
+  return {
+    ...row,
+    play_time_ms: Number(row.play_time_ms ?? 0),
+  };
+}
+
 export class RoomsHandler {
   #config: RoomsHandlerConfig;
 
@@ -244,7 +251,7 @@ export class RoomsHandler {
         `INSERT INTO rooms (code, creator_user_id, url, base_url, name, description, visibility, persistence_mode)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
          RETURNING id, code, creator_user_id, url, base_url, name, description,
-                   visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
+                   visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
         [
           code,
           session.user_id,
@@ -256,7 +263,7 @@ export class RoomsHandler {
           persistenceMode,
         ]
       );
-      room = insertResult.rows[0];
+      room = normalizeRoomRow(insertResult.rows[0]);
     } catch {
       return {
         resultCode: 409,
@@ -287,7 +294,7 @@ export class RoomsHandler {
     const result = await this.#config.db.query<RoomSummary>(
       `SELECT r.id, r.code, r.creator_user_id, r.url, r.base_url, r.name,
               r.description, r.visibility, r.persistence_mode,
-              r.broadcaster_epoch, r.created_at, r.updated_at, r.closed_at
+              r.broadcaster_epoch, r.play_time_ms, r.created_at, r.updated_at, r.closed_at
        FROM rooms r
        WHERE ${baseFilter}
          r.closed_at IS NULL
@@ -312,7 +319,7 @@ export class RoomsHandler {
        ORDER BY r.updated_at DESC, r.id DESC;`,
       params
     );
-    return result.rows;
+    return result.rows.map(normalizeRoomRow);
   }
 
   async joinRoom(
@@ -328,33 +335,33 @@ export class RoomsHandler {
     if (target.roomId !== undefined && Number.isInteger(target.roomId)) {
       const res = await this.#config.db.query<RoomSummary>(
         `SELECT id, code, creator_user_id, url, base_url, name, description,
-                visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+                visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
          FROM rooms
          WHERE id = $1;`,
         [target.roomId]
       );
-      room = res.rows[0] ?? null;
+      room = res.rows[0] ? normalizeRoomRow(res.rows[0]) : null;
     } else if (suppliedCode) {
       if (session.url) {
         const res = await this.#config.db.query<RoomSummary>(
           `SELECT id, code, creator_user_id, url, base_url, name, description,
-                  visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+                  visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
            FROM rooms
            WHERE base_url = $1 AND UPPER(code) = $2;`,
           [session.url, suppliedCode]
         );
-        room = res.rows[0] ?? null;
+        room = res.rows[0] ? normalizeRoomRow(res.rows[0]) : null;
       } else {
         const res = await this.#config.db.query<RoomSummary>(
           `SELECT id, code, creator_user_id, url, base_url, name, description,
-                  visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+                  visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
            FROM rooms
            WHERE UPPER(code) = $1
            ORDER BY updated_at DESC
            LIMIT 1;`,
           [suppliedCode]
         );
-        room = res.rows[0] ?? null;
+        room = res.rows[0] ? normalizeRoomRow(res.rows[0]) : null;
       }
     } else {
       return {
@@ -536,7 +543,7 @@ export class RoomsHandler {
   ): Promise<RoomActionResult<RoomSummary>> {
     const roomRes = await this.#config.db.query<RoomSummary>(
       `SELECT id, code, creator_user_id, url, base_url, name, description,
-              visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+              visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
        FROM rooms
        WHERE id = $1;`,
       [roomId]
@@ -586,14 +593,14 @@ export class RoomsHandler {
        SET name = $1, description = $2, visibility = $3, updated_at = now()
        WHERE id = $4
        RETURNING id, code, creator_user_id, url, base_url, name, description,
-                 visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
+                 visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
       [nextName, nextDescription, nextVisibility, roomId]
     );
 
     return {
       resultCode: 200,
       message: 'Room updated.',
-      data: updated.rows[0],
+      data: normalizeRoomRow(updated.rows[0]),
     };
   }
 
@@ -603,7 +610,7 @@ export class RoomsHandler {
   ): Promise<RoomActionResult<RoomSummary>> {
     const roomRes = await this.#config.db.query<RoomSummary>(
       `SELECT id, code, creator_user_id, url, base_url, name, description,
-              visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at
+              visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
        FROM rooms
        WHERE id = $1;`,
       [roomId]
@@ -627,7 +634,7 @@ export class RoomsHandler {
        SET closed_at = COALESCE(closed_at, now()), updated_at = now()
        WHERE id = $1
        RETURNING id, code, creator_user_id, url, base_url, name, description,
-                 visibility, persistence_mode, broadcaster_epoch, created_at, updated_at, closed_at;`,
+                 visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
       [roomId]
     );
     await this.#config.db.query(
@@ -640,7 +647,7 @@ export class RoomsHandler {
     return {
       resultCode: 200,
       message: 'Room closed.',
-      data: closed.rows[0],
+      data: normalizeRoomRow(closed.rows[0]),
     };
   }
 }

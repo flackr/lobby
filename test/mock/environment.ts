@@ -205,10 +205,22 @@ class EventSource<T> {
   dispatchInternal<K extends keyof T>(type: K, event: T[K]): void {
     const listeners = this.#listeners[type];
     if (!listeners) return;
-    for (const listener of listeners) {
+    const snapshot = [...listeners];
+    for (const listener of snapshot) {
+      if (typeof listener.options !== 'boolean' && listener.options?.once) {
+        const current = this.#listeners[type];
+        if (current) {
+          const idx = current.indexOf(listener);
+          if (idx !== -1) {
+            current.splice(idx, 1);
+          }
+          if (current.length === 0) {
+            delete this.#listeners[type];
+          }
+        }
+      }
       listener.callback.apply(this, [event]);
     }
-    this.#listeners[type] = listeners.filter(listener => typeof listener.options == 'boolean' || !listener.options?.once);
   }
   addEventListener<K extends keyof T>(type: K, callback: (event: T[K]) => void | null, options?: boolean | EventListenerOptions | undefined): void {
     if (!this.#listeners[type]) {

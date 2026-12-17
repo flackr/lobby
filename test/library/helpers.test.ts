@@ -477,4 +477,120 @@ describe('SDK convenience auth helpers & chat example schema', () => {
 
     await server.close();
   });
+
+  test('Isolates persisted sessions in shared localStorage across different app paths on the same origin', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+    });
+    const address = await server.listen();
+
+    const uiClient = world.createClient();
+    const gameClient = world.createClient();
+    await registerUser(uiClient, address, 'helper-multipath-alice', 'Alice');
+
+    // Simulate one browser origin's shared localStorage & sessionStorage across two apps:
+    // https://pages.example/wormy/ and https://pages.example/foo/
+    const sharedLocalStorage = createMemoryStorage();
+    const sharedPkceStorage = createMemoryStorage();
+
+    const authorizeApp = async (appPathUrl: string) => {
+      const sdk = new LobbyClient({
+        serverUrl: address,
+        baseUrl: appPathUrl,
+        fetch: gameClient.fetch.bind(gameClient),
+        WebSocket: gameClient.WebSocket,
+        RTCPeerConnection: gameClient.RTCPeerConnection,
+        clock: world.clock.api(),
+        persistSession: true,
+        sessionStorage: sharedLocalStorage,
+      });
+      let authUrl = '';
+      await sdk.startRedirectAuth({
+        redirectUri: `${appPathUrl}/`,
+        scopes: ['profile', 'rooms'],
+        storage: sharedPkceStorage,
+        navigate: (url) => {
+          authUrl = url;
+        },
+      });
+      const params = new URL(
+        authUrl.replace('/#authorize?', '/authorize?')
+      ).searchParams;
+      const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: params.get('redirect_uri'),
+          base_url: params.get('base_url'),
+          scope: params.get('scope'),
+          state: params.get('state'),
+          code_challenge: params.get('code_challenge'),
+          code_challenge_method: params.get('code_challenge_method'),
+        }),
+      });
+      expect(approveResp.status).toBe(200);
+      const { code, state } = (await approveResp.json()) as {
+        code: string;
+        state: string;
+      };
+      const auth = await sdk.handleRedirectCallback({
+        url: `${appPathUrl}/?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+        storage: sharedPkceStorage,
+      });
+      expect(auth).not.toBeNull();
+      return sdk;
+    };
+
+    const wormySdk = await authorizeApp('https://pages.example/wormy');
+    const fooSdk = await authorizeApp('https://pages.example/foo');
+
+    await wormySdk.createRoom({ name: 'Wormy Arena', visibility: 'public' });
+    await fooSdk.createRoom({ name: 'Foo Lounge', visibility: 'public' });
+
+    // Simulate reloading both tabs from the same shared localStorage:
+    // each restores its own scoped session and only lists its own path's rooms!
+    const wormyReloaded = new LobbyClient({
+      serverUrl: address,
+      baseUrl: 'https://pages.example/wormy',
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+      persistSession: true,
+      sessionStorage: sharedLocalStorage,
+    });
+    const fooReloaded = new LobbyClient({
+      serverUrl: address,
+      baseUrl: 'https://pages.example/foo',
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+      persistSession: true,
+      sessionStorage: sharedLocalStorage,
+    });
+
+    const restoredWormy = await wormyReloaded.restoreSession();
+    const restoredFoo = await fooReloaded.restoreSession();
+    expect(restoredWormy?.baseUrl).toBe('https://pages.example/wormy');
+    expect(restoredFoo?.baseUrl).toBe('https://pages.example/foo');
+    expect(restoredWormy?.token).not.toBe(restoredFoo?.token);
+
+    expect((await wormyReloaded.listRooms()).map((r) => r.name)).toEqual([
+      'Wormy Arena',
+    ]);
+    expect((await fooReloaded.listRooms()).map((r) => r.name)).toEqual([
+      'Foo Lounge',
+    ]);
+
+    // Logging out of /foo does NOT disturb /wormy's persisted session.
+    await fooReloaded.logout();
+    expect(await fooReloaded.restoreSession()).toBeNull();
+    expect((await wormyReloaded.restoreSession())?.baseUrl).toBe(
+      'https://pages.example/wormy'
+    );
+
+    await server.close();
+  });
 });

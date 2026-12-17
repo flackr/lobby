@@ -227,6 +227,15 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 5,
+    description: 'Add cumulative active play_time_ms column on rooms',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN play_time_ms BIGINT NOT NULL DEFAULT 0;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {
