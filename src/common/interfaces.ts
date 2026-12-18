@@ -70,7 +70,9 @@ export interface AudioContextLike {
   readonly destination: AudioNodeLike;
   resume?(): Promise<void>;
   close?(): Promise<void>;
+  setSinkId?(sinkId: string): Promise<void>;
   createMediaStreamSource(stream: MediaStreamLike): AudioNodeLike;
+  createMediaStreamDestination?(): AudioNodeLike & { stream: MediaStreamLike };
   createGain(): GainNodeLike;
   createStereoPanner(): StereoPannerNodeLike;
   createAnalyser(): AnalyserNodeLike;

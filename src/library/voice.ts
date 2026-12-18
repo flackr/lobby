@@ -96,6 +96,7 @@ export interface VoiceConnectOptions {
   vadAutoPoll?: boolean;
   spatial?: Partial<SpatialAudioConfig>;
   masterVolume?: number;
+  outputDeviceId?: string;
 }
 
 export interface VoiceChatConfig {
@@ -359,6 +360,7 @@ export class VoiceChat {
   #lastBroadcastMuted: boolean | null = null;
   #lastBroadcastMode: VoiceTransmissionMode | null = null;
   #masterVolume: number = 1;
+  #outputDeviceId: string = '';
 
   #spatialConfig: SpatialAudioConfig = {
     enabled: true,
@@ -380,6 +382,10 @@ export class VoiceChat {
   };
 
   #audioContext: AudioContextLike | null = null;
+  #sinkDestNode: (AudioNodeLike & { stream: MediaStreamLike }) | null = null;
+  #sinkAudioEl:
+    | (HTMLAudioElement & { setSinkId?: (sinkId: string) => Promise<void> })
+    | null = null;
   #localRawStream: MediaStreamLike | null = null;
   #localRawTrack: MediaStreamTrackLike | null = null;
   #localTxTrack: MediaStreamTrackLike | null = null;
@@ -463,6 +469,10 @@ export class VoiceChat {
     return this.#masterVolume;
   }
 
+  get outputDeviceId(): string {
+    return this.#outputDeviceId;
+  }
+
   get vadThreshold(): number {
     return this.#vadThreshold;
   }
@@ -519,6 +529,9 @@ export class VoiceChat {
     if (options.masterVolume !== undefined) {
       this.#masterVolume = clamp(options.masterVolume, 0, 2);
     }
+    if (options.outputDeviceId !== undefined) {
+      this.#outputDeviceId = options.outputDeviceId;
+    }
     if (options.spatial) {
       this.#spatialConfig = { ...this.#spatialConfig, ...options.spatial };
     }
@@ -527,6 +540,9 @@ export class VoiceChat {
     // so browser user-gesture activation is not lost during the mic permission prompt.
     this.#ensureAudioContext();
     const initialResume = this.#resumeAudioContext();
+    if (this.#outputDeviceId) {
+      void this.#applyOutputDeviceToContext();
+    }
 
     // Acquire local audio stream unless receive-only.
     if (!options.receiveOnly) {
@@ -661,6 +677,13 @@ export class VoiceChat {
     this.#localTxStream = null;
     this.#ownsRawStream = false;
 
+    if (this.#sinkAudioEl) {
+      this.#sinkAudioEl.pause();
+      this.#sinkAudioEl.srcObject = null;
+      this.#sinkAudioEl = null;
+    }
+    this.#sinkDestNode = null;
+
     if (this.#audioContext?.close) {
       void this.#audioContext.close();
     }
@@ -769,6 +792,18 @@ export class VoiceChat {
     this.#updateAllPeerAudioMixes();
     this.#emitStateChange();
     this.#emitParticipants();
+  }
+
+  /**
+   * Routes remote voice audio playback to a specific `audiooutput` device ID
+   * (e.g. Speakerphone, Earpiece, Bluetooth headset, or `''` for system default).
+   * Returns `true` if routed, or `false` if the browser does not support `setSinkId`.
+   */
+  async setOutputDevice(deviceId: string): Promise<boolean> {
+    this.#outputDeviceId = deviceId || '';
+    const ok = await this.#applyOutputDeviceToContext();
+    this.#emitStateChange();
+    return ok;
   }
 
   setSpatialConfig(config: Partial<SpatialAudioConfig>): void {
@@ -1344,6 +1379,72 @@ export class VoiceChat {
     }
   }
 
+  #getPlaybackDestination(ctx: AudioContextLike): AudioNodeLike {
+    return this.#sinkDestNode ?? ctx.destination;
+  }
+
+  async #applyOutputDeviceToContext(): Promise<boolean> {
+    const ctx = this.#audioContext;
+    if (!ctx) {
+      return true;
+    }
+    const sinkId = this.#outputDeviceId;
+
+    // 1. Prefer Web Audio API AudioContext.setSinkId (Chrome/Edge/Android Chrome 110+).
+    if (typeof ctx.setSinkId === 'function') {
+      try {
+        await ctx.setSinkId(sinkId);
+        return true;
+      } catch {
+        // Fall through to HTMLAudioElement.setSinkId fallback if available.
+      }
+    }
+
+    // 2. Fallback: route Web Audio output through a MediaStreamDestination -> <audio>.setSinkId().
+    if (
+      typeof document !== 'undefined' &&
+      typeof ctx.createMediaStreamDestination === 'function'
+    ) {
+      if (!sinkId && !this.#sinkAudioEl) {
+        return true;
+      }
+      if (!this.#sinkAudioEl) {
+        const audioEl = document.createElement('audio') as HTMLAudioElement & {
+          setSinkId?: (id: string) => Promise<void>;
+        };
+        if (typeof audioEl.setSinkId !== 'function') {
+          return false;
+        }
+        const destNode = ctx.createMediaStreamDestination();
+        audioEl.autoplay = true;
+        audioEl.srcObject = destNode.stream as unknown as MediaStream;
+        this.#sinkDestNode = destNode;
+        this.#sinkAudioEl = audioEl;
+        // Re-route any already attached remote pipelines into the MediaStreamDestination.
+        for (const rec of this.#peers.values()) {
+          if (rec.pipeline) {
+            const tail = rec.pipeline.pannerNode ?? rec.pipeline.gainNode;
+            if (tail) {
+              tail.disconnect?.();
+              tail.connect(destNode);
+            }
+          }
+        }
+      }
+      if (typeof this.#sinkAudioEl.setSinkId === 'function') {
+        try {
+          await this.#sinkAudioEl.setSinkId(sinkId);
+          void this.#sinkAudioEl.play().catch(() => {});
+          return true;
+        } catch {
+          return false;
+        }
+      }
+    }
+
+    return !sinkId;
+  }
+
   #attachRemoteAudioStream(
     rec: RemotePeerVoiceRecord,
     stream: MediaStreamLike
@@ -1358,15 +1459,16 @@ export class VoiceChat {
     let audioEl: HTMLAudioElement | null = null;
 
     if (ctx) {
+      const playbackDest = this.#getPlaybackDestination(ctx);
       source = ctx.createMediaStreamSource(stream);
       gainNode = ctx.createGain();
       source.connect(gainNode);
       if (typeof ctx.createStereoPanner === 'function') {
         pannerNode = ctx.createStereoPanner();
         gainNode.connect(pannerNode);
-        pannerNode.connect(ctx.destination);
+        pannerNode.connect(playbackDest);
       } else {
-        gainNode.connect(ctx.destination);
+        gainNode.connect(playbackDest);
       }
     }
 

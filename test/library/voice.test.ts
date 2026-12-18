@@ -110,10 +110,15 @@ class MockAudioContext implements AudioContextLike {
   readonly pannerNodes: MockStereoPannerNode[] = [];
   readonly sources: { stream: MediaStreamLike; node: MockAudioNode }[] = [];
   readonly analysers: MockAnalyserNode[] = [];
+  sinkId: string = '';
   #amplitudeProvider: () => number;
 
   constructor(amplitudeProvider: () => number = () => 0) {
     this.#amplitudeProvider = amplitudeProvider;
+  }
+
+  async setSinkId(sinkId: string): Promise<void> {
+    this.sinkId = sinkId;
   }
 
   async resume(): Promise<void> {
@@ -774,13 +779,20 @@ describe('VoiceChat: spatial audio, opt-in WebRTC media, push-to-talk, and VAD',
     expect(overrideConfigs[0]?.iceServers).toEqual(clientOverrideIceServers);
 
     await Promise.all([
-      roomC.voice.connect({ mode: 'open', vadAutoPoll: false }),
+      roomC.voice.connect({
+        mode: 'open',
+        vadAutoPoll: false,
+        outputDeviceId: 'speakerphone-1',
+      }),
       roomD.voice.connect({ mode: 'open', vadAutoPoll: false }),
     ]);
     await Promise.all([
       roomC.voice.waitForVoicePeers([roomD.clientId]),
       roomD.voice.waitForVoicePeers([roomC.clientId]),
     ]);
+    expect(roomC.voice.outputDeviceId).toBe('speakerphone-1');
+    expect(await roomC.voice.setOutputDevice('bluetooth-2')).toBe(true);
+    expect(roomC.voice.outputDeviceId).toBe('bluetooth-2');
     expect(serverConfigs[1]?.iceServers).toEqual(serverIceServers);
     expect(overrideConfigs[1]?.iceServers).toEqual(clientOverrideIceServers);
 
