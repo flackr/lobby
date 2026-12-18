@@ -178,6 +178,7 @@ export class PeerMesh {
   #logger: LoggerInterface;
   #directory: Map<string, PeerDirectoryEntry> = new Map();
   #peers: Map<string, PeerConnectionRecord> = new Map();
+  #leftPeers: Set<string> = new Set();
   #pendingOffers: Map<string, RTCSessionDescriptionInit> = new Map();
   #pendingEarlyIce: Map<string, RTCIceCandidateInit[]> = new Map();
   #savedOutboundQueues: Map<
@@ -189,6 +190,7 @@ export class PeerMesh {
   #peerLeftListeners: Set<MeshPeerLeftListener> = new Set();
   #peerDisconnectedListeners: Set<MeshPeerLeftListener> = new Set();
   #authFailedListeners: Set<(clientId: string) => void> = new Set();
+  #closeListeners: Set<() => void> = new Set();
   #seenForwardIds: Set<string> = new Set();
   #forwardCounter: number = 0;
   #p2pSentMessages: number = 0;
@@ -341,14 +343,16 @@ export class PeerMesh {
       if (this.#isPartialMeshMode() || !targetClientIds) {
         return Array.from(this.#peers.keys());
       }
-      return targetClientIds.filter((id) => id !== this.#config.localClientId);
+      return targetClientIds.filter(
+        (id) => id !== this.#config.localClientId && !this.#leftPeers.has(id)
+      );
     };
 
     const allReady = () => {
       const targets = getTargets();
       return targets.every((id) => this.isPeerReady(id));
     };
-    if (allReady()) {
+    if (allReady() || this.#closed) {
       return;
     }
 
@@ -357,11 +361,13 @@ export class PeerMesh {
         if (allReady() || this.#closed) {
           unsubReady();
           unsubLeft();
+          this.#closeListeners.delete(check);
           resolve();
         }
       };
       const unsubReady = this.onPeerReady(check);
       const unsubLeft = this.onPeerLeft(check);
+      this.#closeListeners.add(check);
     });
   }
 
@@ -369,6 +375,7 @@ export class PeerMesh {
     if (this.#closed || entry.clientId === this.#config.localClientId) {
       return;
     }
+    this.#leftPeers.delete(entry.clientId);
     this.#directory.set(entry.clientId, entry);
     const existing = this.#peers.get(entry.clientId);
     if (existing) {
@@ -379,6 +386,7 @@ export class PeerMesh {
   }
 
   removePeer(clientId: string): void {
+    this.#leftPeers.add(clientId);
     this.#directory.delete(clientId);
     this.#pendingOffers.delete(clientId);
     this.#pendingEarlyIce.delete(clientId);
@@ -706,7 +714,12 @@ export class PeerMesh {
     }
     this.#peers.clear();
     this.#directory.clear();
+    this.#leftPeers.clear();
     this.#savedOutboundQueues.clear();
+    for (const listener of Array.from(this.#closeListeners)) {
+      listener();
+    }
+    this.#closeListeners.clear();
     this.#messageListeners.clear();
     this.#peerReadyListeners.clear();
     this.#peerLeftListeners.clear();

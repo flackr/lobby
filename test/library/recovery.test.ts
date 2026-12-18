@@ -1168,4 +1168,153 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
     await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
     await server.close();
   });
+
+  test('unblocks waitForMesh, waitForBroadcaster, and state.ready if original broadcaster leaves before WebRTC connects', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://recover-join-bc.example';
+
+    // Blackhole Alice's outbound WebRTC signaling so Bob stays stuck connecting to Alice.
+    const uiAlice = world.createClient();
+    const netAlice = world.createClient({ latency: 10 });
+    const keysAlice = await generateUserKeyPair();
+    const fdAlice = new FormData();
+    fdAlice.set('username', 'joinbc-alice');
+    fdAlice.set('password', 'supersecret');
+    fdAlice.set('alias', 'Alice');
+    fdAlice.set('algorithm', keysAlice.algorithm);
+    fdAlice.set('publicKeyJwk', JSON.stringify(keysAlice.publicKeyJwk));
+    fdAlice.set('privateKeyJwk', JSON.stringify(keysAlice.privateKeyJwk));
+    expect(
+      (await uiAlice.fetch(`${address}/api/register`, { method: 'POST', body: fdAlice })).status
+    ).toBe(200);
+
+    const OrigAliceWS = netAlice.WebSocket;
+    const SilentSignalingWS = function (
+      this: unknown,
+      url: string,
+      protocols?: string | string[]
+    ) {
+      const ws = new OrigAliceWS(url, protocols);
+      const origSend = ws.send.bind(ws);
+      ws.send = (raw: string | Buffer) => {
+        if (typeof raw === 'string') {
+          const msg = JSON.parse(raw) as { type?: string };
+          if (
+            msg.type === 'signal.offer' ||
+            msg.type === 'signal.answer' ||
+            msg.type === 'signal.ice'
+          ) {
+            return;
+          }
+        }
+        origSend(raw);
+      };
+      return ws;
+    } as unknown as typeof OrigAliceWS;
+
+    const aliceSdk = new LobbyClient({
+      serverUrl: address,
+      fetch: netAlice.fetch.bind(netAlice),
+      WebSocket: SilentSignalingWS,
+      RTCPeerConnection: netAlice.RTCPeerConnection,
+      clock: world.clock.api(),
+    });
+    const aliceRedirect = `${baseUrl}/cb`;
+    const aliceAuth = await aliceSdk.buildAuthorizeUrl({
+      redirectUri: aliceRedirect,
+      scopes: ['profile', 'rooms'],
+    });
+    const aliceParams = new URL(
+      aliceAuth.url.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const aliceApprove = await uiAlice.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: aliceRedirect,
+        scope: 'profile rooms',
+        state: aliceAuth.state,
+        code_challenge: aliceParams.get('code_challenge'),
+        code_challenge_method: 'S256',
+      }),
+    });
+    const { code: aliceCode } = (await aliceApprove.json()) as { code: string };
+    await aliceSdk.exchangeAuthCode({
+      code: aliceCode,
+      redirectUri: aliceRedirect,
+      codeVerifier: aliceAuth.codeVerifier,
+    });
+
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'joinbc-bob',
+      'Bob',
+      { latency: 10 }
+    );
+
+    const created = await aliceSdk.createRoom({
+      name: 'Mid-Connect Failover Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await aliceSdk.joinRoom({ roomId: created.id });
+    expect(aliceRoom.isBroadcaster).toBe(true);
+
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    expect(bobRoom.isBroadcaster).toBe(false);
+    expect(bobRoom.broadcasterClientId).toBe(aliceRoom.clientId);
+
+    const broadcasterEvents: Array<{ id: string | null; epoch: number }> = [];
+    bobRoom.onBroadcasterChange((id, epoch) => {
+      broadcasterEvents.push({ id, epoch });
+    });
+
+    let meshResolved = false;
+    let broadcasterResolved = false;
+    let stateReadyResolved = false;
+
+    const meshWait = bobRoom.waitForMesh([aliceRoom.clientId]).then(() => {
+      meshResolved = true;
+    });
+    const bcWait = bobRoom.waitForBroadcaster().then(() => {
+      broadcasterResolved = true;
+    });
+    const readyWait = bobRoom.state.ready.then(() => {
+      stateReadyResolved = true;
+    });
+
+    await clock.advanceUntilIdle();
+    // While Alice is still in the room without answering WebRTC, Bob is still connecting.
+    expect(meshResolved).toBe(false);
+    expect(broadcasterResolved).toBe(false);
+    expect(stateReadyResolved).toBe(false);
+
+    // Original broadcaster leaves mid-connect -> Bob becomes broadcaster and ALL waiters unblock!
+    await aliceRoom.leave();
+    await Promise.all([meshWait, bcWait, readyWait]);
+
+    expect(meshResolved).toBe(true);
+    expect(broadcasterResolved).toBe(true);
+    expect(stateReadyResolved).toBe(true);
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(bobRoom.broadcasterClientId).toBe(bobRoom.clientId);
+    expect(broadcasterEvents).toContainEqual({
+      id: bobRoom.clientId,
+      epoch: 2,
+    });
+
+    // Bob can immediately write ordered state as the newly promoted broadcaster.
+    await bobRoom.state.ordered.phase.set('active');
+    expect(bobRoom.state.phase.get()).toBe('active');
+
+    await bobRoom.leave();
+    await server.close();
+  });
 });

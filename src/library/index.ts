@@ -369,6 +369,7 @@ export class LobbyRoom {
     (broadcasterClientId: string | null, epoch: number) => void
   > = new Set();
   #connectionListeners: Set<(event: RoomConnectionEvent) => void> = new Set();
+  #leaveListeners: Set<() => void> = new Set();
   #descriptionValue: string | null = null;
   #descriptionPersistedValue: string | null = null;
   #descriptionHlc: HlcTimestamp | null = null;
@@ -1937,7 +1938,44 @@ export class LobbyRoom {
 
   async waitForMesh(targetClientIds?: string[]): Promise<void> {
     await this.#mesh.waitForPeers(targetClientIds);
-    if (this.#broadcasterOnlyWs && !this.isBroadcaster) {
+    if (this.#broadcasterOnlyWs && !this.isBroadcaster && !this.#left) {
+      await this.#state.ready;
+      this.detachServerWs();
+    }
+  }
+
+  /**
+   * Resolves once this client is either the active broadcaster itself OR has an
+   * open, authenticated WebRTC mesh link to the current broadcaster. Safely tracks
+   * mid-connect broadcaster changes (including promotion of this client if the
+   * original broadcaster leaves before the mesh finishes connecting).
+   */
+  async waitForBroadcaster(): Promise<void> {
+    const isSatisfied = () =>
+      this.#left ||
+      this.isBroadcaster ||
+      (this.#broadcasterClientId !== null &&
+        this.#mesh.isPeerReady(this.#broadcasterClientId));
+
+    if (!isSatisfied()) {
+      await new Promise<void>((resolve) => {
+        const check = () => {
+          if (isSatisfied()) {
+            unsubBroadcaster();
+            unsubReady();
+            unsubLeft();
+            this.#leaveListeners.delete(check);
+            resolve();
+          }
+        };
+        const unsubBroadcaster = this.onBroadcasterChange(check);
+        const unsubReady = this.#mesh.onPeerReady(check);
+        const unsubLeft = this.#mesh.onPeerLeft(check);
+        this.#leaveListeners.add(check);
+      });
+    }
+
+    if (this.#broadcasterOnlyWs && !this.isBroadcaster && !this.#left) {
       await this.#state.ready;
       this.detachServerWs();
     }
@@ -2066,6 +2104,10 @@ export class LobbyRoom {
       this.#reconnectTimerId = null;
     }
     this.#setConnectionStatus('disconnected', undefined, 0);
+    for (const listener of Array.from(this.#leaveListeners)) {
+      listener();
+    }
+    this.#leaveListeners.clear();
     this.#state.destroy();
     this.#voice.destroy();
     this.#mesh.close();
