@@ -215,6 +215,7 @@ stopMessages();
 
 For the full system design and phased roadmap, see:
   * **[Architecture Design (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Delegated auth codes, Web Crypto peer identity, versioned WebSocket signaling, mesh topology, broadcaster ordering, server-anchored time sync, shared-state SDK, and unidirectional friends/room access control.
+  * **[Shared Data Structures (`docs/DATA_STRUCTURES.md`)](docs/DATA_STRUCTURES.md)** — Supported shared data structures (`room.state`), modification commands, conflict-resolution rules, and proposed concurrent-safe list/set/transaction extensions.
   * **[Implementation Plan (`docs/PLAN.md`)](docs/PLAN.md)** — Phased milestones and deterministic testing targets.
 
 This lobby system employs a hybrid client-server and peer-to-peer architecture:

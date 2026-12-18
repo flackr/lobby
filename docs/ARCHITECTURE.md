@@ -265,7 +265,7 @@ CREATE TABLE base_url_policies (
 
 ## 8. Client SDK (`src/library/`) — Shared State Abstraction
 
-Game authors integrate `dist/lobby.min.js` (or ES module import in tests) to authenticate, manage rooms, and interact with a **shared reactive data structure** modeled after serverless real-time databases.
+Game authors integrate `dist/lobby.min.js` (or ES module import in tests) to authenticate, manage rooms, and interact with a **shared reactive data structure** modeled after serverless real-time databases. For the full reference of supported data structures, modification commands, and planned CRDT sequence/set/transaction extensions, see [DATA_STRUCTURES.md](./DATA_STRUCTURES.md).
 
 ### Conceptual Usage Pattern
 ```ts
