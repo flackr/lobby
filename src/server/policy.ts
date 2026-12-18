@@ -23,12 +23,13 @@ export function normalizePolicyBaseUrl(rawUrl: string): string | null {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
+    const stripped = parsed.pathname.replace(/\/index\.html?$/i, '/');
     const pathname =
-      parsed.pathname === '/'
+      stripped === '/'
         ? '/'
-        : parsed.pathname.endsWith('/')
-          ? parsed.pathname.slice(0, -1)
-          : parsed.pathname;
+        : stripped.endsWith('/')
+          ? stripped.slice(0, -1)
+          : stripped;
     return pathname === '/' ? parsed.origin : `${parsed.origin}${pathname}`;
   } catch {
     return null;

@@ -2421,12 +2421,13 @@ function normalizeScopeUrl(rawUrl: string): string | null {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return null;
     }
+    const stripped = parsed.pathname.replace(/\/index\.html?$/i, '/');
     const path =
-      parsed.pathname === '/'
+      stripped === '/'
         ? ''
-        : parsed.pathname.endsWith('/')
-          ? parsed.pathname.slice(0, -1)
-          : parsed.pathname;
+        : stripped.endsWith('/')
+          ? stripped.slice(0, -1)
+          : stripped;
     return `${parsed.origin}${path}`;
   } catch {
     return null;

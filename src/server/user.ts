@@ -168,10 +168,11 @@ function parseScopes(raw: string): AuthScope[] | null {
 }
 
 function normalizeBasePath(pathname: string): string {
-  if (!pathname || pathname === '/') {
+  const withoutIndex = pathname.replace(/\/index\.html?$/i, '/');
+  if (!withoutIndex || withoutIndex === '/') {
     return '/';
   }
-  return pathname.endsWith('/') ? pathname.slice(0, -1) : pathname;
+  return withoutIndex.endsWith('/') ? withoutIndex.slice(0, -1) : withoutIndex;
 }
 
 function resolveBaseUrl(

@@ -717,4 +717,103 @@ describe('friends, base_url approval policies & room management', () => {
 
     await server.close();
   });
+
+  test('Normalizes trailing /index.html so website and installed PWA share the same base_url and rooms', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+
+    const uiClient = world.createClient();
+    await registerAndGetUser(uiClient, address, 'pwa-user', 'Alice');
+
+    const webClient = world.createClient();
+    const pwaClient = world.createClient();
+
+    // Website authenticates at https://pwa-voice.example/ (no explicit base_url)
+    const webAuthResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: 'https://pwa-voice.example/',
+        scope: 'profile rooms',
+      }),
+    });
+    expect(webAuthResp.status).toBe(200);
+    const webCode = ((await webAuthResp.json()) as { code: string }).code;
+    const webToken = (await (
+      await webClient.fetch(`${address}/api/auth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: webCode,
+          redirect_uri: 'https://pwa-voice.example/',
+        }),
+      })
+    ).json()) as AuthTokenResponse;
+
+    // Installed PWA authenticates at https://pwa-voice.example/index.html
+    const pwaAuthResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: 'https://pwa-voice.example/index.html',
+        scope: 'profile rooms',
+      }),
+    });
+    expect(pwaAuthResp.status).toBe(200);
+    const pwaCode = ((await pwaAuthResp.json()) as { code: string }).code;
+    const pwaToken = (await (
+      await pwaClient.fetch(`${address}/api/auth/token`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: pwaCode,
+          redirect_uri: 'https://pwa-voice.example/index.html',
+        }),
+      })
+    ).json()) as AuthTokenResponse;
+
+    expect(webToken.baseUrl).toBe('https://pwa-voice.example');
+    expect(pwaToken.baseUrl).toBe('https://pwa-voice.example');
+
+    // Room created on the website is visible and joinable from the installed PWA!
+    const createResp = await webClient.fetch(`${address}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${webToken.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Website Voice Room',
+        visibility: 'public',
+        persistence_mode: 'p2p_only',
+      }),
+    });
+    expect(createResp.status).toBe(200);
+    const createdRoom = ((await createResp.json()) as { room: RoomSummary })
+      .room;
+
+    const listResp = await pwaClient.fetch(`${address}/api/rooms`, {
+      headers: { Authorization: `Bearer ${pwaToken.token}` },
+    });
+    expect(listResp.status).toBe(200);
+    const pwaRooms = ((await listResp.json()) as { rooms: RoomSummary[] })
+      .rooms;
+    expect(pwaRooms.some((r) => r.id === createdRoom.id)).toBe(true);
+
+    const joinResp = await pwaClient.fetch(
+      `${address}/api/rooms/${createdRoom.id}/join`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${pwaToken.token}` },
+      }
+    );
+    expect(joinResp.status).toBe(200);
+
+    await server.close();
+  });
 });
