@@ -35,6 +35,51 @@ export interface DailyStatisticsRow {
   log: string;
 }
 
+export interface UsageStatsPoint {
+  period: string;
+  totalUsers: number;
+  activeUsers: number;
+  activeRooms: number;
+  createdRooms: number;
+}
+
+export interface UsageStatsSnapshot {
+  current: {
+    totalUsers: number;
+    totalRooms: number;
+    dailyActiveUsers: number;
+    dailyActiveRooms: number;
+    weeklyActiveUsers: number;
+    weeklyActiveRooms: number;
+    monthlyActiveUsers: number;
+    monthlyActiveRooms: number;
+    createdRoomsLast24h: number;
+    createdRoomsLast7d: number;
+    createdRoomsLast30d: number;
+  };
+  daily: UsageStatsPoint[];
+  weekly: UsageStatsPoint[];
+  monthly: UsageStatsPoint[];
+}
+
+function toUtcDayKey(d: Date): string {
+  return d.toISOString().slice(0, 10);
+}
+
+function toUtcWeekKey(d: Date): string {
+  const copy = new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate())
+  );
+  const day = copy.getUTCDay(); // 0=Sun..6=Sat
+  const diffToMonday = day === 0 ? -6 : 1 - day;
+  copy.setUTCDate(copy.getUTCDate() + diffToMonday);
+  return copy.toISOString().slice(0, 10);
+}
+
+function toUtcMonthKey(d: Date): string {
+  return d.toISOString().slice(0, 7);
+}
+
 export class MaintenanceHandler {
   #config: MaintenanceHandlerConfig;
   #intervalId: number | null = null;
@@ -226,5 +271,185 @@ export class MaintenanceHandler {
       ]
     );
     return upsertRes.rows[0];
+  }
+
+  async getUsageStatistics(): Promise<UsageStatsSnapshot> {
+    const currentRes = await this.#config.db.query<{
+      total_users: string;
+      total_rooms: string;
+      daily_active_users: string;
+      weekly_active_users: string;
+      monthly_active_users: string;
+      daily_active_rooms: string;
+      weekly_active_rooms: string;
+      monthly_active_rooms: string;
+      created_rooms_24h: string;
+      created_rooms_7d: string;
+      created_rooms_30d: string;
+      current_time: string | Date;
+    }>(`
+      SELECT
+        (SELECT COUNT(*) FROM users) AS total_users,
+        (SELECT COUNT(*) FROM rooms WHERE closed_at IS NULL) AS total_rooms,
+        (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '1 day') AS daily_active_users,
+        (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '7 days') AS weekly_active_users,
+        (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '30 days') AS monthly_active_users,
+        (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '1 day') AS daily_active_rooms,
+        (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '7 days') AS weekly_active_rooms,
+        (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '30 days') AS monthly_active_rooms,
+        (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '1 day') AS created_rooms_24h,
+        (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '7 days') AS created_rooms_7d,
+        (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '30 days') AS created_rooms_30d,
+        now() AS current_time;
+    `);
+    const cur = currentRes.rows[0];
+    const nowDate = new Date(cur.current_time);
+    const current = {
+      totalUsers: Number(cur.total_users),
+      totalRooms: Number(cur.total_rooms),
+      dailyActiveUsers: Number(cur.daily_active_users),
+      dailyActiveRooms: Number(cur.daily_active_rooms),
+      weeklyActiveUsers: Number(cur.weekly_active_users),
+      weeklyActiveRooms: Number(cur.weekly_active_rooms),
+      monthlyActiveUsers: Number(cur.monthly_active_users),
+      monthlyActiveRooms: Number(cur.monthly_active_rooms),
+      createdRoomsLast24h: Number(cur.created_rooms_24h),
+      createdRoomsLast7d: Number(cur.created_rooms_7d),
+      createdRoomsLast30d: Number(cur.created_rooms_30d),
+    };
+
+    const historyRes = await this.#config.db.query<DailyStatisticsRow>(
+      `SELECT time, total_users, daily_active_users, daily_active_rooms,
+              weekly_active_users, weekly_active_rooms,
+              monthly_active_users, monthly_active_rooms,
+              created_rooms
+       FROM daily_statistics
+       WHERE time >= date_trunc('day', now()) - INTERVAL '365 days'
+       ORDER BY time ASC;`
+    );
+
+    const dailyMap = new Map<string, UsageStatsPoint>();
+    const weeklyMap = new Map<string, UsageStatsPoint>();
+    const monthlyMap = new Map<string, UsageStatsPoint>();
+
+    for (const row of historyRes.rows) {
+      const rowDate = new Date(row.time);
+      const dayKey = toUtcDayKey(rowDate);
+      const weekKey = toUtcWeekKey(rowDate);
+      const monthKey = toUtcMonthKey(rowDate);
+
+      dailyMap.set(dayKey, {
+        period: dayKey,
+        totalUsers: Number(row.total_users),
+        activeUsers: Number(row.daily_active_users),
+        activeRooms: Number(row.daily_active_rooms),
+        createdRooms: Number(row.created_rooms),
+      });
+
+      const prevWeek = weeklyMap.get(weekKey);
+      if (prevWeek) {
+        prevWeek.totalUsers = Number(row.total_users);
+        prevWeek.activeUsers = Math.max(
+          prevWeek.activeUsers,
+          Number(row.weekly_active_users)
+        );
+        prevWeek.activeRooms = Math.max(
+          prevWeek.activeRooms,
+          Number(row.weekly_active_rooms)
+        );
+        prevWeek.createdRooms += Number(row.created_rooms);
+      } else {
+        weeklyMap.set(weekKey, {
+          period: weekKey,
+          totalUsers: Number(row.total_users),
+          activeUsers: Number(row.weekly_active_users),
+          activeRooms: Number(row.weekly_active_rooms),
+          createdRooms: Number(row.created_rooms),
+        });
+      }
+
+      const prevMonth = monthlyMap.get(monthKey);
+      if (prevMonth) {
+        prevMonth.totalUsers = Number(row.total_users);
+        prevMonth.activeUsers = Math.max(
+          prevMonth.activeUsers,
+          Number(row.monthly_active_users)
+        );
+        prevMonth.activeRooms = Math.max(
+          prevMonth.activeRooms,
+          Number(row.monthly_active_rooms)
+        );
+        prevMonth.createdRooms += Number(row.created_rooms);
+      } else {
+        monthlyMap.set(monthKey, {
+          period: monthKey,
+          totalUsers: Number(row.total_users),
+          activeUsers: Number(row.monthly_active_users),
+          activeRooms: Number(row.monthly_active_rooms),
+          createdRooms: Number(row.created_rooms),
+        });
+      }
+    }
+
+    // Merge live current-period metrics so the charts are always up to date
+    // even before the next scheduled daily_statistics rollup runs.
+    const todayKey = toUtcDayKey(nowDate);
+    dailyMap.set(todayKey, {
+      period: todayKey,
+      totalUsers: current.totalUsers,
+      activeUsers: current.dailyActiveUsers,
+      activeRooms: current.dailyActiveRooms,
+      createdRooms: current.createdRoomsLast24h,
+    });
+
+    const thisWeekKey = toUtcWeekKey(nowDate);
+    const existingWeek = weeklyMap.get(thisWeekKey);
+    weeklyMap.set(thisWeekKey, {
+      period: thisWeekKey,
+      totalUsers: current.totalUsers,
+      activeUsers: Math.max(
+        existingWeek?.activeUsers ?? 0,
+        current.weeklyActiveUsers
+      ),
+      activeRooms: Math.max(
+        existingWeek?.activeRooms ?? 0,
+        current.weeklyActiveRooms
+      ),
+      createdRooms: Math.max(
+        existingWeek?.createdRooms ?? 0,
+        current.createdRoomsLast7d
+      ),
+    });
+
+    const thisMonthKey = toUtcMonthKey(nowDate);
+    const existingMonth = monthlyMap.get(thisMonthKey);
+    monthlyMap.set(thisMonthKey, {
+      period: thisMonthKey,
+      totalUsers: current.totalUsers,
+      activeUsers: Math.max(
+        existingMonth?.activeUsers ?? 0,
+        current.monthlyActiveUsers
+      ),
+      activeRooms: Math.max(
+        existingMonth?.activeRooms ?? 0,
+        current.monthlyActiveRooms
+      ),
+      createdRooms: Math.max(
+        existingMonth?.createdRooms ?? 0,
+        current.createdRoomsLast30d
+      ),
+    });
+
+    const sortAndSlice = (map: Map<string, UsageStatsPoint>, limit: number) =>
+      Array.from(map.values())
+        .sort((a, b) => a.period.localeCompare(b.period))
+        .slice(-limit);
+
+    return {
+      current,
+      daily: sortAndSlice(dailyMap, 30),
+      weekly: sortAndSlice(weeklyMap, 12),
+      monthly: sortAndSlice(monthlyMap, 12),
+    };
   }
 }

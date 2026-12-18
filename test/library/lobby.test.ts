@@ -4,7 +4,10 @@ import { MockEnvironment } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
 import type { ClockAPI } from '../../src/common/interfaces.ts';
+import type { WireMessage } from '../../src/common/protocol.ts';
 import { LobbyClient } from '../../src/library/index.ts';
+import type { PeerPingUpdateEvent } from '../../src/library/index.ts';
+import { MockClock } from '../mock/clock.ts';
 
 function skewedClockApi(skewMs: number): ClockAPI {
   const api = clock.api();
@@ -760,6 +763,234 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     expect(entry2?.play_time_ms).toBeLessThan(7_000);
 
     await Promise.all([aliceRejoined.leave(), aliceRoom2.leave()]);
+    await server.close();
+  });
+
+  test('Computes exact 2-way P2P RTTs via shared unclamped deltas (canceling clock drift) with single-packet subset rotation and zero post-join WS pings', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://peer-ping.example/game';
+
+    // Manual timer clock for periodic peerPingIntervalMs while network runs on shared autoAdvance clock.
+    const pingTimerClock = new MockClock({ autoAdvance: false });
+    const dynamicDrift = { alice: 0, bob: 0, carol: 0 };
+    const makeHybridClock = (
+      name: 'alice' | 'bob' | 'carol',
+      initialSkewMs: number
+    ): ClockAPI => {
+      const base = clock.api();
+      const timers = pingTimerClock.api();
+      return {
+        ...base,
+        setInterval: timers.setInterval,
+        clearInterval: timers.clearInterval,
+        performance: {
+          now: () => base.performance.now() + initialSkewMs + dynamicDrift[name],
+        },
+      };
+    };
+
+    const wsPingCounts = { alice: 0, bob: 0, carol: 0 };
+    const makePlayer = async (
+      name: 'alice' | 'bob' | 'carol',
+      username: string,
+      alias: string,
+      latency: number,
+      initialSkewMs: number,
+      maxPeerPingBytes?: number
+    ) => {
+      const ui = world.createClient();
+      const net = world.createClient({ latency });
+      const keys = await generateUserKeyPair();
+      const fd = new FormData();
+      fd.set('username', username);
+      fd.set('password', 'supersecret');
+      fd.set('alias', alias);
+      fd.set('algorithm', keys.algorithm);
+      fd.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+      fd.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+      expect(
+        (await ui.fetch(`${address}/api/register`, { method: 'POST', body: fd }))
+          .status
+      ).toBe(200);
+
+      const OrigWS = net.WebSocket;
+      const SpyWS = function (
+        this: unknown,
+        url: string,
+        protocols?: string | string[]
+      ) {
+        const ws = new OrigWS(url, protocols);
+        const origSend = ws.send.bind(ws);
+        ws.send = (raw: string | Buffer) => {
+          if (typeof raw === 'string') {
+            const msg = JSON.parse(raw) as WireMessage;
+            if (msg.type === 'ping') {
+              wsPingCounts[name]++;
+            }
+          }
+          origSend(raw);
+        };
+        return ws;
+      } as unknown as typeof OrigWS;
+
+      const sdk = new LobbyClient({
+        serverUrl: address,
+        baseUrl,
+        fetch: net.fetch.bind(net),
+        WebSocket: SpyWS,
+        RTCPeerConnection: net.RTCPeerConnection,
+        clock: makeHybridClock(name, initialSkewMs),
+        peerPingIntervalMs: 10_000,
+        ...(maxPeerPingBytes !== undefined ? { maxPeerPingBytes } : {}),
+        wsKeepaliveIntervalMs: 0,
+      });
+
+      const redirectUri = `${baseUrl}/cb`;
+      const approveResp = await ui.fetch(`${address}/api/auth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: redirectUri,
+          base_url: baseUrl,
+          scope: 'profile rooms',
+        }),
+      });
+      const { code } = (await approveResp.json()) as { code: string };
+      await sdk.exchangeAuthCode({ code, redirectUri });
+      return { sdk, net };
+    };
+
+    // True 2-way RTTs:
+    // Alice(20) <-> Bob(40)   = 2 * 30 = 60ms
+    // Alice(20) <-> Carol(60) = 2 * 40 = 80ms
+    // Bob(40)   <-> Carol(60) = 2 * 50 = 100ms
+    // Give Alice a tight maxPeerPingBytes=72 so each beacon fits at most 1 peer delta,
+    // verifying single-packet capping and round-robin shifting subsets!
+    const alice = await makePlayer('alice', 'pping-alice', 'Alice', 20, -5_000, 72);
+    const bob = await makePlayer('bob', 'pping-bob', 'Bob', 40, 9_000);
+    const carol = await makePlayer('carol', 'pping-carol', 'Cathy', 60, 1_500);
+
+    const created = await alice.sdk.createRoom({
+      name: 'Peer Ping Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const alicePingEvents: PeerPingUpdateEvent[] = [];
+    aliceRoom.onPeerPingUpdate((ev) => alicePingEvents.push(ev));
+
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const carolRoom = await carol.sdk.joinRoom({ roomId: created.id });
+
+    // Spy on transient beacons received by Bob from Alice to verify packet-size cap & rotation.
+    const aliceBeaconsSeenByBob: Array<{
+      bytes: number;
+      deltaKeys: string[];
+    }> = [];
+    bobRoom.mesh.onMessage((fromClientId, channel, data) => {
+      if (
+        fromClientId === aliceRoom.clientId &&
+        channel === 'transient' &&
+        data &&
+        typeof data === 'object' &&
+        (data as { __lobbyPing?: string }).__lobbyPing === 'time'
+      ) {
+        const raw = JSON.stringify(data);
+        const d = (data as { d?: Record<string, number> }).d;
+        aliceBeaconsSeenByBob.push({
+          bytes: raw.length,
+          deltaKeys: d ? Object.keys(d) : [],
+        });
+      }
+    });
+
+    const allIds = [aliceRoom.clientId, bobRoom.clientId, carolRoom.clientId];
+    await Promise.all([
+      aliceRoom.waitForMesh(allIds),
+      bobRoom.waitForMesh(allIds),
+      carolRoom.waitForMesh(allIds),
+    ]);
+    await clock.advanceUntilIdle();
+
+    // Only the initial init-ping ran over WS on join!
+    expect(wsPingCounts).toEqual({ alice: 1, bob: 1, carol: 1 });
+
+    // Inject +250ms of post-join clock drift on Alice's local clock!
+    // Tick 1 observes the new post-drift deltas on all peers; ticks 2-3 rotate
+    // Alice's 1-entry shifting subset across both Bob and Carol so every peer
+    // receives fresh reciprocal deltas and cancels the +250ms drift completely!
+    dynamicDrift.alice = 250;
+
+    await pingTimerClock.advanceBy(10_000);
+    await clock.advanceUntilIdle();
+    aliceBeaconsSeenByBob.length = 0;
+    await pingTimerClock.advanceBy(10_000);
+    await clock.advanceUntilIdle();
+    await pingTimerClock.advanceBy(10_000);
+    await clock.advanceUntilIdle();
+
+    // Verify every capped beacon from Alice stayed within 1 delta entry & rotated across both peers!
+    expect(aliceBeaconsSeenByBob.length).toBe(2);
+    for (const b of aliceBeaconsSeenByBob) {
+      expect(b.deltaKeys.length).toBe(1);
+      expect(b.bytes).toBeLessThanOrEqual(72);
+    }
+    expect(
+      new Set(aliceBeaconsSeenByBob.flatMap((b) => b.deltaKeys))
+    ).toEqual(new Set([bobRoom.clientId, carolRoom.clientId]));
+
+    // Every peer knows exact 2-way RTTs (clock drift canceled!) for BOTH direct and third-party pairs!
+    expect(aliceRoom.getPeerPing(bobRoom.clientId)).toBe(60);
+    expect(aliceRoom.getPeerPing(carolRoom.clientId)).toBe(80);
+    expect(aliceRoom.getPairPing(aliceRoom.clientId, aliceRoom.clientId)).toBe(0);
+    expect(aliceRoom.getPairPing(bobRoom.clientId, carolRoom.clientId)).toBe(100);
+
+    expect(bobRoom.getPeerPing(aliceRoom.clientId)).toBe(60);
+    expect(bobRoom.getPeerPing(carolRoom.clientId)).toBe(100);
+    expect(bobRoom.getPairPing(aliceRoom.clientId, carolRoom.clientId)).toBe(80);
+
+    expect(carolRoom.getPeerPing(aliceRoom.clientId)).toBe(80);
+    expect(carolRoom.getPeerPing(bobRoom.clientId)).toBe(100);
+    expect(carolRoom.getPairPing(aliceRoom.clientId, bobRoom.clientId)).toBe(60);
+
+    // Change Bob's latency from 40 -> 80ms:
+    // Alice(20) <-> Bob(80) = 100ms, Bob(80) <-> Carol(60) = 140ms.
+    // Tick 1 observes the new deltas; ticks 2-3 rotate Alice's 1-entry slice to propagate them.
+    bob.net.latency = 80;
+    await pingTimerClock.advanceBy(10_000);
+    await clock.advanceUntilIdle();
+    await pingTimerClock.advanceBy(10_000);
+    await clock.advanceUntilIdle();
+    await pingTimerClock.advanceBy(10_000);
+    await clock.advanceUntilIdle();
+
+    expect(aliceRoom.getPeerPing(bobRoom.clientId)).toBe(100);
+    expect(bobRoom.getPeerPing(aliceRoom.clientId)).toBe(100);
+    expect(aliceRoom.getPairPing(bobRoom.clientId, carolRoom.clientId)).toBe(140);
+    expect(bobRoom.getPeerPing(carolRoom.clientId)).toBe(140);
+    // Zero additional WS pings were sent!
+    expect(wsPingCounts).toEqual({ alice: 1, bob: 1, carol: 1 });
+
+    // When Bob leaves, Alice clears Bob's RTT and emits rttMs: null.
+    await bobRoom.leave();
+    await clock.advanceUntilIdle();
+
+    expect(aliceRoom.getPeerPing(bobRoom.clientId)).toBeNull();
+    expect(aliceRoom.getPairPing(bobRoom.clientId, carolRoom.clientId)).toBeNull();
+    expect(aliceRoom.getPeerPings()).toEqual({ [carolRoom.clientId]: 80 });
+    expect(alicePingEvents[alicePingEvents.length - 1]).toEqual({
+      clientId: bobRoom.clientId,
+      userId: bobRoom.userId,
+      rttMs: null,
+      pings: { [carolRoom.clientId]: 80 },
+    });
+
+    await Promise.all([aliceRoom.leave(), carolRoom.leave()]);
     await server.close();
   });
 });

@@ -309,6 +309,14 @@ export class MockClient {
     return this.#options.ip;
   }
 
+  get latency(): number {
+    return this.#options.latency;
+  }
+
+  set latency(value: number) {
+    this.#options.latency = value;
+  }
+
   constructor(environment: MockEnvironment, options: Partial<ClientOptions>) {
     this.#environment = environment;
     this.#options = { ...this.#options, ...options };

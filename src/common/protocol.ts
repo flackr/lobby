@@ -38,6 +38,7 @@ export interface WelcomePayload {
 
 export interface PingPayload {
   clientSendTime: number;
+  stats?: StatsReportPayload;
 }
 
 export interface PongPayload {

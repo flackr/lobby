@@ -138,10 +138,10 @@ All messages use a compact JSON envelope (extensible to binary/CBOR in a future 
 ```
 
 Core message categories (v1):
-- **Session & Time Sync:** `welcome`, `ping` / `pong` (carrying `clientSendTime`, `serverTime` for clock-offset estimation), `error`.
-- **Room Membership & Presence:** `room.join`, `room.joined` (returns current peer list, peer public keys, current broadcaster + epoch, latest snapshot pointer), `room.leave`, `room.peer_joined`, `room.peer_left`.
-- **WebRTC Signaling:** `signal.offer`, `signal.answer`, `signal.ice` (addressed to a target `peerId` / `clientId`).
-- **Broadcaster Coordination & Persistence:** `broadcaster.assigned` (`{ broadcasterClientId, epoch }`), `broadcaster.claim`, `events.commit` (broadcaster submits ordered batch to server), `events.committed` (server confirms persistence + assigned DB sequence range), `snapshot.commit`.
+- **Session, Time Sync & Idle Keepalive:** `welcome`, `ping` / `pong` (carrying integer-ms `clientSendTime`, `serverTime`, and room-scoped `roomTime`, plus optional piggybacked broadcaster `stats`), `error`. After the initial join sync, clients use an idle-reset keepalive timer (default 45s in browsers) so WebSocket `ping` frames are only sent when the socket has been completely idle.
+- **Room Membership, Presence & Metadata:** `room.join`, `room.joined` (returns current peer list, peer public keys, current broadcaster + epoch, room `play_time_ms`, latest snapshot pointer), `room.leave`, `room.detach` (allows non-broadcasters to drop their server WS while staying on the P2P mesh), `room.update` (broadcaster persists synced `room.description`), `room.peer_joined`, `room.peer_left`.
+- **WebRTC Signaling & Relay:** `signal.offer`, `signal.answer`, `signal.ice` (addressed to a target `peerId` / `clientId`), and `signal.relay` (WS fallback when direct WebRTC fails).
+- **Broadcaster Coordination & Persistence:** `broadcaster.assigned` (`{ broadcasterClientId, epoch }`), `broadcaster.claim`, `events.commit` (broadcaster submits ordered batch to server), `events.committed` (server confirms persistence + assigned DB sequence range), `snapshot.commit`, and legacy `stats.report` (superseded by piggybacking `stats` on broadcaster `ping`).
 
 ---
 
@@ -159,7 +159,7 @@ Core message categories (v1):
 - **Long-term WS offloading:**
   - Initially, all peers maintain a WebSocket connection for signaling and presence.
   - Long-term, once a non-broadcaster peer has joined the mesh and received peer connections, **only the broadcaster needs to maintain a persistent WebSocket connection to the Lobby server**. Other peers can disconnect their WS and reconnect on demand (e.g., if they lose contact with the broadcaster and need to request/claim a new broadcaster epoch, or to discover newly joining peers relayed through the broadcaster).
-- **Failover:** If the broadcaster disconnects or misses heartbeats, remaining peers reconnect/notify the server, the server increments `epoch`, nominates the next eligible peer, and notifies the room. Any stale broadcaster attempting to commit under an old `epoch` is rejected by the server (`409 Stale Epoch`).
+- **Failover & Future Broadcaster Selection:** If the broadcaster disconnects or misses heartbeats, remaining peers reconnect/notify the server, the server increments `epoch`, nominates the next eligible peer, and notifies the room. Any stale broadcaster attempting to commit under an old `epoch` is rejected by the server (`409 Stale Epoch`). Longer term, pairwise P2P RTT telemetry collected by peers (Section 6.2) enables selecting the lowest-latency / best-connected peer as broadcaster.
 
 ---
 
@@ -181,15 +181,25 @@ Lobby supports three event classes mapped onto separate WebRTC data channels and
 3. Peers verify both the originator signature and broadcaster signature/epoch, apply events strictly in `seq` order, and emit local change notifications.
 4. Once acknowledged by the broadcaster (and, in `persisted` rooms when requested, confirmed persisted by the server), the originator's confirmation Promise resolves.
 
-### 6.2 Time Synchronization & Eventually Consistent Transactions
-To minimize clock drift between clients:
-- **Server-Anchored Time Offset:** On connect (and periodically via `ping`/`pong`), each client measures RTT and computes `clockOffset = serverTime - (localNow - rtt/2)` using `ClockAPI.performance.now()`. All timestamps are expressed in **estimated server time**.
-- **Hybrid Logical Clock (HLC):** Each eventually consistent event carries an HLC timestamp `(physicalMs, logicalCounter, peerId)` where `physicalMs` is anchored to server-adjusted time and advances monotonically whenever a peer receives a higher timestamp from another peer. This ensures:
-  - Timestamps closely reflect true server time across all clients.
+### 6.2 Per-Room Active Play-Time Clock, Pairwise P2P RTT & Eventually Consistent Transactions
+To avoid wall-clock shifts and minimize drift between clients:
+- **Per-Room Monotonic Play-Time Clock (`room.now()`):** Each room maintains an independent monotonic `play_time_ms` clock starting at `0` when the room is created. It advances using monotonic `performance.now()` deltas only while at least one peer is connected, freezes and persists to `rooms.play_time_ms` when the room empties, and resumes seamlessly on rejoin—making gameplay timers immune to wall-clock adjustments (DST/NTP jumps) and isolating rooms from each other. On `joinRoom()`, each client runs a single integer-ms RTT-compensated `ping`/`pong` to anchor `ServerTimeSync` to the room's current `play_time_ms`.
+- **Pairwise 2-Way P2P RTT via Shared Unclamped Deltas:**
+  - Rather than pinging the Lobby server to measure gameplay latency, each connected peer periodically broadcasts a compact internal control beacon over the WebRTC `transient` channel (default every 10s in browsers, plus an immediate reciprocal exchange on initial peer connect):
+    ```json
+    { "__lobbyPing": "time", "t": 123456, "d": { "c-2": 18, "c-3": -190 } }
+    ```
+    where `t` is the sender's integer-ms `room.now()` and `d` maps peer `clientId`s to the sender's most recent **unclamped** one-way timestamp delta ($\Delta_{P \to \text{me}} = \text{round}(\text{myNow} - t_P)$).
+  - Adding reciprocal deltas cancels any clock offset or drift completely:
+    $$\Delta_{A \to B} + \Delta_{B \to A} = (d_{AB} + \varepsilon_B - \varepsilon_A) + (d_{BA} + \varepsilon_A - \varepsilon_B) = d_{AB} + d_{BA} = \text{RTT}_{AB}$$
+  - **Single-Packet Cap & Shifting Subset:** To prevent large rooms from fragmenting beacons across multiple UDP/SCTP packets (which would inflate measured latency), beacons are capped to `maxPeerPingBytes` (default **900 bytes**). When a peer tracks more neighbors than fit in one packet, a round-robin cursor rotates a shifting subset of `d` entries across successive ticks, and receivers merge incoming slices into their pairwise delta table.
+  - **Developer Isolation & API:** Internal Lobby control payloads (`__lobbyPing`, `__lobbyStats`, `__lobbyRoomMeta`, `__lobbyVoice`) are filtered out by `SharedState` (`room.state`) so they never appear in developer state or trigger `room.state.*.on(...)` listeners. Games read peer RTTs through `room.getPeerPing(clientId)`, `room.getPeerPings()`, `room.getPairPing(clientIdA, clientIdB)`, and `room.onPeerPingUpdate(listener)`.
+- **Hybrid Logical Clock (HLC):** Each eventually consistent event carries an HLC timestamp `(physicalMs, logicalCounter, peerId)` where `physicalMs` is anchored to `room.now()` and advances monotonically whenever a peer receives a higher timestamp from another peer. This ensures:
+  - Timestamps closely reflect synchronized room time across all clients.
   - Ties and small residual clock skews still produce a **deterministic, identical total order** on every peer.
 - **Built-in Eventually Consistent Transaction Types:**
-  - **Last-Write-Wins (LWW) Assignment:** Setting a scalar/object field (`state.set('round.topic', 'cats')`) where the highest HLC timestamp wins.
-  - **Additive / Commutative Accumulators (e.g., Votes, Counters, Sets):** Operations such as incrementing/adding values (`state.add('votes.optionA', 1)` or per-user vote maps / PN-Counters) and set additions/removals that converge identically regardless of message arrival order.
+  - **Last-Write-Wins (LWW) Assignment:** Setting a scalar/object field (`state.round.topic.set('cats')`) where the highest `(orderedSeq, hlc)` wins.
+  - **Additive / Commutative Accumulators (e.g., Votes, Counters):** Operations such as incrementing/adding values (`state.votes.at('optionA').add(1)`) that converge identically regardless of message arrival order.
 
 ### 6.3 Periodic Snapshots, Peer-Only Mode & Async Replay
 Rooms operate in one of two persistence modes (constrained by the `base_url` approval policy in Section 7.3):
@@ -301,11 +311,18 @@ game.transient.cursors.at(room.clientId).set({ x: 42, y: 108 }); // Transient un
 - Tracked sequentially in `database_migrations(version_number, applied_at, description)`.
 - An idempotent `npm run initialize` / migration runner applies pending schema versions in order both in production and in `MockDB` tests.
 
-### 9.2 Scheduled Maintenance & Statistics
-- Background maintenance runs on `ClockAPI` timers inside `Server` (so tests can trigger cleanup deterministically with `clock.advanceBy(...)`):
+### 9.2 Scheduled Maintenance, Server Reporting Policy & Statistics
+- **Server Reporting Policy (Minimal Background Traffic):**
+  - **Idle-Only WebSocket Keepalive:** After the initial join `ping`, clients only send a WebSocket `ping` if no server WS message has been received for `wsKeepaliveIntervalMs` (default **45s** in browsers), purely to prevent reverse-proxy idle timeouts and detect half-open sockets. Non-broadcasters using `broadcasterOnlyWs: true` detach their WS and send zero background traffic.
+  - **Aggregated P2P Telemetry:** Non-broadcasters never report P2P traffic directly to the server; instead, they forward compact `{ __lobbyStats: 'p2p', messages, bytes }` deltas to the active broadcaster over the WebRTC `transient` channel (default every **45s**). The broadcaster aggregates all room P2P deltas and **piggybacks** them onto its next 45s keepalive `ping` (omitting `stats` if no P2P traffic occurred). The server validates that the sender is the active broadcaster for the current `epoch` and ignores spoofed/stale reports.
+  - **State & Metadata Reporting:** In `p2p_only` rooms, zero game events or snapshots are sent to the server; only explicit `room.description.set(...)` updates (persisted via broadcaster `room.update`) and room `play_time_ms` checkpoints on room empty touch PostgreSQL. In `persisted` rooms, the broadcaster additionally submits `events.commit` and periodic `snapshot.commit`.
+- **Scheduled Maintenance & Rollups:** Background maintenance runs on `ClockAPI` timers inside `Server` (so tests can trigger cleanup deterministically with `clock.advanceBy(...)`):
   - Delete expired `verification_emails` and expired OAuth `auth_codes`.
   - Prune unverified users (`unverifiedUserDays`), inactive sessions (`inactiveSessionDays`), inactive users (`inactiveUserDays`), and inactive rooms (`inactiveRoomDays`).
   - Record daily rollups into `daily_statistics`.
+- **Telemetry Dashboard (`/stats`):**
+  - **Live Tab (`/ws?stream=stats` & `GET /api/stats`):** Streams real-time active rooms, active players, server HTTP/WS message & bandwidth rates, and broadcaster-aggregated P2P message & bandwidth rates over a rolling 50s window.
+  - **Daily / Weekly / Monthly Tabs (`GET /api/stats/history`):** Combines historical `daily_statistics` rollups with live current-period database queries to chart active users, active rooms, total users/rooms, and room creation trends across 30 days, 12 weeks, and 12 months.
 
 ### 9.3 Security & Hardening
 - **CORS:** Replace wildcard `Access-Control-Allow-Origin: *` on authenticated routes with strict origin handling and `Authorization: Bearer` tokens for cross-origin game APIs.

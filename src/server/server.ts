@@ -422,6 +422,15 @@ export class Server {
       res.end(JSON.stringify(this.#signalingHandler.getLiveStats()));
       return;
     }
+    if (reqPath === '/api/stats/history' && req.method === 'GET') {
+      const usage = await this.#maintenanceHandler.getUsageStatistics();
+      res.writeHead(200, {
+        ...headers,
+        'Content-Type': 'application/json',
+      });
+      res.end(JSON.stringify(usage));
+      return;
+    }
     if (req.url == '/api/register' && req.method == 'POST') {
       const form = formidable({});
       let data: RegistrationData = {

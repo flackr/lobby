@@ -4,8 +4,10 @@ import { generateUserKeyPair } from '../../src/common/crypto.ts';
 import {
   PROTOCOL_VERSION,
   type LiveStatsSnapshot,
+  type PingPayload,
   type WireMessage,
 } from '../../src/common/protocol.ts';
+import type { UsageStatsSnapshot } from '../../src/server/maintenance.ts';
 import type { UserInfo } from '../../src/common/types.ts';
 import { LobbyClient } from '../../src/library/index.ts';
 import { initializeDatabase } from '../../src/server/db.ts';
@@ -96,6 +98,10 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     const html = await htmlResp.text();
     expect(html).toContain('Lobby Live Activity');
     expect(html).toContain('/ws?stream=stats');
+    expect(html).toContain('/api/stats/history');
+    expect(html).toContain('data-tab="daily"');
+    expect(html).toContain('data-tab="weekly"');
+    expect(html).toContain('data-tab="monthly"');
 
     const initialApiResp = await viewer.fetch(`${address}/api/stats`);
     expect(initialApiResp.status).toBe(200);
@@ -298,6 +304,205 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(updates.length).toBe(countAfterClose);
 
     await server.close();
+    await db.close();
+  }, 15_000);
+
+  test('piggybacks broadcaster P2P stats onto keepalive ping with integer ms timestamps and serves daily/weekly/monthly /api/stats/history', async () => {
+    const manualClock = new MockClock({ autoAdvance: true });
+    const db = new MockDB({
+      clock: manualClock,
+      setup: async (pg) => {
+        await initializeDatabase(pg);
+        await pg.query(
+          `INSERT INTO safe_names (name) VALUES ('alice'), ('bob') ON CONFLICT DO NOTHING;`
+        );
+      },
+    });
+    await db.initialized;
+
+    const world = new MockEnvironment(manualClock);
+    const serverHost = world.createClient({ address: 'stats-piggy.example' });
+    const server = new Server({
+      hostname: 'stats-piggy.example',
+      port: 8000,
+      emailFrom: 'no-reply@stats-piggy.example',
+      keyEncryptionSecret: 'stats-secret',
+      db,
+      clock: manualClock.api(),
+      transport: new MockTransport(),
+      createServer: serverHost.createServer,
+      WebSocketServer: serverHost.WebSocketServer,
+      bcryptSaltRounds: 4,
+      defaultBaseUrlApproval: 'p2p_only',
+      statsStreamIntervalMs: 0,
+      statsRateWindowMs: 30_000,
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://stats-piggy-game.example';
+
+    // Capture outbound WS messages from Alice to verify stats piggyback on ping with integer ms timestamps.
+    const sentPingPayloads: PingPayload[] = [];
+    let separateStatsReportCount = 0;
+
+    const makePlayer = async (
+      username: string,
+      alias: string,
+      spyOutbound: boolean
+    ) => {
+      const ui = world.createClient();
+      const net = world.createClient({ latency: 10 });
+      const keys = await generateUserKeyPair();
+      const fd = new FormData();
+      fd.set('username', username);
+      fd.set('password', 'supersecret');
+      fd.set('alias', alias);
+      fd.set('algorithm', keys.algorithm);
+      fd.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+      fd.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+      expect(
+        (await ui.fetch(`${address}/api/register`, { method: 'POST', body: fd }))
+          .status
+      ).toBe(200);
+
+      const OrigWS = net.WebSocket;
+      const WrappedWS = spyOutbound
+        ? (function (this: unknown, url: string, protocols?: string | string[]) {
+            const ws = new OrigWS(url, protocols);
+            const origSend = ws.send.bind(ws);
+            ws.send = (raw: string | Buffer) => {
+              if (typeof raw === 'string') {
+                const m = JSON.parse(raw) as WireMessage;
+                if (m.type === 'ping' && m.payload) {
+                  sentPingPayloads.push(m.payload as PingPayload);
+                } else if (m.type === 'stats.report') {
+                  separateStatsReportCount++;
+                }
+              }
+              origSend(raw);
+            };
+            return ws;
+          } as unknown as typeof OrigWS)
+        : OrigWS;
+
+      // Introduce fractional sub-ms performance.now() to confirm rounding to integer ms!
+      const baseApi = manualClock.api();
+      const fractionalClock = {
+        ...baseApi,
+        performance: {
+          now: () => baseApi.performance.now() + 0.375,
+        },
+      };
+
+      const sdk = new LobbyClient({
+        serverUrl: address,
+        fetch: net.fetch.bind(net),
+        WebSocket: WrappedWS,
+        RTCPeerConnection: net.RTCPeerConnection,
+        clock: fractionalClock,
+        autoStatsReporting: true,
+        statsReportIntervalMs: 0,
+        wsKeepaliveIntervalMs: 0,
+      });
+
+      const redirectUri = `${baseUrl}/cb`;
+      const approveResp = await ui.fetch(`${address}/api/auth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: redirectUri,
+          base_url: baseUrl,
+          scope: 'profile rooms',
+        }),
+      });
+      const { code } = (await approveResp.json()) as { code: string };
+      await sdk.exchangeAuthCode({ code, redirectUri });
+      return sdk;
+    };
+
+    const aliceSdk = await makePlayer('piggy-alice', 'Alice', true);
+    const bobSdk = await makePlayer('piggy-bob', 'Bob', false);
+
+    const created = await aliceSdk.createRoom({
+      name: 'Piggyback Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await aliceSdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bobSdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId];
+    await Promise.all([
+      aliceRoom.waitForMesh(ids),
+      bobRoom.waitForMesh(ids),
+    ]);
+    await Promise.all([aliceRoom.state.ready, bobRoom.state.ready]);
+
+    // Generate P2P traffic and trigger syncTime() on broadcaster -> stats piggyback on ping!
+    await aliceRoom.state.ordered.moves.push('move-1');
+    await bobRoom.state.ordered.moves.push('move-2');
+    await manualClock.advanceUntilIdle();
+    await Promise.all([aliceRoom.state.flush(), bobRoom.state.flush()]);
+
+    bobRoom.reportStatsNow();
+    await manualClock.advanceUntilIdle();
+    await aliceRoom.syncTime();
+    await manualClock.advanceUntilIdle();
+
+    expect(separateStatsReportCount).toBe(0);
+    expect(sentPingPayloads.length).toBeGreaterThanOrEqual(2);
+    for (const p of sentPingPayloads) {
+      expect(Number.isInteger(p.clientSendTime)).toBe(true);
+    }
+    const statsPing = sentPingPayloads.find((p) => p.stats !== undefined);
+    expect(statsPing).toBeDefined();
+    expect(statsPing!.stats!.p2pMessages).toBeGreaterThanOrEqual(2);
+    expect(server.signaling.getLiveStats().p2pMessagesTotal).toBeGreaterThanOrEqual(2);
+
+    // Seed historical daily_statistics rows across multiple days/weeks/months
+    // and verify /api/stats/history returns accurate current + daily/weekly/monthly series!
+    await db.query(
+      `INSERT INTO daily_statistics (
+         time, total_users, daily_active_users, daily_active_rooms,
+         weekly_active_users, weekly_active_rooms,
+         monthly_active_users, monthly_active_rooms,
+         created_rooms, removed_users, removed_rooms,
+         verification_emails, recovery_emails, log
+       ) VALUES
+       (date_trunc('day', now()) - INTERVAL '40 days', 10, 4, 2, 7, 3, 9, 5, 2, 0, 0, 0, 0, ''),
+       (date_trunc('day', now()) - INTERVAL '10 days', 15, 6, 3, 11, 5, 14, 7, 3, 0, 0, 0, 0, ''),
+       (date_trunc('day', now()) - INTERVAL '1 day', 20, 8, 4, 15, 6, 18, 9, 4, 0, 0, 0, 0, '');`
+    );
+
+    const viewer = world.createClient();
+    const histResp = await viewer.fetch(`${address}/api/stats/history`);
+    expect(histResp.status).toBe(200);
+    const usage = (await histResp.json()) as UsageStatsSnapshot;
+
+    expect(usage.current.totalUsers).toBe(2);
+    expect(usage.current.dailyActiveUsers).toBe(2);
+    expect(usage.current.dailyActiveRooms).toBe(1);
+    expect(usage.current.weeklyActiveUsers).toBe(2);
+    expect(usage.current.monthlyActiveUsers).toBe(2);
+    expect(usage.current.createdRoomsLast24h).toBe(1);
+
+    // Daily includes historical rows plus live today point (sorted ascending).
+    expect(usage.daily.length).toBeGreaterThanOrEqual(3);
+    expect(usage.daily[usage.daily.length - 1].activeUsers).toBe(2);
+    expect(usage.daily[usage.daily.length - 1].activeRooms).toBe(1);
+
+    // Weekly and monthly aggregate historical rollups + live current bucket.
+    expect(usage.weekly.length).toBeGreaterThanOrEqual(2);
+    expect(usage.monthly.length).toBeGreaterThanOrEqual(2);
+
+    await aliceRoom.leave();
+    await bobRoom.leave();
+    for (let i = 0; i < 20 && server.signaling.getLiveStats().activeRooms > 0; i++) {
+      await manualClock.advanceUntilIdle();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    await server.close();
+    await manualClock.advanceUntilIdle();
+    await new Promise((resolve) => setImmediate(resolve));
+    await db.query(`SELECT 1;`);
     await db.close();
   }, 15_000);
 });

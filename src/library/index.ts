@@ -33,6 +33,7 @@ import {
   type LiveStatsSnapshot,
   type PeerDirectoryEntry,
   type PeerLeftPayload,
+  type PingPayload,
   type PongPayload,
   type RelayPayload,
   type RoomJoinedPayload,
@@ -149,6 +150,21 @@ export interface RoomConnectionEvent {
   attempt: number;
 }
 
+export interface PeerPingUpdateEvent {
+  clientId: string;
+  userId?: number;
+  rttMs: number | null;
+  pings: Record<string, number>;
+}
+
+interface PeerPingWire {
+  __lobbyPing: 'time';
+  t: number;
+  d?: Record<string, number>;
+}
+
+const DEFAULT_MAX_PEER_PING_BYTES = 900;
+
 export interface RoomDescriptionChange {
   op: 'set' | 'sync';
   value: string | null;
@@ -208,6 +224,8 @@ export interface LobbyClientConfig {
   maxReconnectAttempts?: number;
   reconnectStepTimeoutMs?: number;
   wsKeepaliveIntervalMs?: number;
+  peerPingIntervalMs?: number;
+  maxPeerPingBytes?: number;
   logLevel?: LogLevel;
   logger?: LoggerInterface;
   partialMeshThreshold?: number;
@@ -323,6 +341,14 @@ export class LobbyRoom {
   #wsKeepaliveIntervalMs: number;
   #keepaliveTimerId: number | null = null;
   #keepaliveInFlight: boolean = false;
+  #peerPingIntervalMs: number;
+  #maxPeerPingBytes: number;
+  #peerPingTimerId: number | null = null;
+  #peerPingSliceOffset: number = 0;
+  #localRawDeltas: Map<string, number> = new Map();
+  #remoteRawDeltas: Map<string, Map<string, number>> = new Map();
+  #peerPings: Map<string, number> = new Map();
+  #peerPingListeners: Set<(event: PeerPingUpdateEvent) => void> = new Set();
   #reconnectTimerId: number | null = null;
   #cancelReconnectDelay: (() => void) | null = null;
   #pendingRecoveryReason: RoomReconnectReason | null = null;
@@ -393,6 +419,8 @@ export class LobbyRoom {
     maxReconnectAttempts: number;
     reconnectStepTimeoutMs: number;
     wsKeepaliveIntervalMs: number;
+    peerPingIntervalMs: number;
+    maxPeerPingBytes: number;
     logger?: LoggerInterface;
     partialMeshThreshold?: number;
     partialMeshDegree?: number;
@@ -434,6 +462,8 @@ export class LobbyRoom {
     this.#maxReconnectAttempts = params.maxReconnectAttempts;
     this.#reconnectStepTimeoutMs = params.reconnectStepTimeoutMs;
     this.#wsKeepaliveIntervalMs = params.wsKeepaliveIntervalMs;
+    this.#peerPingIntervalMs = params.peerPingIntervalMs;
+    this.#maxPeerPingBytes = params.maxPeerPingBytes;
     this.#logger = params.logger ?? NOOP_LOGGER;
     this.#statsReportIntervalMs = params.statsReportIntervalMs;
     this.#autoStatsReporting = params.autoStatsReporting;
@@ -502,6 +532,13 @@ export class LobbyRoom {
       if (this.#left || !data || typeof data !== 'object') {
         return;
       }
+      if (
+        '__lobbyPing' in data &&
+        (data as { __lobbyPing?: string }).__lobbyPing === 'time'
+      ) {
+        this.#handlePeerPingMessage(fromClientId, data);
+        return;
+      }
       if ('__lobbyRoomMeta' in data) {
         this.#handleRoomMetaMessage(fromClientId, data);
         return;
@@ -530,6 +567,7 @@ export class LobbyRoom {
 
     this.#mesh.onPeerReady((peer) => {
       if (this.#left) return;
+      this.#sendPeerPingTo(peer.clientId);
       if (this.#descriptionHlc !== null) {
         const syncMsg: RoomDescriptionSetWire = {
           __lobbyRoomMeta: 'description.set',
@@ -549,7 +587,12 @@ export class LobbyRoom {
       }
     });
 
+    this.#mesh.onPeerLeft((leftClientId) => {
+      this.#clearPeerPing(leftClientId);
+    });
+
     this.#mesh.onPeerDisconnected((disconnectedClientId) => {
+      this.#clearPeerPing(disconnectedClientId);
       this.#logger.warn('mesh peer disconnected', {
         disconnectedClientId,
         broadcasterClientId: this.#broadcasterClientId,
@@ -621,15 +664,22 @@ export class LobbyRoom {
 
     if (this.#autoStatsReporting && this.#statsReportIntervalMs > 0) {
       this.#statsTimerId = this.#clock.setInterval(() => {
+        // When keepalive pings are enabled, the broadcaster piggybacks its
+        // stats onto the keepalive ping instead of sending a separate WS message.
+        if (this.isBroadcaster && this.#wsKeepaliveIntervalMs > 0) {
+          return;
+        }
         this.reportStatsNow();
       }, this.#statsReportIntervalMs);
     }
 
-    if (this.#wsKeepaliveIntervalMs > 0) {
-      this.#keepaliveTimerId = this.#clock.setInterval(() => {
-        void this.#runWsKeepalive();
-      }, this.#wsKeepaliveIntervalMs);
+    if (this.#peerPingIntervalMs > 0) {
+      this.#peerPingTimerId = this.#clock.setInterval(() => {
+        this.sendPeerPing();
+      }, this.#peerPingIntervalMs);
     }
+
+    this.#scheduleWsKeepalive();
 
     if (
       typeof window !== 'undefined' &&
@@ -655,9 +705,34 @@ export class LobbyRoom {
     });
   }
 
+  #clearWsKeepalive(): void {
+    if (this.#keepaliveTimerId !== null) {
+      this.#clock.clearTimeout(this.#keepaliveTimerId);
+      this.#keepaliveTimerId = null;
+    }
+  }
+
+  #scheduleWsKeepalive(): void {
+    this.#clearWsKeepalive();
+    if (
+      this.#left ||
+      this.#detached ||
+      this.#wsKeepaliveIntervalMs <= 0 ||
+      !this.#ws ||
+      this.#ws.readyState !== 1
+    ) {
+      return;
+    }
+    this.#keepaliveTimerId = this.#clock.setTimeout(() => {
+      this.#keepaliveTimerId = null;
+      void this.#runWsKeepalive();
+    }, this.#wsKeepaliveIntervalMs);
+  }
+
   #attachWsListeners(ws: WebSocketInterface): void {
     ws.addEventListener('message', (event) => {
       if (this.#ws !== ws) return;
+      this.#scheduleWsKeepalive();
       this.#handleWsMessage(event.data as string);
     });
     ws.addEventListener('close', (event) => {
@@ -668,6 +743,7 @@ export class LobbyRoom {
         detached: this.#detached,
         left: this.#left,
       });
+      this.#clearWsKeepalive();
       this.#ws = null;
       this.#rejectAllPendingRequests('Server WebSocket disconnected');
       if (this.#left || this.#detached) {
@@ -688,6 +764,7 @@ export class LobbyRoom {
   }
 
   #forceCloseWs(reason: string): void {
+    this.#clearWsKeepalive();
     const ws = this.#ws;
     this.#ws = null;
     this.#rejectAllPendingRequests(reason);
@@ -717,13 +794,18 @@ export class LobbyRoom {
       Math.max(1_000, Math.floor(this.#wsKeepaliveIntervalMs / 2))
     );
     try {
-      const sendTime = this.#clock.performance.now();
-      const reply = await this.#sendWsRequest(
+      const sendTime = Math.round(this.#clock.performance.now());
+      const stats = this.#autoStatsReporting
+        ? this.#collectBroadcasterStats()
+        : undefined;
+      const reply = await this.#sendWsRequest<PingPayload>(
         {
           v: PROTOCOL_VERSION,
           type: 'ping',
           roomId: this.#room.id,
-          payload: { clientSendTime: sendTime },
+          payload: stats
+            ? { clientSendTime: sendTime, stats }
+            : { clientSendTime: sendTime },
         },
         timeoutMs
       );
@@ -732,7 +814,7 @@ export class LobbyRoom {
       const sample = this.#timeSync.applySample(
         pong.clientSendTime,
         pong.roomTime ?? pong.serverTime,
-        this.#clock.performance.now()
+        Math.round(this.#clock.performance.now())
       );
       this.#logger.debug('ws keepalive pong', sample);
     } catch (err) {
@@ -746,6 +828,16 @@ export class LobbyRoom {
       void this.#recoverBroadcasterConnection('server-ws-lost');
     } finally {
       this.#keepaliveInFlight = false;
+      if (
+        !this.#left &&
+        !this.#detached &&
+        !this.#reconnecting &&
+        this.#ws &&
+        this.#ws.readyState === 1 &&
+        this.#keepaliveTimerId === null
+      ) {
+        this.#scheduleWsKeepalive();
+      }
     }
   }
 
@@ -835,6 +927,219 @@ export class LobbyRoom {
       ? this.#timeSync.lastRttMs
       : this.#timeSync.bestRttMs;
     return Number.isFinite(rtt) ? Math.round(rtt) : null;
+  }
+
+  /**
+   * Returns a snapshot of the latest measured 2-way P2P round-trip times (in integer ms)
+   * between this client and each connected remote peer (`clientId` -> rttMs),
+   * computed by combining reciprocal unclamped timestamp deltas so clock skew cancels out.
+   */
+  getPeerPings(): Record<string, number> {
+    const result: Record<string, number> = {};
+    for (const [clientId, rttMs] of this.#peerPings) {
+      result[clientId] = rttMs;
+    }
+    return result;
+  }
+
+  /**
+   * Returns the latest measured 2-way P2P round-trip time (in integer ms) between
+   * this client and the specified remote peer, or `null` if not yet measured.
+   */
+  getPeerPing(clientId: string): number | null {
+    return this.#peerPings.get(clientId) ?? null;
+  }
+
+  /**
+   * Returns the latest measured 2-way P2P round-trip time (in integer ms) between
+   * any two peers in the room (`clientIdA` and `clientIdB`), or `null` if either
+   * direction's delta has not yet been observed.
+   */
+  getPairPing(clientIdA: string, clientIdB: string): number | null {
+    if (clientIdA === clientIdB) {
+      return 0;
+    }
+    const deltaAB = this.#getRawDelta(clientIdA, clientIdB);
+    const deltaBA = this.#getRawDelta(clientIdB, clientIdA);
+    if (deltaAB === undefined || deltaBA === undefined) {
+      return null;
+    }
+    return Math.max(0, Math.round(deltaAB + deltaBA));
+  }
+
+  /**
+   * Subscribes to peer-to-peer 2-way RTT updates. Fires whenever a peer's
+   * measured RTT or pairwise delta table updates (or with `rttMs: null` when
+   * a peer disconnects/leaves).
+   */
+  onPeerPingUpdate(
+    listener: (event: PeerPingUpdateEvent) => void
+  ): () => void {
+    this.#peerPingListeners.add(listener);
+    return () => this.#peerPingListeners.delete(listener);
+  }
+
+  /**
+   * Broadcasts this peer's current synchronized room timestamp plus a single-packet
+   * shifting subset of its measured unclamped peer deltas over the WebRTC transient
+   * channel so peers can compute exact 2-way RTTs with zero Lobby server traffic.
+   */
+  sendPeerPing(): void {
+    if (this.#left || this.#mesh.getReadyPeerIds().length === 0) {
+      return;
+    }
+    const beacon = this.#buildPeerPingBeacon();
+    this.#mesh.broadcast('transient', beacon);
+  }
+
+  #sendPeerPingTo(targetClientId: string, priorityPeerId?: string): void {
+    if (this.#left || targetClientId === this.#clientId) {
+      return;
+    }
+    const beacon = this.#buildPeerPingBeacon(priorityPeerId);
+    this.#mesh.sendTo(targetClientId, 'transient', beacon);
+  }
+
+  #buildPeerPingBeacon(priorityPeerId?: string): PeerPingWire {
+    const t = Math.round(this.now());
+    const entries = Array.from(this.#localRawDeltas.entries());
+    if (entries.length === 0) {
+      return { __lobbyPing: 'time', t };
+    }
+
+    // Reserve base JSON wrapper size: {"__lobbyPing":"time","t":<t>,"d":{}}
+    const baseBytes = JSON.stringify({ __lobbyPing: 'time', t, d: {} }).length;
+    const maxBytes = this.#maxPeerPingBytes;
+    const d: Record<string, number> = {};
+    let currentBytes = baseBytes;
+    let added = 0;
+
+    const tryAdd = (peerId: string, delta: number): boolean => {
+      const entryBytes =
+        (added > 0 ? 1 : 0) +
+        JSON.stringify(peerId).length +
+        1 +
+        String(delta).length;
+      if (added > 0 && currentBytes + entryBytes > maxBytes) {
+        return false;
+      }
+      d[peerId] = delta;
+      currentBytes += entryBytes;
+      added++;
+      return true;
+    };
+
+    if (priorityPeerId && this.#localRawDeltas.has(priorityPeerId)) {
+      tryAdd(priorityPeerId, this.#localRawDeltas.get(priorityPeerId)!);
+    }
+
+    const start = this.#peerPingSliceOffset % entries.length;
+    let advanced = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const [peerId, delta] = entries[(start + i) % entries.length];
+      if (peerId in d) {
+        advanced++;
+        continue;
+      }
+      if (!tryAdd(peerId, delta)) {
+        break;
+      }
+      advanced++;
+    }
+    this.#peerPingSliceOffset =
+      entries.length > 0 ? (start + Math.max(1, advanced)) % entries.length : 0;
+
+    return added > 0
+      ? { __lobbyPing: 'time', t, d }
+      : { __lobbyPing: 'time', t };
+  }
+
+  #getRawDelta(fromClientId: string, toClientId: string): number | undefined {
+    if (toClientId === this.#clientId) {
+      return this.#localRawDeltas.get(fromClientId);
+    }
+    return this.#remoteRawDeltas.get(toClientId)?.get(fromClientId);
+  }
+
+  #handlePeerPingMessage(fromClientId: string, data: unknown): void {
+    const raw = data as { t?: unknown; d?: unknown };
+    if (typeof raw.t !== 'number' || !Number.isFinite(raw.t)) {
+      return;
+    }
+
+    const rawDelta = Math.round(this.now() - raw.t);
+    const isFirstFromPeer = !this.#localRawDeltas.has(fromClientId);
+    this.#localRawDeltas.set(fromClientId, rawDelta);
+
+    let mergedRemoteDeltas = false;
+    if (raw.d && typeof raw.d === 'object' && !Array.isArray(raw.d)) {
+      let peerMap = this.#remoteRawDeltas.get(fromClientId);
+      for (const [peerId, val] of Object.entries(
+        raw.d as Record<string, unknown>
+      )) {
+        if (
+          peerId === fromClientId ||
+          typeof val !== 'number' ||
+          !Number.isFinite(val)
+        ) {
+          continue;
+        }
+        if (!peerMap) {
+          peerMap = new Map();
+          this.#remoteRawDeltas.set(fromClientId, peerMap);
+        }
+        peerMap.set(peerId, Math.round(val));
+        mergedRemoteDeltas = true;
+      }
+    }
+
+    const rttMs = this.getPairPing(this.#clientId, fromClientId);
+    if (rttMs !== null) {
+      this.#peerPings.set(fromClientId, rttMs);
+    }
+
+    if (rttMs !== null || mergedRemoteDeltas) {
+      this.#emitPeerPingUpdate(
+        fromClientId,
+        this.#peerPings.get(fromClientId) ?? null
+      );
+    }
+
+    // One-time immediate follow-up when first hearing from a peer so both sides
+    // complete their reciprocal delta exchange and obtain exact 2-way RTT immediately.
+    if (isFirstFromPeer) {
+      this.#sendPeerPingTo(fromClientId, fromClientId);
+    }
+  }
+
+  #emitPeerPingUpdate(clientId: string, rttMs: number | null): void {
+    if (this.#peerPingListeners.size === 0) {
+      return;
+    }
+    const peerEntry = this.#mesh
+      .getAllPeerEntries()
+      .find((entry) => entry.clientId === clientId);
+    const event: PeerPingUpdateEvent = {
+      clientId,
+      ...(peerEntry ? { userId: peerEntry.userId } : {}),
+      rttMs,
+      pings: this.getPeerPings(),
+    };
+    for (const listener of this.#peerPingListeners) {
+      listener(event);
+    }
+  }
+
+  #clearPeerPing(clientId: string): void {
+    this.#localRawDeltas.delete(clientId);
+    this.#remoteRawDeltas.delete(clientId);
+    for (const peerMap of this.#remoteRawDeltas.values()) {
+      peerMap.delete(clientId);
+    }
+    if (!this.#peerPings.delete(clientId)) {
+      return;
+    }
+    this.#emitPeerPingUpdate(clientId, null);
   }
 
   onBroadcasterChange(
@@ -1153,6 +1458,7 @@ export class LobbyRoom {
       return;
     }
     this.#detached = true;
+    this.#clearWsKeepalive();
     const ws = this.#ws;
     this.#ws = null;
     if (ws.readyState === 1) {
@@ -1246,6 +1552,7 @@ export class LobbyRoom {
     this.#ws = ws;
     this.#detached = false;
     this.#attachWsListeners(ws);
+    this.#scheduleWsKeepalive();
     this.#logger.info('server WebSocket connected', {
       clientId: this.#clientId,
     });
@@ -1548,6 +1855,7 @@ export class LobbyRoom {
             }
             this.#reconnecting = false;
             this.#setConnectionStatus('connected', undefined, 0);
+            this.#scheduleWsKeepalive();
 
             const queuedReason = this.#pendingRecoveryReason;
             this.#pendingRecoveryReason = null;
@@ -1636,15 +1944,20 @@ export class LobbyRoom {
   }
 
   async syncTime(): Promise<{ rttMs: number; offsetMs: number }> {
-    const sendTime = this.#clock.performance.now();
-    const reply = await this.#sendWsRequest({
+    const sendTime = Math.round(this.#clock.performance.now());
+    const stats = this.#autoStatsReporting
+      ? this.#collectBroadcasterStats()
+      : undefined;
+    const reply = await this.#sendWsRequest<PingPayload>({
       v: PROTOCOL_VERSION,
       type: 'ping',
       roomId: this.#room.id,
-      payload: { clientSendTime: sendTime },
+      payload: stats
+        ? { clientSendTime: sendTime, stats }
+        : { clientSendTime: sendTime },
     });
     const pong = reply.payload as PongPayload;
-    const receiveTime = this.#clock.performance.now();
+    const receiveTime = Math.round(this.#clock.performance.now());
     return this.#timeSync.applySample(
       pong.clientSendTime,
       pong.roomTime ?? pong.serverTime,
@@ -1656,38 +1969,57 @@ export class LobbyRoom {
     await this.#state.commitSnapshot();
   }
 
+  #collectBroadcasterStats(): StatsReportPayload | undefined {
+    if (this.#left || !this.isBroadcaster) {
+      return undefined;
+    }
+    const localDelta = this.#mesh.consumeP2pTrafficDelta();
+    const p2pMessages = this.#pendingP2pMessages + localDelta.messages;
+    const p2pBytes = this.#pendingP2pBytes + localDelta.bytes;
+    this.#pendingP2pMessages = 0;
+    this.#pendingP2pBytes = 0;
+    if (p2pMessages <= 0 && p2pBytes <= 0) {
+      return undefined;
+    }
+    const intervalMs =
+      this.#wsKeepaliveIntervalMs > 0
+        ? this.#wsKeepaliveIntervalMs
+        : this.#statsReportIntervalMs;
+    return {
+      epoch: this.#epoch,
+      intervalMs,
+      p2pMessages,
+      p2pBytes,
+      activePeers: this.#mesh.getAllPeerEntries().length + 1,
+    };
+  }
+
   /**
    * Flushes local P2P traffic counters: non-broadcasters forward their delta to the
-   * designated broadcaster over WebRTC, and the broadcaster reports the aggregated
-   * room P2P totals to the Lobby server over its WebSocket.
+   * designated broadcaster over WebRTC, and the broadcaster piggybacks the aggregated
+   * room P2P totals onto a room-scoped `ping` message over its Lobby server WebSocket.
    */
   reportStatsNow(): void {
     if (this.#left) {
       return;
     }
-    const localDelta = this.#mesh.consumeP2pTrafficDelta();
     if (this.isBroadcaster) {
-      const p2pMessages = this.#pendingP2pMessages + localDelta.messages;
-      const p2pBytes = this.#pendingP2pBytes + localDelta.bytes;
-      this.#pendingP2pMessages = 0;
-      this.#pendingP2pBytes = 0;
-      if ((p2pMessages > 0 || p2pBytes > 0) && this.#ws && this.#ws.readyState === 1) {
-        this.#sendWs<StatsReportPayload>({
+      const stats = this.#collectBroadcasterStats();
+      if (stats && this.#ws && this.#ws.readyState === 1) {
+        this.#sendWs<PingPayload>({
           v: PROTOCOL_VERSION,
-          type: 'stats.report',
+          type: 'ping',
           roomId: this.#room.id,
           payload: {
-            epoch: this.#epoch,
-            intervalMs: this.#statsReportIntervalMs,
-            p2pMessages,
-            p2pBytes,
-            activePeers: this.#mesh.getAllPeerEntries().length + 1,
+            clientSendTime: Math.round(this.#clock.performance.now()),
+            stats,
           },
         });
       }
       return;
     }
 
+    const localDelta = this.#mesh.consumeP2pTrafficDelta();
     if (
       (localDelta.messages > 0 || localDelta.bytes > 0) &&
       this.#broadcasterClientId
@@ -1709,10 +2041,16 @@ export class LobbyRoom {
       this.#clock.clearInterval(this.#statsTimerId);
       this.#statsTimerId = null;
     }
-    if (this.#keepaliveTimerId !== null) {
-      this.#clock.clearInterval(this.#keepaliveTimerId);
-      this.#keepaliveTimerId = null;
+    this.#clearWsKeepalive();
+    if (this.#peerPingTimerId !== null) {
+      this.#clock.clearInterval(this.#peerPingTimerId);
+      this.#peerPingTimerId = null;
     }
+    this.#peerPingSliceOffset = 0;
+    this.#localRawDeltas.clear();
+    this.#remoteRawDeltas.clear();
+    this.#peerPings.clear();
+    this.#peerPingListeners.clear();
     if (
       this.#onWindowOnline &&
       typeof window !== 'undefined' &&
@@ -1964,6 +2302,8 @@ export class LobbyClient {
   #maxReconnectAttempts: number;
   #reconnectStepTimeoutMs: number;
   #wsKeepaliveIntervalMs: number;
+  #peerPingIntervalMs: number;
+  #maxPeerPingBytes: number;
   #logger: LoggerInterface;
   #partialMeshThreshold?: number;
   #partialMeshDegree?: number;
@@ -2004,7 +2344,7 @@ export class LobbyClient {
     this.#snapshotIntervalMs = config.snapshotIntervalMs ?? 30_000;
     this.#snapshotEventThreshold = config.snapshotEventThreshold ?? 25;
     this.#autoSnapshotTimer = config.autoSnapshotTimer ?? false;
-    this.#statsReportIntervalMs = config.statsReportIntervalMs ?? 2_000;
+    this.#statsReportIntervalMs = config.statsReportIntervalMs ?? 45_000;
     this.#autoStatsReporting =
       config.autoStatsReporting ?? typeof window !== 'undefined';
     this.#broadcasterOnlyWs = config.broadcasterOnlyWs ?? false;
@@ -2015,7 +2355,12 @@ export class LobbyClient {
       (typeof window !== 'undefined' ? 8_000 : 0);
     this.#wsKeepaliveIntervalMs =
       config.wsKeepaliveIntervalMs ??
-      (typeof window !== 'undefined' ? 25_000 : 0);
+      (typeof window !== 'undefined' ? 45_000 : 0);
+    this.#peerPingIntervalMs =
+      config.peerPingIntervalMs ??
+      (typeof window !== 'undefined' ? 10_000 : 0);
+    this.#maxPeerPingBytes =
+      config.maxPeerPingBytes ?? DEFAULT_MAX_PEER_PING_BYTES;
     const defaultLogLevel: LogLevel =
       typeof window !== 'undefined' ? 'warn' : 'silent';
     this.#logger =
@@ -2583,7 +2928,7 @@ export class LobbyClient {
     if (typeof joined.roomTime === 'number') {
       roomTimeSync.seed(joined.roomTime);
     }
-    const pingSendTime = this.#clock.performance.now();
+    const pingSendTime = Math.round(this.#clock.performance.now());
     const pong = await new Promise<PongPayload>((resolve, reject) => {
       const onMessage = (event: MessageEvent) => {
         const raw = event.data as string;
@@ -2624,7 +2969,7 @@ export class LobbyClient {
     roomTimeSync.applySample(
       pong.clientSendTime,
       pong.roomTime ?? pong.serverTime,
-      this.#clock.performance.now()
+      Math.round(this.#clock.performance.now())
     );
 
     return new LobbyRoom({
@@ -2652,6 +2997,8 @@ export class LobbyClient {
       maxReconnectAttempts: this.#maxReconnectAttempts,
       reconnectStepTimeoutMs: this.#reconnectStepTimeoutMs,
       wsKeepaliveIntervalMs: this.#wsKeepaliveIntervalMs,
+      peerPingIntervalMs: this.#peerPingIntervalMs,
+      maxPeerPingBytes: this.#maxPeerPingBytes,
       logger: this.#logger.child ? this.#logger.child('room') : this.#logger,
       partialMeshThreshold: this.#partialMeshThreshold,
       partialMeshDegree: this.#partialMeshDegree,

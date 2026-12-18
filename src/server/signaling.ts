@@ -174,7 +174,7 @@ export class SignalingHandler {
     this.#clock = config.clock ?? defaultClockAPI;
     this.#startedAtMs = this.#clock.performance.now();
     this.#statsStreamIntervalMs = config.statsStreamIntervalMs ?? 1_000;
-    this.#statsRateWindowMs = config.statsRateWindowMs ?? 5_000;
+    this.#statsRateWindowMs = config.statsRateWindowMs ?? 50_000;
     this.#wsHeartbeatIntervalMs = config.wsHeartbeatIntervalMs ?? 0;
   }
 
@@ -633,6 +633,9 @@ export class SignalingHandler {
     switch (msg.type) {
       case 'ping': {
         const payload = (msg.payload || {}) as PingPayload;
+        if (payload.stats) {
+          this.#applyStatsReport(client, msg.roomId, payload.stats);
+        }
         const targetRoom =
           msg.roomId !== undefined ? this.#rooms.get(msg.roomId) : undefined;
         if (targetRoom && targetRoom.peers.has(client.clientId)) {
@@ -643,7 +646,7 @@ export class SignalingHandler {
             ...(msg.id ? { id: msg.id } : {}),
             roomId: msg.roomId,
             payload: {
-              clientSendTime: payload.clientSendTime ?? 0,
+              clientSendTime: Math.round(payload.clientSendTime ?? 0),
               serverTime: roomTime,
               roomTime,
             },
@@ -656,7 +659,7 @@ export class SignalingHandler {
           type: 'pong',
           ...(msg.id ? { id: msg.id } : {}),
           payload: {
-            clientSendTime: payload.clientSendTime ?? 0,
+            clientSendTime: Math.round(payload.clientSendTime ?? 0),
             serverTime,
           },
         });
@@ -758,14 +761,25 @@ export class SignalingHandler {
   }
 
   #handleStatsReport(client: ConnectedClient, msg: WireMessage): void {
-    if (msg.roomId === undefined) {
+    this.#applyStatsReport(
+      client,
+      msg.roomId,
+      (msg.payload || {}) as Partial<StatsReportPayload>
+    );
+  }
+
+  #applyStatsReport(
+    client: ConnectedClient,
+    roomId: number | undefined,
+    payload: Partial<StatsReportPayload> | undefined
+  ): void {
+    if (roomId === undefined || !payload) {
       return;
     }
-    const roomState = this.#rooms.get(msg.roomId);
+    const roomState = this.#rooms.get(roomId);
     if (!roomState || roomState.broadcasterClientId !== client.clientId) {
       return;
     }
-    const payload = (msg.payload || {}) as Partial<StatsReportPayload>;
     if (payload.epoch !== roomState.epoch) {
       return;
     }

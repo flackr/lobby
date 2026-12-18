@@ -256,6 +256,17 @@ describe('mock environment', () => {
       expect(world.clock.now()).toBe(150);
     });
 
+    test('Dynamically updates simulated latency when client.latency is modified', () => {
+      const world = new MockEnvironment();
+      const clientA = world.createClient({ latency: 20 });
+      const clientB = world.createClient({ latency: 40 });
+      expect(clientA.latency).toBe(20);
+      expect(clientA.latencyTo(clientB)).toBe(30);
+      clientB.latency = 80;
+      expect(clientB.latency).toBe(80);
+      expect(clientA.latencyTo(clientB)).toBe(50);
+    });
+
     test('Stores and returns RTCConfiguration on MockRTCPeerConnection', () => {
       const world = new MockEnvironment();
       const client = world.createClient();

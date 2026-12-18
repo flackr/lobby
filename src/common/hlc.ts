@@ -83,7 +83,7 @@ export class ServerTimeSync {
     serverTimeMs: number,
     clientReceiveTime: number = this.#clock.performance.now()
   ): { rttMs: number; offsetMs: number } {
-    const rttMs = Math.max(0, clientReceiveTime - clientSendTime);
+    const rttMs = Math.max(0, Math.round(clientReceiveTime - clientSendTime));
     this.#lastRttMs = rttMs;
     const midpointLocal = clientSendTime + rttMs / 2;
     const sampleOffset = serverTimeMs - midpointLocal;

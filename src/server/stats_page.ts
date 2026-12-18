@@ -52,7 +52,7 @@ export function renderStatsPage(): string {
         align-items: center;
         flex-wrap: wrap;
         gap: 1rem;
-        margin-bottom: 1.5rem;
+        margin-bottom: 1.25rem;
       }
       h1 {
         margin: 0;
@@ -78,9 +78,42 @@ export function renderStatsPage(): string {
       }
       .dot.live { background: var(--green-bright); }
       .dot.offline { background: var(--red); }
+      .tabs {
+        display: flex;
+        gap: 0.5rem;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 1.25rem;
+        flex-wrap: wrap;
+      }
+      .tab-btn {
+        appearance: none;
+        background: transparent;
+        border: 1px solid transparent;
+        border-bottom: 2px solid transparent;
+        color: var(--muted);
+        padding: 0.55rem 1rem;
+        font-size: 0.92rem;
+        font-weight: 600;
+        cursor: pointer;
+        border-radius: 6px 6px 0 0;
+        margin-bottom: -1px;
+      }
+      .tab-btn:hover {
+        color: var(--heading);
+        background: var(--card);
+      }
+      .tab-btn.active {
+        color: var(--heading);
+        border-color: var(--border);
+        border-bottom-color: var(--blue);
+        background: var(--card);
+      }
+      .panel[hidden] {
+        display: none;
+      }
       .grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
         gap: 1rem;
       }
       .card {
@@ -140,6 +173,53 @@ export function renderStatsPage(): string {
         height: 10px;
         border-radius: 2px;
       }
+      .history-card {
+        margin-top: 1.25rem;
+      }
+      .history-table {
+        width: 100%;
+        border-collapse: collapse;
+        margin-top: 0.75rem;
+        font-size: 0.9rem;
+        font-variant-numeric: tabular-nums;
+      }
+      .history-table th,
+      .history-table td {
+        padding: 0.5rem 0.65rem;
+        text-align: right;
+        border-bottom: 1px solid var(--border);
+      }
+      .history-table th:first-child,
+      .history-table td:first-child {
+        text-align: left;
+      }
+      .history-table th {
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 0.8rem;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+      .toolbar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 0.75rem;
+        margin-bottom: 1rem;
+      }
+      .refresh-btn {
+        background: var(--card);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 0.35rem 0.75rem;
+        font-size: 0.85rem;
+        cursor: pointer;
+      }
+      .refresh-btn:hover {
+        color: var(--heading);
+        border-color: var(--blue);
+      }
     </style>
   </head>
   <body>
@@ -155,62 +235,123 @@ export function renderStatsPage(): string {
         </div>
       </header>
 
-      <section class="grid">
-        <div class="card">
-          <div class="label">Active Games</div>
-          <div class="value" id="active-games">0</div>
-          <div class="sub">Active rooms with connected players</div>
-        </div>
-        <div class="card">
-          <div class="label">Active Players</div>
-          <div class="value" id="active-players">0</div>
-          <div class="sub" id="connected-clients">0 WebSocket connections</div>
-        </div>
-        <div class="card">
-          <div class="label">Server Messages</div>
-          <div class="value" id="server-msg-rate">0 /s</div>
-          <div class="sub" id="server-msg-total">0 total</div>
-        </div>
-        <div class="card">
-          <div class="label">Server Bandwidth</div>
-          <div class="value" id="server-bw-rate">0 B/s</div>
-          <div class="sub" id="server-bw-total">0 B total</div>
-        </div>
-        <div class="card">
-          <div class="label">Peer-to-Peer Messages</div>
-          <div class="value" id="p2p-msg-rate">0 /s</div>
-          <div class="sub" id="p2p-msg-total">0 total (reported by broadcasters)</div>
-        </div>
-        <div class="card">
-          <div class="label">Peer-to-Peer Bandwidth</div>
-          <div class="value" id="p2p-bw-rate">0 B/s</div>
-          <div class="sub" id="p2p-bw-total">0 B total (reported by broadcasters)</div>
-        </div>
-      </section>
+      <nav class="tabs" role="tablist">
+        <button class="tab-btn active" role="tab" data-tab="live" aria-selected="true">Live</button>
+        <button class="tab-btn" role="tab" data-tab="daily" aria-selected="false">Daily</button>
+        <button class="tab-btn" role="tab" data-tab="weekly" aria-selected="false">Weekly</button>
+        <button class="tab-btn" role="tab" data-tab="monthly" aria-selected="false">Monthly</button>
+      </nav>
 
-      <section class="charts">
-        <div class="card">
-          <div class="label">Messages / Second (last 60s)</div>
-          <svg id="msg-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
+      <div id="panel-live" class="panel">
+        <section class="grid">
+          <div class="card">
+            <div class="label">Active Games</div>
+            <div class="value" id="active-games">0</div>
+            <div class="sub">Active rooms with connected players</div>
+          </div>
+          <div class="card">
+            <div class="label">Active Players</div>
+            <div class="value" id="active-players">0</div>
+            <div class="sub" id="connected-clients">0 WebSocket connections</div>
+          </div>
+          <div class="card">
+            <div class="label">Server Messages</div>
+            <div class="value" id="server-msg-rate">0 /s</div>
+            <div class="sub" id="server-msg-total">0 total</div>
+          </div>
+          <div class="card">
+            <div class="label">Server Bandwidth</div>
+            <div class="value" id="server-bw-rate">0 B/s</div>
+            <div class="sub" id="server-bw-total">0 B total</div>
+          </div>
+          <div class="card">
+            <div class="label">Peer-to-Peer Messages</div>
+            <div class="value" id="p2p-msg-rate">0 /s</div>
+            <div class="sub" id="p2p-msg-total">0 total (reported by broadcasters)</div>
+          </div>
+          <div class="card">
+            <div class="label">Peer-to-Peer Bandwidth</div>
+            <div class="value" id="p2p-bw-rate">0 B/s</div>
+            <div class="sub" id="p2p-bw-total">0 B total (reported by broadcasters)</div>
+          </div>
+        </section>
+
+        <section class="charts">
+          <div class="card">
+            <div class="label">Messages / Second (last 60s)</div>
+            <svg id="msg-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
+            <div class="legend">
+              <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
+              <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="label">Bandwidth / Second (last 60s)</div>
+            <svg id="bw-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
+            <div class="legend">
+              <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
+              <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div id="panel-usage" class="panel" hidden>
+        <div class="toolbar">
+          <div class="sub" id="usage-subtitle">Loading usage statistics...</div>
+          <button id="refresh-usage-btn" class="refresh-btn" type="button">Refresh</button>
+        </div>
+
+        <section class="grid">
+          <div class="card">
+            <div class="label" id="usage-users-label">Active Users</div>
+            <div class="value" id="usage-active-users">0</div>
+            <div class="sub" id="usage-total-users">0 total registered users</div>
+          </div>
+          <div class="card">
+            <div class="label" id="usage-rooms-label">Active Rooms</div>
+            <div class="value" id="usage-active-rooms">0</div>
+            <div class="sub" id="usage-total-rooms">0 open rooms</div>
+          </div>
+          <div class="card">
+            <div class="label" id="usage-created-label">Rooms Created</div>
+            <div class="value" id="usage-created-rooms">0</div>
+            <div class="sub" id="usage-created-sub">New rooms in this window</div>
+          </div>
+        </section>
+
+        <div class="card history-card">
+          <div class="label" id="usage-chart-label">Active Users &amp; Rooms Trend</div>
+          <svg id="usage-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
           <div class="legend">
-            <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
-            <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
+            <span><i class="swatch" style="background: var(--blue)"></i>Active Users</span>
+            <span><i class="swatch" style="background: var(--green-bright)"></i>Active Rooms</span>
           </div>
         </div>
-        <div class="card">
-          <div class="label">Bandwidth / Second (last 60s)</div>
-          <svg id="bw-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
-          <div class="legend">
-            <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
-            <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
-          </div>
+
+        <div class="card history-card">
+          <div class="label" id="usage-table-label">History</div>
+          <table class="history-table">
+            <thead>
+              <tr>
+                <th>Period</th>
+                <th>Active Users</th>
+                <th>Active Rooms</th>
+                <th>Created Rooms</th>
+                <th>Total Users</th>
+              </tr>
+            </thead>
+            <tbody id="usage-table-body"></tbody>
+          </table>
         </div>
-      </section>
+      </div>
     </main>
 
     <script>
       const MAX_POINTS = 60;
       const history = [];
+      let activeTab = 'live';
+      let usageCache = null;
 
       function formatBytes(bytes) {
         if (!Number.isFinite(bytes) || bytes < 1024) return Math.round(bytes || 0) + ' B';
@@ -237,25 +378,38 @@ export function renderStatsPage(): string {
         return 'Uptime: ' + parts.join(' ');
       }
 
-      function renderDualSparkline(svgId, seriesA, seriesB) {
+      function renderDualSparkline(svgId, seriesA, seriesB, maxSlots) {
         const svg = document.getElementById(svgId);
         if (!svg) return;
         const maxVal = Math.max(1, ...seriesA, ...seriesB);
+        const count = maxSlots || Math.max(seriesA.length, seriesB.length, 2);
         const toPoints = (arr) =>
           arr
             .map((v, i) => {
-              const x = arr.length <= 1 ? 300 : (i / (MAX_POINTS - 1)) * 300;
+              const x = arr.length <= 1 ? 150 : (i / Math.max(1, count - 1)) * 300;
               const y = 94 - (v / maxVal) * 86;
               return x.toFixed(1) + ',' + y.toFixed(1);
             })
             .join(' ');
+        const toDots = (arr, color) =>
+          arr.length <= 15
+            ? arr
+                .map((v, i) => {
+                  const x = arr.length <= 1 ? 150 : (i / Math.max(1, count - 1)) * 300;
+                  const y = 94 - (v / maxVal) * 86;
+                  return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="3" fill="' + color + '" />';
+                })
+                .join('')
+            : '';
         svg.innerHTML =
           '<polyline fill="none" stroke="var(--blue)" stroke-width="2" points="' +
           toPoints(seriesA) +
           '" />' +
           '<polyline fill="none" stroke="var(--green-bright)" stroke-width="2" points="' +
           toPoints(seriesB) +
-          '" />';
+          '" />' +
+          toDots(seriesA, 'var(--blue)') +
+          toDots(seriesB, 'var(--green-bright)');
       }
 
       function renderStats(s) {
@@ -292,14 +446,138 @@ export function renderStatsPage(): string {
         renderDualSparkline(
           'msg-chart',
           history.map((h) => h.serverMessagesPerSec),
-          history.map((h) => h.p2pMessagesPerSec)
+          history.map((h) => h.p2pMessagesPerSec),
+          MAX_POINTS
         );
         renderDualSparkline(
           'bw-chart',
           history.map((h) => h.serverBytesPerSec),
-          history.map((h) => h.p2pBytesPerSec)
+          history.map((h) => h.p2pBytesPerSec),
+          MAX_POINTS
         );
       }
+
+      const TAB_CONFIG = {
+        daily: {
+          title: 'Daily Active Users & Rooms (last 30 days)',
+          usersLabel: 'Daily Active Users (24h)',
+          roomsLabel: 'Daily Active Rooms (24h)',
+          createdLabel: 'Rooms Created (24h)',
+          pickCurrent: (c) => ({
+            users: c.dailyActiveUsers,
+            rooms: c.dailyActiveRooms,
+            created: c.createdRoomsLast24h,
+          }),
+          pickSeries: (u) => u.daily,
+        },
+        weekly: {
+          title: 'Weekly Active Users & Rooms (last 12 weeks)',
+          usersLabel: 'Weekly Active Users (7d)',
+          roomsLabel: 'Weekly Active Rooms (7d)',
+          createdLabel: 'Rooms Created (7d)',
+          pickCurrent: (c) => ({
+            users: c.weeklyActiveUsers,
+            rooms: c.weeklyActiveRooms,
+            created: c.createdRoomsLast7d,
+          }),
+          pickSeries: (u) => u.weekly,
+        },
+        monthly: {
+          title: 'Monthly Active Users & Rooms (last 12 months)',
+          usersLabel: 'Monthly Active Users (30d)',
+          roomsLabel: 'Monthly Active Rooms (30d)',
+          createdLabel: 'Rooms Created (30d)',
+          pickCurrent: (c) => ({
+            users: c.monthlyActiveUsers,
+            rooms: c.monthlyActiveRooms,
+            created: c.createdRoomsLast30d,
+          }),
+          pickSeries: (u) => u.monthly,
+        },
+      };
+
+      function renderUsageTab(tab) {
+        if (!usageCache || !TAB_CONFIG[tab]) return;
+        const cfg = TAB_CONFIG[tab];
+        const cur = cfg.pickCurrent(usageCache.current);
+        const series = cfg.pickSeries(usageCache) || [];
+
+        document.getElementById('usage-subtitle').textContent =
+          cfg.title + ' · Refreshed ' + new Date().toLocaleTimeString();
+        document.getElementById('usage-users-label').textContent = cfg.usersLabel;
+        document.getElementById('usage-rooms-label').textContent = cfg.roomsLabel;
+        document.getElementById('usage-created-label').textContent = cfg.createdLabel;
+        document.getElementById('usage-active-users').textContent =
+          cur.users.toLocaleString();
+        document.getElementById('usage-total-users').textContent =
+          usageCache.current.totalUsers.toLocaleString() + ' total registered users';
+        document.getElementById('usage-active-rooms').textContent =
+          cur.rooms.toLocaleString();
+        document.getElementById('usage-total-rooms').textContent =
+          usageCache.current.totalRooms.toLocaleString() + ' open rooms';
+        document.getElementById('usage-created-rooms').textContent =
+          cur.created.toLocaleString();
+
+        renderDualSparkline(
+          'usage-chart',
+          series.map((p) => p.activeUsers),
+          series.map((p) => p.activeRooms),
+          Math.max(2, series.length)
+        );
+
+        const tbody = document.getElementById('usage-table-body');
+        tbody.innerHTML = '';
+        for (let i = series.length - 1; i >= 0; i--) {
+          const row = series[i];
+          const tr = document.createElement('tr');
+          tr.innerHTML =
+            '<td>' + row.period + '</td>' +
+            '<td>' + row.activeUsers.toLocaleString() + '</td>' +
+            '<td>' + row.activeRooms.toLocaleString() + '</td>' +
+            '<td>' + row.createdRooms.toLocaleString() + '</td>' +
+            '<td>' + row.totalUsers.toLocaleString() + '</td>';
+          tbody.appendChild(tr);
+        }
+      }
+
+      async function loadUsageStats() {
+        try {
+          const resp = await fetch('/api/stats/history');
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          usageCache = await resp.json();
+          if (activeTab !== 'live') {
+            renderUsageTab(activeTab);
+          }
+        } catch (err) {
+          document.getElementById('usage-subtitle').textContent =
+            'Failed to load usage statistics: ' + (err && err.message ? err.message : String(err));
+        }
+      }
+
+      function selectTab(tab) {
+        activeTab = tab;
+        const buttons = document.querySelectorAll('.tab-btn');
+        buttons.forEach((btn) => {
+          const isSelected = btn.getAttribute('data-tab') === tab;
+          btn.classList.toggle('active', isSelected);
+          btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+        });
+        document.getElementById('panel-live').hidden = tab !== 'live';
+        document.getElementById('panel-usage').hidden = tab === 'live';
+        if (tab !== 'live') {
+          if (usageCache) {
+            renderUsageTab(tab);
+          }
+          void loadUsageStats();
+        }
+      }
+
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => selectTab(btn.getAttribute('data-tab')));
+      });
+      document.getElementById('refresh-usage-btn').addEventListener('click', () => {
+        void loadUsageStats();
+      });
 
       function setStatus(state, text) {
         const dot = document.getElementById('status-dot');
