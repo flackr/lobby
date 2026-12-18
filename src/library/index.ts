@@ -72,6 +72,18 @@ import {
   type VersionStamp,
 } from './sync.ts';
 import {
+  supportsCamera,
+  supportsScreenShare,
+  VideoChat,
+  type ActiveVideoStream,
+  type CameraFacingMode,
+  type VideoCameraOptions,
+  type VideoChatConfig,
+  type VideoEventMap,
+  type VideoScreenOptions,
+  type VideoSourceKind,
+} from './video.ts';
+import {
   computeSpatialMix,
   VoiceChat,
   type PeerAudioSettings,
@@ -102,6 +114,9 @@ export {
   computePartialMeshNeighbors,
   VoiceChat,
   computeSpatialMix,
+  VideoChat,
+  supportsCamera,
+  supportsScreenShare,
 };
 export type {
   HlcTimestamp,
@@ -135,6 +150,13 @@ export type {
   VoiceConnectOptions,
   VoiceChatConfig,
   VoiceEventMap,
+  VideoSourceKind,
+  CameraFacingMode,
+  VideoCameraOptions,
+  VideoScreenOptions,
+  ActiveVideoStream,
+  VideoChatConfig,
+  VideoEventMap,
   LogLevel,
   LoggerInterface,
 };
@@ -241,7 +263,12 @@ export interface LobbyClientConfig {
   persistSession?: boolean;
   sessionStorage?: StorageLike;
   getUserMedia?: (constraints: {
-    audio: boolean | MediaTrackConstraints;
+    audio?: boolean | MediaTrackConstraints;
+    video?: boolean | MediaTrackConstraints;
+  }) => Promise<MediaStreamLike>;
+  getDisplayMedia?: (constraints: {
+    audio?: boolean | MediaTrackConstraints;
+    video?: boolean | MediaTrackConstraints;
   }) => Promise<MediaStreamLike>;
   createAudioContext?: () => AudioContextLike;
 }
@@ -331,6 +358,7 @@ export class LobbyRoom {
   #rtcConfiguration: RTCConfiguration;
   #mesh: PeerMesh;
   #voice: VoiceChat;
+  #video: VideoChat;
 
   #broadcasterClientId: string | null;
   #epoch: number;
@@ -435,7 +463,12 @@ export class LobbyRoom {
     partialMeshThreshold?: number;
     partialMeshDegree?: number;
     getUserMedia?: (constraints: {
-      audio: boolean | MediaTrackConstraints;
+      audio?: boolean | MediaTrackConstraints;
+      video?: boolean | MediaTrackConstraints;
+    }) => Promise<MediaStreamLike>;
+    getDisplayMedia?: (constraints: {
+      audio?: boolean | MediaTrackConstraints;
+      video?: boolean | MediaTrackConstraints;
     }) => Promise<MediaStreamLike>;
     createAudioContext?: () => AudioContextLike;
     earlyMessages?: string[];
@@ -533,6 +566,16 @@ export class LobbyRoom {
       getUserMedia: params.getUserMedia,
       createAudioContext: params.createAudioContext,
       logger: this.#logger.child ? this.#logger.child('voice') : this.#logger,
+    });
+
+    this.#video = new VideoChat({
+      localClientId: this.#clientId,
+      mesh: this.#mesh,
+      RTCPeerConnection: params.RTCPeerConnection,
+      rtcConfiguration: this.#rtcConfiguration,
+      getUserMedia: params.getUserMedia,
+      getDisplayMedia: params.getDisplayMedia,
+      logger: this.#logger.child ? this.#logger.child('video') : this.#logger,
     });
 
     params.detachEarlyBuffer?.();
@@ -909,6 +952,10 @@ export class LobbyRoom {
 
   get voice(): VoiceChat {
     return this.#voice;
+  }
+
+  get video(): VideoChat {
+    return this.#video;
   }
 
   get rtcConfiguration(): RTCConfiguration {
@@ -2058,13 +2105,23 @@ export class LobbyRoom {
     };
   }
 
+  async #consumeLocalMediaBytesDelta(): Promise<number> {
+    const [voiceBytes, videoBytes] = await Promise.all([
+      this.#voice.connected
+        ? this.#voice.consumeMediaBytesSentDelta()
+        : Promise.resolve(0),
+      this.#video.hasActiveOutbound
+        ? this.#video.consumeMediaBytesSentDelta()
+        : Promise.resolve(0),
+    ]);
+    return voiceBytes + videoBytes;
+  }
+
   async #collectBroadcasterStats(): Promise<StatsReportPayload | undefined> {
     if (this.#left || !this.isBroadcaster) {
       return undefined;
     }
-    const localMediaBytes = this.#voice.connected
-      ? await this.#voice.consumeMediaBytesSentDelta()
-      : 0;
+    const localMediaBytes = await this.#consumeLocalMediaBytesDelta();
     return this.#buildBroadcasterStats(localMediaBytes);
   }
 
@@ -2113,11 +2170,11 @@ export class LobbyRoom {
     if (this.#left) {
       return Promise.resolve();
     }
-    if (!this.#voice.connected) {
+    if (!this.#voice.connected && !this.#video.hasActiveOutbound) {
       this.#flushStatsSync(0);
       return Promise.resolve();
     }
-    return this.#voice.consumeMediaBytesSentDelta().then((localMediaBytes) => {
+    return this.#consumeLocalMediaBytesDelta().then((localMediaBytes) => {
       this.#flushStatsSync(localMediaBytes);
     });
   }
@@ -2162,6 +2219,7 @@ export class LobbyRoom {
     this.#leaveListeners.clear();
     this.#state.destroy();
     this.#voice.destroy();
+    this.#video.destroy();
     this.#mesh.close();
     if (this.#ws && this.#ws.readyState === 1) {
       this.#sendWs({
@@ -2404,7 +2462,12 @@ export class LobbyClient {
   #persistSession: boolean;
   #sessionStorage?: StorageLike;
   #getUserMedia?: (constraints: {
-    audio: boolean | MediaTrackConstraints;
+    audio?: boolean | MediaTrackConstraints;
+    video?: boolean | MediaTrackConstraints;
+  }) => Promise<MediaStreamLike>;
+  #getDisplayMedia?: (constraints: {
+    audio?: boolean | MediaTrackConstraints;
+    video?: boolean | MediaTrackConstraints;
   }) => Promise<MediaStreamLike>;
   #createAudioContext?: () => AudioContextLike;
 
@@ -2465,6 +2528,7 @@ export class LobbyClient {
     this.#persistSession = config.persistSession ?? false;
     this.#sessionStorage = config.sessionStorage;
     this.#getUserMedia = config.getUserMedia;
+    this.#getDisplayMedia = config.getDisplayMedia;
     this.#createAudioContext = config.createAudioContext;
   }
 
@@ -3183,6 +3247,7 @@ export class LobbyClient {
       partialMeshThreshold: this.#partialMeshThreshold,
       partialMeshDegree: this.#partialMeshDegree,
       getUserMedia: this.#getUserMedia,
+      getDisplayMedia: this.#getDisplayMedia,
       createAudioContext: this.#createAudioContext,
       earlyMessages,
       detachEarlyBuffer: () => {

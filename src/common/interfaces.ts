@@ -22,12 +22,16 @@ export interface MediaStreamTrackLike {
   enabled: boolean;
   stop(): void;
   clone?(): MediaStreamTrackLike;
+  addEventListener?(type: string, listener: () => void): void;
+  removeEventListener?(type: string, listener: () => void): void;
 }
 
 export interface MediaStreamLike {
   readonly id: string;
   getTracks(): MediaStreamTrackLike[];
   getAudioTracks(): MediaStreamTrackLike[];
+  getVideoTracks?(): MediaStreamTrackLike[];
+  addTrack?(track: MediaStreamTrackLike): void;
 }
 
 export interface RTCRtpSenderLike {
