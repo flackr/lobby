@@ -144,6 +144,15 @@ export interface StatsReportPayload {
   activePeers?: number;
 }
 
+export interface LiveStatsPoint {
+  bucket: number;
+  timestamp: number;
+  serverMessagesPerSec: number;
+  serverBytesPerSec: number;
+  p2pMessagesPerSec: number;
+  p2pBytesPerSec: number;
+}
+
 export interface LiveStatsSnapshot {
   timestamp: number;
   uptimeMs: number;
@@ -158,6 +167,8 @@ export interface LiveStatsSnapshot {
   p2pBytesTotal: number;
   p2pMessagesPerSec: number;
   p2pBytesPerSec: number;
+  bucketIntervalMs?: number;
+  history?: LiveStatsPoint[];
 }
 
 export interface ErrorPayload {

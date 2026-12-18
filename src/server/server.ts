@@ -419,7 +419,11 @@ export class Server {
         ...headers,
         'Content-Type': 'application/json',
       });
-      res.end(JSON.stringify(this.#signalingHandler.getLiveStats()));
+      res.end(
+        JSON.stringify(
+          this.#signalingHandler.getLiveStats({ includeHistory: true })
+        )
+      );
       return;
     }
     if (reqPath === '/api/stats/history' && req.method === 'GET') {

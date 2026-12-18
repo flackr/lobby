@@ -102,12 +102,17 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(html).toContain('data-tab="daily"');
     expect(html).toContain('data-tab="weekly"');
     expect(html).toContain('data-tab="monthly"');
+    expect(html).toContain('30s buckets');
+    expect(html).not.toContain('preserveAspectRatio="none"');
 
     const initialApiResp = await viewer.fetch(`${address}/api/stats`);
     expect(initialApiResp.status).toBe(200);
     const initialStats = (await initialApiResp.json()) as LiveStatsSnapshot;
     expect(initialStats.activeGames).toBe(0);
     expect(initialStats.activePlayers).toBe(0);
+    expect(initialStats.bucketIntervalMs).toBe(30_000);
+    expect(Array.isArray(initialStats.history)).toBe(true);
+    expect(initialStats.history!.length).toBeGreaterThanOrEqual(1);
 
     // 2. Connect a live /ws?stream=stats WebSocket viewer.
     const streamUpdates: LiveStatsSnapshot[] = [];
@@ -287,14 +292,23 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
       }
     });
 
-    // Advance 10ms to complete WS handshake and receive initial snapshot.
+    // Advance 10ms to complete WS handshake and receive initial snapshot (with pre-populated history).
     await manualClock.advanceBy(10);
     expect(updates.length).toBe(1);
+    expect(updates[0].bucketIntervalMs).toBe(30_000);
+    expect(Array.isArray(updates[0].history)).toBe(true);
+    expect(updates[0].history!.length).toBe(1);
 
-    // Advance 3 seconds -> receives 3 periodic 1s streamed snapshots!
+    // Advance 3 seconds -> receives 3 periodic 1s streamed snapshots (incremental ticks omit full history).
     await manualClock.advanceBy(3_000);
     expect(updates.length).toBe(4);
     expect(updates[3].uptimeMs).toBeGreaterThanOrEqual(3_000);
+    expect(updates[3].history).toBeUndefined();
+
+    // Advance across two 30s buckets -> server ring buffer accumulates multiple 30s buckets!
+    await manualClock.advanceBy(60_000);
+    const afterBuckets = server.signaling.getLiveStats({ includeHistory: true });
+    expect(afterBuckets.history!.length).toBeGreaterThanOrEqual(3);
 
     // Closing the stats viewer stops the server's stream timer cleanly.
     statsWs.close();

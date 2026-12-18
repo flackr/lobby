@@ -278,16 +278,16 @@ export function renderStatsPage(): string {
 
         <section class="charts">
           <div class="card">
-            <div class="label">Messages / Second (last 60s)</div>
-            <svg id="msg-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
+            <div class="label">Messages / Second (last 30m, 30s buckets)</div>
+            <svg id="msg-chart" class="spark"></svg>
             <div class="legend">
               <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
               <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
             </div>
           </div>
           <div class="card">
-            <div class="label">Bandwidth / Second (last 60s)</div>
-            <svg id="bw-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
+            <div class="label">Bandwidth / Second (last 30m, 30s buckets)</div>
+            <svg id="bw-chart" class="spark"></svg>
             <div class="legend">
               <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
               <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
@@ -322,7 +322,7 @@ export function renderStatsPage(): string {
 
         <div class="card history-card">
           <div class="label" id="usage-chart-label">Active Users &amp; Rooms Trend</div>
-          <svg id="usage-chart" class="spark" viewBox="0 0 300 100" preserveAspectRatio="none"></svg>
+          <svg id="usage-chart" class="spark"></svg>
           <div class="legend">
             <span><i class="swatch" style="background: var(--blue)"></i>Active Users</span>
             <span><i class="swatch" style="background: var(--green-bright)"></i>Active Rooms</span>
@@ -349,7 +349,8 @@ export function renderStatsPage(): string {
 
     <script>
       const MAX_POINTS = 60;
-      const history = [];
+      let liveBucketMs = 30000;
+      let liveHistory = [];
       let activeTab = 'live';
       let usageCache = null;
 
@@ -381,35 +382,66 @@ export function renderStatsPage(): string {
       function renderDualSparkline(svgId, seriesA, seriesB, maxSlots) {
         const svg = document.getElementById(svgId);
         if (!svg) return;
+        const rect = svg.getBoundingClientRect();
+        const width = Math.max(200, Math.round(rect.width || svg.clientWidth || 600));
+        const height = Math.max(80, Math.round(rect.height || svg.clientHeight || 120));
+        svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
+
+        const padX = 8;
+        const padY = 10;
+        const plotW = Math.max(1, width - padX * 2);
+        const plotH = Math.max(1, height - padY * 2);
         const maxVal = Math.max(1, ...seriesA, ...seriesB);
         const count = maxSlots || Math.max(seriesA.length, seriesB.length, 2);
+        const pointX = (arr, i) =>
+          arr.length <= 1
+            ? width / 2
+            : padX + (i / Math.max(1, count - 1)) * plotW;
+        const pointY = (v) => padY + plotH - (v / maxVal) * plotH;
+
         const toPoints = (arr) =>
           arr
-            .map((v, i) => {
-              const x = arr.length <= 1 ? 150 : (i / Math.max(1, count - 1)) * 300;
-              const y = 94 - (v / maxVal) * 86;
-              return x.toFixed(1) + ',' + y.toFixed(1);
-            })
+            .map((v, i) => pointX(arr, i).toFixed(1) + ',' + pointY(v).toFixed(1))
             .join(' ');
         const toDots = (arr, color) =>
-          arr.length <= 15
+          arr.length <= 20
             ? arr
-                .map((v, i) => {
-                  const x = arr.length <= 1 ? 150 : (i / Math.max(1, count - 1)) * 300;
-                  const y = 94 - (v / maxVal) * 86;
-                  return '<circle cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="3" fill="' + color + '" />';
-                })
+                .map(
+                  (v, i) =>
+                    '<circle cx="' +
+                    pointX(arr, i).toFixed(1) +
+                    '" cy="' +
+                    pointY(v).toFixed(1) +
+                    '" r="3.5" fill="' +
+                    color +
+                    '" />'
+                )
                 .join('')
             : '';
         svg.innerHTML =
-          '<polyline fill="none" stroke="var(--blue)" stroke-width="2" points="' +
+          '<polyline fill="none" stroke="var(--blue)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' +
           toPoints(seriesA) +
           '" />' +
-          '<polyline fill="none" stroke="var(--green-bright)" stroke-width="2" points="' +
+          '<polyline fill="none" stroke="var(--green-bright)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' +
           toPoints(seriesB) +
           '" />' +
           toDots(seriesA, 'var(--blue)') +
           toDots(seriesB, 'var(--green-bright)');
+      }
+
+      function renderLiveCharts() {
+        renderDualSparkline(
+          'msg-chart',
+          liveHistory.map((h) => h.serverMessagesPerSec),
+          liveHistory.map((h) => h.p2pMessagesPerSec),
+          Math.max(2, liveHistory.length)
+        );
+        renderDualSparkline(
+          'bw-chart',
+          liveHistory.map((h) => h.serverBytesPerSec),
+          liveHistory.map((h) => h.p2pBytesPerSec),
+          Math.max(2, liveHistory.length)
+        );
       }
 
       function renderStats(s) {
@@ -441,20 +473,32 @@ export function renderStatsPage(): string {
         document.getElementById('uptime-label').textContent =
           formatUptime(s.uptimeMs) + ' · Updated ' + new Date().toLocaleTimeString();
 
-        history.push(s);
-        if (history.length > MAX_POINTS) history.shift();
-        renderDualSparkline(
-          'msg-chart',
-          history.map((h) => h.serverMessagesPerSec),
-          history.map((h) => h.p2pMessagesPerSec),
-          MAX_POINTS
-        );
-        renderDualSparkline(
-          'bw-chart',
-          history.map((h) => h.serverBytesPerSec),
-          history.map((h) => h.p2pBytesPerSec),
-          MAX_POINTS
-        );
+        if (typeof s.bucketIntervalMs === 'number' && s.bucketIntervalMs > 0) {
+          liveBucketMs = s.bucketIntervalMs;
+        }
+        if (Array.isArray(s.history) && s.history.length > 0) {
+          liveHistory = s.history.slice(-MAX_POINTS);
+        } else {
+          const bucket = Math.floor((s.timestamp || 0) / liveBucketMs);
+          const point = {
+            bucket,
+            timestamp: s.timestamp,
+            serverMessagesPerSec: s.serverMessagesPerSec,
+            serverBytesPerSec: s.serverBytesPerSec,
+            p2pMessagesPerSec: s.p2pMessagesPerSec,
+            p2pBytesPerSec: s.p2pBytesPerSec,
+          };
+          const last = liveHistory[liveHistory.length - 1];
+          if (last && last.bucket === bucket) {
+            liveHistory[liveHistory.length - 1] = point;
+          } else {
+            liveHistory.push(point);
+            if (liveHistory.length > MAX_POINTS) liveHistory.shift();
+          }
+        }
+        if (activeTab === 'live') {
+          renderLiveCharts();
+        }
       }
 
       const TAB_CONFIG = {
@@ -564,13 +608,23 @@ export function renderStatsPage(): string {
         });
         document.getElementById('panel-live').hidden = tab !== 'live';
         document.getElementById('panel-usage').hidden = tab === 'live';
-        if (tab !== 'live') {
+        if (tab === 'live') {
+          renderLiveCharts();
+        } else {
           if (usageCache) {
             renderUsageTab(tab);
           }
           void loadUsageStats();
         }
       }
+
+      window.addEventListener('resize', () => {
+        if (activeTab === 'live') {
+          renderLiveCharts();
+        } else {
+          renderUsageTab(activeTab);
+        }
+      });
 
       document.querySelectorAll('.tab-btn').forEach((btn) => {
         btn.addEventListener('click', () => selectTab(btn.getAttribute('data-tab')));

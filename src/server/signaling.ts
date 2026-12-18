@@ -11,6 +11,7 @@ import type {
   ErrorPayload,
   EventsCommittedPayload,
   EventsCommitPayload,
+  LiveStatsPoint,
   LiveStatsSnapshot,
   PeerDirectoryEntry,
   PeerLeftPayload,
@@ -168,12 +169,15 @@ export class SignalingHandler {
   #p2pMessagesTotal: number = 0;
   #p2pBytesTotal: number = 0;
   #p2pTrafficWindow: TrafficSample[] = [];
+  #liveHistoryBucketMs: number = 30_000;
+  #liveHistoryMaxPoints: number = 60;
+  #liveHistory: LiveStatsPoint[] = [];
 
   constructor(config: SignalingHandlerConfig) {
     this.#config = config;
     this.#clock = config.clock ?? defaultClockAPI;
     this.#startedAtMs = this.#clock.performance.now();
-    this.#statsStreamIntervalMs = config.statsStreamIntervalMs ?? 1_000;
+    this.#statsStreamIntervalMs = config.statsStreamIntervalMs ?? 5_000;
     this.#statsRateWindowMs = config.statsRateWindowMs ?? 50_000;
     this.#wsHeartbeatIntervalMs = config.wsHeartbeatIntervalMs ?? 0;
   }
@@ -253,7 +257,7 @@ export class SignalingHandler {
     return this.#getRoomPlayTime(room);
   }
 
-  getLiveStats(): LiveStatsSnapshot {
+  getLiveStats(options?: { includeHistory?: boolean }): LiveStatsSnapshot {
     const now = this.#clock.performance.now();
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
@@ -283,21 +287,78 @@ export class SignalingHandler {
       }
     }
 
-    return {
-      timestamp: Math.round(now),
+    const serverMessagesPerSec = Number((serverWindowMsgs / windowSec).toFixed(2));
+    const serverBytesPerSec = Number((serverWindowBytes / windowSec).toFixed(2));
+    const p2pMessagesPerSec = Number((p2pWindowMsgs / windowSec).toFixed(2));
+    const p2pBytesPerSec = Number((p2pWindowBytes / windowSec).toFixed(2));
+    const timestamp = Math.round(now);
+
+    this.#upsertLiveHistoryBucket({
+      bucket: Math.floor(timestamp / this.#liveHistoryBucketMs),
+      timestamp,
+      serverMessagesPerSec,
+      serverBytesPerSec,
+      p2pMessagesPerSec,
+      p2pBytesPerSec,
+    });
+
+    const snapshot: LiveStatsSnapshot = {
+      timestamp,
       uptimeMs: Math.max(0, Math.round(now - this.#startedAtMs)),
       activeGames,
       activePlayers,
       connectedClients: this.#clients.size,
       serverMessagesTotal: this.#serverMessagesTotal,
       serverBytesTotal: this.#serverBytesTotal,
-      serverMessagesPerSec: Number((serverWindowMsgs / windowSec).toFixed(2)),
-      serverBytesPerSec: Number((serverWindowBytes / windowSec).toFixed(2)),
+      serverMessagesPerSec,
+      serverBytesPerSec,
       p2pMessagesTotal: this.#p2pMessagesTotal,
       p2pBytesTotal: this.#p2pBytesTotal,
+      p2pMessagesPerSec,
+      p2pBytesPerSec,
+      bucketIntervalMs: this.#liveHistoryBucketMs,
+    };
+    if (options?.includeHistory) {
+      snapshot.history = this.#liveHistory.map((p) => ({ ...p }));
+    }
+    return snapshot;
+  }
+
+  #upsertLiveHistoryBucket(point: LiveStatsPoint): void {
+    const last = this.#liveHistory[this.#liveHistory.length - 1];
+    if (last && last.bucket === point.bucket) {
+      this.#liveHistory[this.#liveHistory.length - 1] = point;
+      return;
+    }
+    this.#liveHistory.push(point);
+    while (this.#liveHistory.length > this.#liveHistoryMaxPoints) {
+      this.#liveHistory.shift();
+    }
+  }
+
+  #recordCurrentRatesBucket(now: number): void {
+    const windowSec = Math.max(0.001, this.#statsRateWindowMs / 1000);
+    let serverWindowMsgs = 0;
+    let serverWindowBytes = 0;
+    for (const s of this.#serverTrafficWindow) {
+      serverWindowMsgs += s.messages;
+      serverWindowBytes += s.bytes;
+    }
+    let p2pWindowMsgs = 0;
+    let p2pWindowBytes = 0;
+    for (const s of this.#p2pTrafficWindow) {
+      p2pWindowMsgs += s.messages;
+      p2pWindowBytes += s.bytes;
+    }
+    const timestamp = Math.round(now);
+    this.#upsertLiveHistoryBucket({
+      bucket: Math.floor(timestamp / this.#liveHistoryBucketMs),
+      timestamp,
+      serverMessagesPerSec: Number((serverWindowMsgs / windowSec).toFixed(2)),
+      serverBytesPerSec: Number((serverWindowBytes / windowSec).toFixed(2)),
       p2pMessagesPerSec: Number((p2pWindowMsgs / windowSec).toFixed(2)),
       p2pBytesPerSec: Number((p2pWindowBytes / windowSec).toFixed(2)),
-    };
+    });
   }
 
   #pruneWindow(samples: TrafficSample[], now: number): void {
@@ -313,6 +374,8 @@ export class SignalingHandler {
     this.#serverBytesTotal += bytes;
     this.#serverTrafficWindow.push({ timeMs: now, messages: 1, bytes });
     this.#pruneWindow(this.#serverTrafficWindow, now);
+    this.#pruneWindow(this.#p2pTrafficWindow, now);
+    this.#recordCurrentRatesBucket(now);
   }
 
   #recordP2pTraffic(messages: number, bytes: number): void {
@@ -323,7 +386,9 @@ export class SignalingHandler {
     this.#p2pMessagesTotal += messages;
     this.#p2pBytesTotal += bytes;
     this.#p2pTrafficWindow.push({ timeMs: now, messages, bytes });
+    this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
+    this.#recordCurrentRatesBucket(now);
   }
 
   #handleStatsSubscriber(socket: WebSocketInterface): void {
@@ -334,7 +399,7 @@ export class SignalingHandler {
         this.#stopStatsStreamTimer();
       }
     });
-    this.#sendStatsSnapshotTo(socket, this.getLiveStats());
+    this.#sendStatsSnapshotTo(socket, this.getLiveStats({ includeHistory: true }));
     this.#ensureStatsStreamTimer();
   }
 
