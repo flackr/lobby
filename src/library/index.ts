@@ -85,6 +85,7 @@ import {
 } from './video.ts';
 import {
   computeSpatialMix,
+  enableOpusDtx,
   VoiceChat,
   type PeerAudioSettings,
   type SpatialAudioConfig,
@@ -114,6 +115,7 @@ export {
   computePartialMeshNeighbors,
   VoiceChat,
   computeSpatialMix,
+  enableOpusDtx,
   VideoChat,
   supportsCamera,
   supportsScreenShare,

@@ -276,6 +276,53 @@ function computeRms(samples: Float32Array): number {
   return Math.sqrt(sumSq / samples.length);
 }
 
+/**
+ * Enables Opus Discontinuous Transmission (`usedtx=1`, RFC 7587) in an SDP
+ * offer/answer so silenced/gated audio tracks stop sending full silence RTP
+ * frames and drop idle voice bandwidth by ~95%+.
+ */
+export function enableOpusDtx(sdp: string): string {
+  if (!sdp) return sdp;
+  const eol = sdp.includes('\r\n') ? '\r\n' : '\n';
+  const lines = sdp.split(/\r?\n/);
+
+  const opusPayloadTypes: string[] = [];
+  for (const line of lines) {
+    const match = line.match(/^a=rtpmap:(\d+)\s+opus\/48000(?:\/\d+)?/i);
+    if (match) {
+      opusPayloadTypes.push(match[1]);
+    }
+  }
+  if (opusPayloadTypes.length === 0) {
+    return sdp;
+  }
+
+  for (const pt of opusPayloadTypes) {
+    const fmtpPrefix = `a=fmtp:${pt} `;
+    const fmtpIdx = lines.findIndex((line) => line.startsWith(fmtpPrefix));
+    if (fmtpIdx !== -1) {
+      const line = lines[fmtpIdx];
+      if (/\busedtx=1\b/i.test(line)) {
+        continue;
+      }
+      if (/\busedtx=\d+\b/i.test(line)) {
+        lines[fmtpIdx] = line.replace(/\busedtx=\d+\b/i, 'usedtx=1');
+      } else {
+        lines[fmtpIdx] = `${line};usedtx=1`;
+      }
+    } else {
+      const rtpmapIdx = lines.findIndex((line) =>
+        new RegExp(`^a=rtpmap:${pt}\\s+opus/48000`, 'i').test(line)
+      );
+      if (rtpmapIdx !== -1) {
+        lines.splice(rtpmapIdx + 1, 0, `a=fmtp:${pt} usedtx=1`);
+      }
+    }
+  }
+
+  return lines.join(eol);
+}
+
 function createDefaultAudioContext(): AudioContextLike | null {
   const ctor =
     (globalThis as unknown as { AudioContext?: new () => AudioContextLike })
@@ -1251,8 +1298,11 @@ export class VoiceChat {
   async #initiateVoiceOffer(rec: RemotePeerVoiceRecord): Promise<void> {
     const pc = this.#createVoicePeerConnection(rec);
     rec.offerPending = true;
-    const offer = await pc.createOffer();
+    const rawOffer = await pc.createOffer();
     if (rec.pc !== pc || !this.#connected) return;
+    const offer: RTCSessionDescriptionInit = rawOffer.sdp
+      ? { ...rawOffer, sdp: enableOpusDtx(rawOffer.sdp) }
+      : rawOffer;
     await pc.setLocalDescription(offer);
     if (rec.pc !== pc || !this.#connected) return;
     this.#sendVoiceMessage(rec.clientId, {
@@ -1269,8 +1319,11 @@ export class VoiceChat {
     await pc.setRemoteDescription(offer);
     if (rec.pc !== pc || !this.#connected) return;
     await this.#flushPendingIce(rec);
-    const answer = await pc.createAnswer();
+    const rawAnswer = await pc.createAnswer();
     if (rec.pc !== pc || !this.#connected) return;
+    const answer: RTCSessionDescriptionInit = rawAnswer.sdp
+      ? { ...rawAnswer, sdp: enableOpusDtx(rawAnswer.sdp) }
+      : rawAnswer;
     await pc.setLocalDescription(answer);
     this.#sendVoiceMessage(rec.clientId, {
       __lobbyVoice: 'answer',

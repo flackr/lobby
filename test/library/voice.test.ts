@@ -13,6 +13,7 @@ import type {
 import {
   computeSpatialMix,
   DEFAULT_ICE_SERVERS,
+  enableOpusDtx,
   LobbyClient,
   type SpatialAudioConfig,
 } from '../../src/library/index.ts';
@@ -786,5 +787,51 @@ describe('VoiceChat: spatial audio, opt-in WebRTC media, push-to-talk, and VAD',
     await roomC.leave();
     await roomD.leave();
     await customServer.close();
+  });
+
+  test('enableOpusDtx adds or enables usedtx=1 on Opus fmtp lines while preserving CRLF', () => {
+    const baseSdp = [
+      'v=0',
+      'm=audio 9 UDP/TLS/RTP/SAVPF 111 0',
+      'a=rtpmap:111 opus/48000/2',
+      'a=fmtp:111 minptime=10;useinbandfec=1',
+      'a=rtpmap:0 PCMU/8000',
+      '',
+    ].join('\r\n');
+
+    const withDtx = enableOpusDtx(baseSdp);
+    expect(withDtx).toContain(
+      'a=fmtp:111 minptime=10;useinbandfec=1;usedtx=1\r\n'
+    );
+    // Idempotent when already enabled
+    expect(enableOpusDtx(withDtx)).toBe(withDtx);
+
+    // Upgrades usedtx=0 -> usedtx=1
+    const disabledDtx = baseSdp.replace(
+      'useinbandfec=1',
+      'useinbandfec=1;usedtx=0'
+    );
+    expect(enableOpusDtx(disabledDtx)).toContain(
+      'a=fmtp:111 minptime=10;useinbandfec=1;usedtx=1\r\n'
+    );
+
+    // Inserts a=fmtp line when Opus has no existing fmtp line
+    const noFmtp = [
+      'v=0',
+      'a=rtpmap:111 opus/48000/2',
+      'a=rtpmap:0 PCMU/8000',
+    ].join('\r\n');
+    expect(enableOpusDtx(noFmtp)).toBe(
+      [
+        'v=0',
+        'a=rtpmap:111 opus/48000/2',
+        'a=fmtp:111 usedtx=1',
+        'a=rtpmap:0 PCMU/8000',
+      ].join('\r\n')
+    );
+
+    // Leaves non-Opus SDPs untouched
+    const pcmuOnly = 'v=0\r\na=rtpmap:0 PCMU/8000\r\n';
+    expect(enableOpusDtx(pcmuOnly)).toBe(pcmuOnly);
   });
 });
