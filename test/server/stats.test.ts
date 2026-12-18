@@ -103,6 +103,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(html).toContain('data-tab="weekly"');
     expect(html).toContain('data-tab="monthly"');
     expect(html).toContain('30s buckets');
+    expect(html).toContain('Peer-to-Peer Media Bandwidth');
     expect(html).not.toContain('preserveAspectRatio="none"');
 
     const initialApiResp = await viewer.fetch(`${address}/api/stats`);
@@ -358,6 +359,15 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     const sentPingPayloads: PingPayload[] = [];
     let separateStatsReportCount = 0;
 
+    const mockAudioStream = (id: string) => {
+      const track = { id: `track-${id}`, kind: 'audio', enabled: true, stop() {} };
+      return {
+        id: `stream-${id}`,
+        getTracks: () => [track],
+        getAudioTracks: () => [track],
+      };
+    };
+
     const makePlayer = async (
       username: string,
       alias: string,
@@ -416,6 +426,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
         autoStatsReporting: true,
         statsReportIntervalMs: 0,
         wsKeepaliveIntervalMs: 0,
+        getUserMedia: async () => mockAudioStream(username),
       });
 
       const redirectUri = `${baseUrl}/cb`;
@@ -430,19 +441,19 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
       });
       const { code } = (await approveResp.json()) as { code: string };
       await sdk.exchangeAuthCode({ code, redirectUri });
-      return sdk;
+      return { sdk, net };
     };
 
-    const aliceSdk = await makePlayer('piggy-alice', 'Alice', true);
-    const bobSdk = await makePlayer('piggy-bob', 'Bob', false);
+    const alice = await makePlayer('piggy-alice', 'Alice', true);
+    const bob = await makePlayer('piggy-bob', 'Bob', false);
 
-    const created = await aliceSdk.createRoom({
+    const created = await alice.sdk.createRoom({
       name: 'Piggyback Room',
       visibility: 'public',
       persistenceMode: 'p2p_only',
     });
-    const aliceRoom = await aliceSdk.joinRoom({ roomId: created.id });
-    const bobRoom = await bobSdk.joinRoom({ roomId: created.id });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
     const ids = [aliceRoom.clientId, bobRoom.clientId];
     await Promise.all([
       aliceRoom.waitForMesh(ids),
@@ -450,13 +461,13 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     ]);
     await Promise.all([aliceRoom.state.ready, bobRoom.state.ready]);
 
-    // Generate P2P traffic and trigger syncTime() on broadcaster -> stats piggyback on ping!
+    // Generate P2P data traffic and trigger syncTime() on broadcaster -> stats piggyback on ping!
     await aliceRoom.state.ordered.moves.push('move-1');
     await bobRoom.state.ordered.moves.push('move-2');
     await manualClock.advanceUntilIdle();
     await Promise.all([aliceRoom.state.flush(), bobRoom.state.flush()]);
 
-    bobRoom.reportStatsNow();
+    await bobRoom.reportStatsNow();
     await manualClock.advanceUntilIdle();
     await aliceRoom.syncTime();
     await manualClock.advanceUntilIdle();
@@ -469,7 +480,52 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     const statsPing = sentPingPayloads.find((p) => p.stats !== undefined);
     expect(statsPing).toBeDefined();
     expect(statsPing!.stats!.p2pMessages).toBeGreaterThanOrEqual(2);
-    expect(server.signaling.getLiveStats().p2pMessagesTotal).toBeGreaterThanOrEqual(2);
+    const afterDataOnly = server.signaling.getLiveStats();
+    expect(afterDataOnly.p2pMessagesTotal).toBeGreaterThanOrEqual(2);
+    expect(afterDataOnly.mediaBytesTotal).toBe(0);
+    expect(afterDataOnly.mediaBytesPerSec).toBe(0);
+
+    // Connect voice and simulate sent audio bytes on both peers -> reported separately as mediaBytes!
+    await Promise.all([
+      aliceRoom.voice.connect({ mode: 'open', vadAutoPoll: false }),
+      bobRoom.voice.connect({ mode: 'open', vadAutoPoll: false }),
+    ]);
+    await Promise.all([
+      aliceRoom.voice.waitForVoicePeers([bobRoom.clientId]),
+      bobRoom.voice.waitForVoicePeers([aliceRoom.clientId]),
+    ]);
+    await manualClock.advanceUntilIdle();
+
+    // Flush any voice-signaling P2P data bytes first so we can verify strict separation!
+    await bobRoom.reportStatsNow();
+    await manualClock.advanceUntilIdle();
+    await aliceRoom.syncTime();
+    await manualClock.advanceUntilIdle();
+    const p2pBytesBeforeMedia = server.signaling.getLiveStats().p2pBytesTotal;
+
+    expect(alice.net.addMockMediaBytesSent(24_000, bob.net)).toBe(1);
+    expect(bob.net.addMockMediaBytesSent(16_000, alice.net)).toBe(1);
+
+    await bobRoom.reportStatsNow();
+    await manualClock.advanceUntilIdle();
+    await aliceRoom.syncTime();
+    await manualClock.advanceUntilIdle();
+
+    const afterMedia = server.signaling.getLiveStats({ includeHistory: true });
+    expect(afterMedia.mediaBytesTotal).toBe(40_000);
+    expect(afterMedia.mediaBytesPerSec).toBeGreaterThan(0);
+    // Data bytes total must NOT include the 40,000 media bytes!
+    expect(afterMedia.p2pBytesTotal).toBe(p2pBytesBeforeMedia);
+    expect(
+      afterMedia.history![afterMedia.history!.length - 1].mediaBytesPerSec
+    ).toBeGreaterThan(0);
+
+    // Subsequent report with no additional media bytes adds 0 (delta tracking, not cumulative!).
+    await bobRoom.reportStatsNow();
+    await manualClock.advanceUntilIdle();
+    await aliceRoom.syncTime();
+    await manualClock.advanceUntilIdle();
+    expect(server.signaling.getLiveStats().mediaBytesTotal).toBe(40_000);
 
     // Seed historical daily_statistics rows across multiple days/weeks/months
     // and verify /api/stats/history returns accurate current + daily/weekly/monthly series!

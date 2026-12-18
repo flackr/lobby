@@ -332,6 +332,7 @@ export class LobbyRoom {
   #statsTimerId: number | null = null;
   #pendingP2pMessages: number = 0;
   #pendingP2pBytes: number = 0;
+  #pendingMediaBytes: number = 0;
   #detached: boolean = false;
   #reconnecting: boolean = false;
   #connectionStatus: RoomConnectionStatus = 'connected';
@@ -548,7 +549,11 @@ export class LobbyRoom {
         '__lobbyStats' in data &&
         (data as { __lobbyStats?: string }).__lobbyStats === 'p2p'
       ) {
-        const report = data as { messages?: number; bytes?: number };
+        const report = data as {
+          messages?: number;
+          bytes?: number;
+          mediaBytes?: number;
+        };
         const msgs =
           typeof report.messages === 'number' &&
           Number.isFinite(report.messages) &&
@@ -561,8 +566,15 @@ export class LobbyRoom {
           report.bytes > 0
             ? Math.floor(report.bytes)
             : 0;
+        const mediaBytes =
+          typeof report.mediaBytes === 'number' &&
+          Number.isFinite(report.mediaBytes) &&
+          report.mediaBytes > 0
+            ? Math.floor(report.mediaBytes)
+            : 0;
         this.#pendingP2pMessages += msgs;
         this.#pendingP2pBytes += bytes;
+        this.#pendingMediaBytes += mediaBytes;
       }
     });
 
@@ -670,7 +682,7 @@ export class LobbyRoom {
         if (this.isBroadcaster && this.#wsKeepaliveIntervalMs > 0) {
           return;
         }
-        this.reportStatsNow();
+        void this.reportStatsNow();
       }, this.#statsReportIntervalMs);
     }
 
@@ -795,10 +807,11 @@ export class LobbyRoom {
       Math.max(1_000, Math.floor(this.#wsKeepaliveIntervalMs / 2))
     );
     try {
-      const sendTime = Math.round(this.#clock.performance.now());
       const stats = this.#autoStatsReporting
-        ? this.#collectBroadcasterStats()
+        ? await this.#collectBroadcasterStats()
         : undefined;
+      if (this.#left) return;
+      const sendTime = Math.round(this.#clock.performance.now());
       const reply = await this.#sendWsRequest<PingPayload>(
         {
           v: PROTOCOL_VERSION,
@@ -1982,10 +1995,10 @@ export class LobbyRoom {
   }
 
   async syncTime(): Promise<{ rttMs: number; offsetMs: number }> {
-    const sendTime = Math.round(this.#clock.performance.now());
     const stats = this.#autoStatsReporting
-      ? this.#collectBroadcasterStats()
+      ? await this.#collectBroadcasterStats()
       : undefined;
+    const sendTime = Math.round(this.#clock.performance.now());
     const reply = await this.#sendWsRequest<PingPayload>({
       v: PROTOCOL_VERSION,
       type: 'ping',
@@ -2007,16 +2020,20 @@ export class LobbyRoom {
     await this.#state.commitSnapshot();
   }
 
-  #collectBroadcasterStats(): StatsReportPayload | undefined {
+  #buildBroadcasterStats(
+    localMediaBytes: number
+  ): StatsReportPayload | undefined {
     if (this.#left || !this.isBroadcaster) {
       return undefined;
     }
     const localDelta = this.#mesh.consumeP2pTrafficDelta();
     const p2pMessages = this.#pendingP2pMessages + localDelta.messages;
     const p2pBytes = this.#pendingP2pBytes + localDelta.bytes;
+    const mediaBytes = this.#pendingMediaBytes + localMediaBytes;
     this.#pendingP2pMessages = 0;
     this.#pendingP2pBytes = 0;
-    if (p2pMessages <= 0 && p2pBytes <= 0) {
+    this.#pendingMediaBytes = 0;
+    if (p2pMessages <= 0 && p2pBytes <= 0 && mediaBytes <= 0) {
       return undefined;
     }
     const intervalMs =
@@ -2028,21 +2045,27 @@ export class LobbyRoom {
       intervalMs,
       p2pMessages,
       p2pBytes,
+      ...(mediaBytes > 0 ? { mediaBytes } : {}),
       activePeers: this.#mesh.getAllPeerEntries().length + 1,
     };
   }
 
-  /**
-   * Flushes local P2P traffic counters: non-broadcasters forward their delta to the
-   * designated broadcaster over WebRTC, and the broadcaster piggybacks the aggregated
-   * room P2P totals onto a room-scoped `ping` message over its Lobby server WebSocket.
-   */
-  reportStatsNow(): void {
+  async #collectBroadcasterStats(): Promise<StatsReportPayload | undefined> {
+    if (this.#left || !this.isBroadcaster) {
+      return undefined;
+    }
+    const localMediaBytes = this.#voice.connected
+      ? await this.#voice.consumeMediaBytesSentDelta()
+      : 0;
+    return this.#buildBroadcasterStats(localMediaBytes);
+  }
+
+  #flushStatsSync(localMediaBytes: number): void {
     if (this.#left) {
       return;
     }
     if (this.isBroadcaster) {
-      const stats = this.#collectBroadcasterStats();
+      const stats = this.#buildBroadcasterStats(localMediaBytes);
       if (stats && this.#ws && this.#ws.readyState === 1) {
         this.#sendWs<PingPayload>({
           v: PROTOCOL_VERSION,
@@ -2059,15 +2082,36 @@ export class LobbyRoom {
 
     const localDelta = this.#mesh.consumeP2pTrafficDelta();
     if (
-      (localDelta.messages > 0 || localDelta.bytes > 0) &&
+      (localDelta.messages > 0 ||
+        localDelta.bytes > 0 ||
+        localMediaBytes > 0) &&
       this.#broadcasterClientId
     ) {
       this.#mesh.sendTo(this.#broadcasterClientId, 'transient', {
         __lobbyStats: 'p2p',
         messages: localDelta.messages,
         bytes: localDelta.bytes,
+        ...(localMediaBytes > 0 ? { mediaBytes: localMediaBytes } : {}),
       });
     }
+  }
+
+  /**
+   * Flushes local P2P data and media traffic counters: non-broadcasters forward
+   * their deltas to the designated broadcaster over WebRTC, and the broadcaster
+   * piggybacks the aggregated room totals onto a room-scoped `ping` message.
+   */
+  reportStatsNow(): Promise<void> {
+    if (this.#left) {
+      return Promise.resolve();
+    }
+    if (!this.#voice.connected) {
+      this.#flushStatsSync(0);
+      return Promise.resolve();
+    }
+    return this.#voice.consumeMediaBytesSentDelta().then((localMediaBytes) => {
+      this.#flushStatsSync(localMediaBytes);
+    });
   }
 
   async leave(): Promise<void> {

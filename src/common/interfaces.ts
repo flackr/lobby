@@ -72,6 +72,13 @@ export interface AudioContextLike {
   createAnalyser(): AnalyserNodeLike;
 }
 
+export interface RTCStatsReportEntry {
+  type: string;
+  bytesSent?: number;
+  kind?: string;
+  mediaType?: string;
+}
+
 export type RTCPeerConnectionEvents = {
   datachannel: RTCDataChannelEvent;
   icecandidate: RTCPeerConnectionIceEvent;
@@ -97,6 +104,7 @@ export type RTCPeerConnectionInterface = {
   removeTrack?(sender: RTCRtpSenderLike): void;
   getSenders?(): RTCRtpSenderLike[];
   getConfiguration?(): RTCConfiguration;
+  getStats?(): Promise<Iterable<[string, RTCStatsReportEntry]>>;
   get connectionState(): 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed';
   readonly iceConnectionState?: 'new' | 'checking' | 'connected' | 'completed' | 'failed' | 'disconnected' | 'closed';
   close(): void;

@@ -169,6 +169,8 @@ export class SignalingHandler {
   #p2pMessagesTotal: number = 0;
   #p2pBytesTotal: number = 0;
   #p2pTrafficWindow: TrafficSample[] = [];
+  #mediaBytesTotal: number = 0;
+  #mediaTrafficWindow: TrafficSample[] = [];
   #liveHistoryBucketMs: number = 30_000;
   #liveHistoryMaxPoints: number = 60;
   #liveHistory: LiveStatsPoint[] = [];
@@ -261,6 +263,7 @@ export class SignalingHandler {
     const now = this.#clock.performance.now();
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
+    this.#pruneWindow(this.#mediaTrafficWindow, now);
 
     const windowSec = Math.max(0.001, this.#statsRateWindowMs / 1000);
     let serverWindowMsgs = 0;
@@ -277,6 +280,11 @@ export class SignalingHandler {
       p2pWindowBytes += s.bytes;
     }
 
+    let mediaWindowBytes = 0;
+    for (const s of this.#mediaTrafficWindow) {
+      mediaWindowBytes += s.bytes;
+    }
+
     let activeGames = 0;
     let activePlayers = 0;
     for (const room of this.#rooms.values()) {
@@ -291,6 +299,7 @@ export class SignalingHandler {
     const serverBytesPerSec = Number((serverWindowBytes / windowSec).toFixed(2));
     const p2pMessagesPerSec = Number((p2pWindowMsgs / windowSec).toFixed(2));
     const p2pBytesPerSec = Number((p2pWindowBytes / windowSec).toFixed(2));
+    const mediaBytesPerSec = Number((mediaWindowBytes / windowSec).toFixed(2));
     const timestamp = Math.round(now);
 
     this.#upsertLiveHistoryBucket({
@@ -300,6 +309,7 @@ export class SignalingHandler {
       serverBytesPerSec,
       p2pMessagesPerSec,
       p2pBytesPerSec,
+      mediaBytesPerSec,
     });
 
     const snapshot: LiveStatsSnapshot = {
@@ -316,6 +326,8 @@ export class SignalingHandler {
       p2pBytesTotal: this.#p2pBytesTotal,
       p2pMessagesPerSec,
       p2pBytesPerSec,
+      mediaBytesTotal: this.#mediaBytesTotal,
+      mediaBytesPerSec,
       bucketIntervalMs: this.#liveHistoryBucketMs,
     };
     if (options?.includeHistory) {
@@ -350,6 +362,10 @@ export class SignalingHandler {
       p2pWindowMsgs += s.messages;
       p2pWindowBytes += s.bytes;
     }
+    let mediaWindowBytes = 0;
+    for (const s of this.#mediaTrafficWindow) {
+      mediaWindowBytes += s.bytes;
+    }
     const timestamp = Math.round(now);
     this.#upsertLiveHistoryBucket({
       bucket: Math.floor(timestamp / this.#liveHistoryBucketMs),
@@ -358,6 +374,7 @@ export class SignalingHandler {
       serverBytesPerSec: Number((serverWindowBytes / windowSec).toFixed(2)),
       p2pMessagesPerSec: Number((p2pWindowMsgs / windowSec).toFixed(2)),
       p2pBytesPerSec: Number((p2pWindowBytes / windowSec).toFixed(2)),
+      mediaBytesPerSec: Number((mediaWindowBytes / windowSec).toFixed(2)),
     });
   }
 
@@ -375,19 +392,27 @@ export class SignalingHandler {
     this.#serverTrafficWindow.push({ timeMs: now, messages: 1, bytes });
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
+    this.#pruneWindow(this.#mediaTrafficWindow, now);
     this.#recordCurrentRatesBucket(now);
   }
 
-  #recordP2pTraffic(messages: number, bytes: number): void {
-    if (messages <= 0 && bytes <= 0) {
+  #recordP2pTraffic(messages: number, bytes: number, mediaBytes: number = 0): void {
+    if (messages <= 0 && bytes <= 0 && mediaBytes <= 0) {
       return;
     }
     const now = this.#clock.performance.now();
-    this.#p2pMessagesTotal += messages;
-    this.#p2pBytesTotal += bytes;
-    this.#p2pTrafficWindow.push({ timeMs: now, messages, bytes });
+    if (messages > 0 || bytes > 0) {
+      this.#p2pMessagesTotal += messages;
+      this.#p2pBytesTotal += bytes;
+      this.#p2pTrafficWindow.push({ timeMs: now, messages, bytes });
+    }
+    if (mediaBytes > 0) {
+      this.#mediaBytesTotal += mediaBytes;
+      this.#mediaTrafficWindow.push({ timeMs: now, messages: 0, bytes: mediaBytes });
+    }
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
+    this.#pruneWindow(this.#mediaTrafficWindow, now);
     this.#recordCurrentRatesBucket(now);
   }
 
@@ -860,6 +885,12 @@ export class SignalingHandler {
       payload.p2pBytes >= 0
         ? Math.min(Math.floor(payload.p2pBytes), 1_000_000_000)
         : 0;
+    const mediaBytes =
+      typeof payload.mediaBytes === 'number' &&
+      Number.isFinite(payload.mediaBytes) &&
+      payload.mediaBytes >= 0
+        ? Math.min(Math.floor(payload.mediaBytes), 10_000_000_000)
+        : 0;
     if (
       typeof payload.activePeers === 'number' &&
       Number.isFinite(payload.activePeers) &&
@@ -870,7 +901,7 @@ export class SignalingHandler {
         10_000
       );
     }
-    this.#recordP2pTraffic(p2pMessages, p2pBytes);
+    this.#recordP2pTraffic(p2pMessages, p2pBytes, mediaBytes);
     this.#broadcastStatsUpdate();
   }
 

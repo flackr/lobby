@@ -16,6 +16,7 @@ export function renderStatsPage(): string {
         --green: #238636;
         --green-bright: #3fb950;
         --blue: #58a6ff;
+        --purple: #bc8cff;
         --amber: #d29922;
         --red: #f85149;
       }
@@ -30,6 +31,7 @@ export function renderStatsPage(): string {
           --green: #1a7f37;
           --green-bright: #1a7f37;
           --blue: #0969da;
+          --purple: #8250df;
           --amber: #9a6700;
           --red: #cf222e;
         }
@@ -270,9 +272,14 @@ export function renderStatsPage(): string {
             <div class="sub" id="p2p-msg-total">0 total (reported by broadcasters)</div>
           </div>
           <div class="card">
-            <div class="label">Peer-to-Peer Bandwidth</div>
+            <div class="label">Peer-to-Peer Data Bandwidth</div>
             <div class="value" id="p2p-bw-rate">0 B/s</div>
             <div class="sub" id="p2p-bw-total">0 B total (reported by broadcasters)</div>
+          </div>
+          <div class="card">
+            <div class="label">Peer-to-Peer Media Bandwidth</div>
+            <div class="value" id="media-bw-rate">0 B/s</div>
+            <div class="sub" id="media-bw-total">0 B total (audio/video sent P2P)</div>
           </div>
         </section>
 
@@ -282,7 +289,7 @@ export function renderStatsPage(): string {
             <svg id="msg-chart" class="spark"></svg>
             <div class="legend">
               <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
-              <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
+              <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer Data</span>
             </div>
           </div>
           <div class="card">
@@ -290,7 +297,8 @@ export function renderStatsPage(): string {
             <svg id="bw-chart" class="spark"></svg>
             <div class="legend">
               <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
-              <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer</span>
+              <span><i class="swatch" style="background: var(--green-bright)"></i>P2P Data</span>
+              <span><i class="swatch" style="background: var(--purple)"></i>P2P Media</span>
             </div>
           </div>
         </section>
@@ -379,7 +387,7 @@ export function renderStatsPage(): string {
         return 'Uptime: ' + parts.join(' ');
       }
 
-      function renderDualSparkline(svgId, seriesA, seriesB, maxSlots) {
+      function renderSparkline(svgId, seriesList, maxSlots) {
         const svg = document.getElementById(svgId);
         if (!svg) return;
         const rect = svg.getBoundingClientRect();
@@ -391,8 +399,10 @@ export function renderStatsPage(): string {
         const padY = 10;
         const plotW = Math.max(1, width - padX * 2);
         const plotH = Math.max(1, height - padY * 2);
-        const maxVal = Math.max(1, ...seriesA, ...seriesB);
-        const count = maxSlots || Math.max(seriesA.length, seriesB.length, 2);
+        const allValues = seriesList.flatMap((s) => s.values);
+        const maxVal = Math.max(1, ...allValues);
+        const count =
+          maxSlots || Math.max(...seriesList.map((s) => s.values.length), 2);
         const pointX = (arr, i) =>
           arr.length <= 1
             ? width / 2
@@ -418,15 +428,29 @@ export function renderStatsPage(): string {
                 )
                 .join('')
             : '';
-        svg.innerHTML =
-          '<polyline fill="none" stroke="var(--blue)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' +
-          toPoints(seriesA) +
-          '" />' +
-          '<polyline fill="none" stroke="var(--green-bright)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' +
-          toPoints(seriesB) +
-          '" />' +
-          toDots(seriesA, 'var(--blue)') +
-          toDots(seriesB, 'var(--green-bright)');
+        const lines = seriesList
+          .map(
+            (s) =>
+              '<polyline fill="none" stroke="' +
+              s.color +
+              '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="' +
+              toPoints(s.values) +
+              '" />'
+          )
+          .join('');
+        const dots = seriesList.map((s) => toDots(s.values, s.color)).join('');
+        svg.innerHTML = lines + dots;
+      }
+
+      function renderDualSparkline(svgId, seriesA, seriesB, maxSlots) {
+        renderSparkline(
+          svgId,
+          [
+            { values: seriesA, color: 'var(--blue)' },
+            { values: seriesB, color: 'var(--green-bright)' },
+          ],
+          maxSlots
+        );
       }
 
       function renderLiveCharts() {
@@ -436,10 +460,22 @@ export function renderStatsPage(): string {
           liveHistory.map((h) => h.p2pMessagesPerSec),
           Math.max(2, liveHistory.length)
         );
-        renderDualSparkline(
+        renderSparkline(
           'bw-chart',
-          liveHistory.map((h) => h.serverBytesPerSec),
-          liveHistory.map((h) => h.p2pBytesPerSec),
+          [
+            {
+              values: liveHistory.map((h) => h.serverBytesPerSec),
+              color: 'var(--blue)',
+            },
+            {
+              values: liveHistory.map((h) => h.p2pBytesPerSec),
+              color: 'var(--green-bright)',
+            },
+            {
+              values: liveHistory.map((h) => h.mediaBytesPerSec || 0),
+              color: 'var(--purple)',
+            },
+          ],
           Math.max(2, liveHistory.length)
         );
       }
@@ -470,6 +506,11 @@ export function renderStatsPage(): string {
         document.getElementById('p2p-bw-total').textContent =
           formatBytes(s.p2pBytesTotal) + ' total (reported by broadcasters)';
 
+        document.getElementById('media-bw-rate').textContent =
+          formatBytes(s.mediaBytesPerSec || 0) + '/s';
+        document.getElementById('media-bw-total').textContent =
+          formatBytes(s.mediaBytesTotal || 0) + ' total (audio/video sent P2P)';
+
         document.getElementById('uptime-label').textContent =
           formatUptime(s.uptimeMs) + ' · Updated ' + new Date().toLocaleTimeString();
 
@@ -487,6 +528,7 @@ export function renderStatsPage(): string {
             serverBytesPerSec: s.serverBytesPerSec,
             p2pMessagesPerSec: s.p2pMessagesPerSec,
             p2pBytesPerSec: s.p2pBytesPerSec,
+            mediaBytesPerSec: s.mediaBytesPerSec || 0,
           };
           const last = liveHistory[liveHistory.length - 1];
           if (last && last.bucket === bucket) {

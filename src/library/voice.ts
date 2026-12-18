@@ -173,6 +173,7 @@ interface RemotePeerVoiceRecord {
   connected: boolean;
   offerPending: boolean;
   connectionState: VoiceConnectionState;
+  lastMediaBytesSent: number;
   pipeline: RemoteAudioPipeline | null;
 }
 
@@ -855,6 +856,47 @@ export class VoiceChat {
     });
   }
 
+  /**
+   * Collects and resets the delta of peer-to-peer media bytes sent (`outbound-rtp`
+   * `bytesSent`) across all active voice/media RTCPeerConnections via `getStats()`.
+   */
+  async consumeMediaBytesSentDelta(): Promise<number> {
+    if (!this.#connected || this.#destroyed || this.#peers.size === 0) {
+      return 0;
+    }
+    let totalDelta = 0;
+    for (const rec of this.#peers.values()) {
+      const pc = rec.pc;
+      if (!pc || typeof pc.getStats !== 'function') {
+        continue;
+      }
+      try {
+        const report = await pc.getStats();
+        if (rec.pc !== pc) {
+          continue;
+        }
+        let sentBytes = 0;
+        for (const [, stat] of report) {
+          if (
+            stat &&
+            stat.type === 'outbound-rtp' &&
+            typeof stat.bytesSent === 'number' &&
+            Number.isFinite(stat.bytesSent) &&
+            stat.bytesSent > 0
+          ) {
+            sentBytes += Math.floor(stat.bytesSent);
+          }
+        }
+        const delta = Math.max(0, sentBytes - rec.lastMediaBytesSent);
+        rec.lastMediaBytesSent = sentBytes;
+        totalDelta += delta;
+      } catch {
+        // Ignore getStats() errors on closing/unsupported peer connections.
+      }
+    }
+    return totalDelta;
+  }
+
   #ensureAudioContext(): AudioContextLike | null {
     if (!this.#audioContext) {
       this.#audioContext = this.#config.createAudioContext
@@ -990,6 +1032,7 @@ export class VoiceChat {
         connected: false,
         offerPending: false,
         connectionState: 'idle',
+        lastMediaBytesSent: 0,
         pipeline: null,
       };
       this.#peers.set(clientId, rec);
@@ -1314,6 +1357,7 @@ export class VoiceChat {
     rec.connected = false;
     rec.offerPending = false;
     rec.connectionState = 'idle';
+    rec.lastMediaBytesSent = 0;
     if (rec.pc) {
       const pc = rec.pc;
       rec.pc = null;

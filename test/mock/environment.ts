@@ -9,6 +9,7 @@ import type {
   RTCPeerConnectionEvents,
   RTCPeerConnectionInterface,
   RTCRtpSenderLike,
+  RTCStatsReportEntry,
   WebSocketEvents,
   WebSocketInterface,
 } from '../../src/common/interfaces.ts';
@@ -302,6 +303,7 @@ export class MockClient {
     remoteClient: () => MockClient | null;
     isMediaOnly: () => boolean;
     drop: (state: 'failed' | 'disconnected') => void;
+    addMediaBytesSent: (bytes: number) => void;
   }> = new Set();
   #cookies: {[key: string]: {[key: string]: string}} = {};
 
@@ -562,10 +564,12 @@ export class MockClient {
         delivered: boolean;
       }[] = [];
       #configuration: RTCConfiguration;
+      #mediaBytesSent: number = 0;
       #registryEntry: {
         remoteClient: () => MockClient | null;
         isMediaOnly: () => boolean;
         drop: (state: 'failed' | 'disconnected') => void;
+        addMediaBytesSent: (bytes: number) => void;
       };
 
       constructor(configuration?: RTCConfiguration) {
@@ -575,6 +579,9 @@ export class MockClient {
           remoteClient: () => this.#remoteClient,
           isMediaOnly: () => this.#dataChannels.length === 0,
           drop: (state) => this._dropInternal(state),
+          addMediaBytesSent: (bytes) => {
+            if (bytes > 0) this.#mediaBytesSent += Math.floor(bytes);
+          },
         };
         client.#activeWebRTCConnections.add(this.#registryEntry);
       }
@@ -711,6 +718,17 @@ export class MockClient {
       }
       getSenders(): RTCRtpSenderLike[] {
         return this.#senders.map((s) => s.sender);
+      }
+      getStats(): Promise<Map<string, RTCStatsReportEntry>> {
+        const stats = new Map<string, RTCStatsReportEntry>();
+        if (this.#senders.length > 0 || this.#mediaBytesSent > 0) {
+          stats.set('outbound-rtp-0', {
+            type: 'outbound-rtp',
+            kind: this.#senders[0]?.sender.track?.kind ?? 'audio',
+            bytesSent: this.#mediaBytesSent,
+          });
+        }
+        return Promise.resolve(stats);
       }
       get connectionState():
         | 'new'
@@ -1023,6 +1041,17 @@ export class MockClient {
       if (kind === 'data' && entry.isMediaOnly()) continue;
       if (kind === 'media' && !entry.isMediaOnly()) continue;
       entry.drop(state);
+      count++;
+    }
+    return count;
+  }
+
+  addMockMediaBytesSent(bytes: number, target?: MockClient): number {
+    let count = 0;
+    for (const entry of this.#activeWebRTCConnections) {
+      if (!entry.isMediaOnly()) continue;
+      if (target && entry.remoteClient() !== target) continue;
+      entry.addMediaBytesSent(bytes);
       count++;
     }
     return count;

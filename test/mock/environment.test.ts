@@ -348,6 +348,54 @@ describe('mock environment', () => {
       dataPair.pcA.close();
       dataPair.pcB.close();
     });
+
+    test('MockRTCPeerConnection.getStats reports simulated outbound-rtp media bytesSent', async () => {
+      const world = new MockEnvironment();
+      const clientA = world.createClient({ latency: 10 });
+      const clientB = world.createClient({ latency: 10 });
+      const pcA = new clientA.RTCPeerConnection();
+      const pcB = new clientB.RTCPeerConnection();
+
+      const track = { id: 'audio-1', kind: 'audio', enabled: true, stop() {} };
+      pcA.addTrack?.(track, { id: 'stream-1', getTracks: () => [track], getAudioTracks: () => [track] });
+
+      const gather = (pc: RTCPeerConnectionInterface) =>
+        new Promise<RTCIceCandidateInit[]>((resolve) => {
+          const list: RTCIceCandidateInit[] = [];
+          const fn = (ev: RTCPeerConnectionIceEvent) => {
+            if (ev.candidate) list.push(ev.candidate);
+            else {
+              pc.removeEventListener('icecandidate', fn);
+              resolve(list);
+            }
+          };
+          pc.addEventListener('icecandidate', fn);
+        });
+      const aIce = gather(pcA);
+      const bIce = gather(pcB);
+
+      const offer = await pcA.createOffer();
+      await pcA.setLocalDescription(offer);
+      await pcB.setRemoteDescription(offer);
+      const answer = await pcB.createAnswer();
+      await pcB.setLocalDescription(answer);
+      await pcA.setRemoteDescription(answer);
+      for (const c of await aIce) await pcB.addIceCandidate(c);
+      for (const c of await bIce) await pcA.addIceCandidate(c);
+
+      expect(clientA.addMockMediaBytesSent(12_345, clientB)).toBe(1);
+      const report = await pcA.getStats!();
+      let outboundBytes = 0;
+      for (const [, stat] of report) {
+        if (stat.type === 'outbound-rtp' && stat.bytesSent) {
+          outboundBytes += stat.bytesSent;
+        }
+      }
+      expect(outboundBytes).toBe(12_345);
+
+      pcA.close();
+      pcB.close();
+    });
   });
   describe('server', () => {
     test('Can simulate a fetch from a server with latency', async () => {
