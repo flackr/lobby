@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, test } from '@jest/globals';
 
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
-import { LobbyClient } from '../../src/library/index.ts';
+import { createPatch, LobbyClient } from '../../src/library/index.ts';
 import { MockEnvironment } from '../mock/environment.ts';
 import { clock, createLobbyServer, lobbyDb } from '../mock/lobby.ts';
 
@@ -64,6 +64,7 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
     });
     const address = await server.listen();
     const baseUrl = 'https://state-proxy.example';
@@ -159,6 +160,7 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
     });
     const address = await server.listen();
     const baseUrl = 'https://state-causal.example';
@@ -270,6 +272,7 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
     });
     const address = await server.listen();
     const baseUrl = 'https://state-ancestor.example';
@@ -360,6 +363,7 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
     });
     const address = await server.listen();
     const baseUrl = 'https://state-batch.example';
@@ -493,6 +497,488 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     unsubScores();
 
     await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('Transparent item-ID CRDT lists handle concurrent insert/remove/move/setItem/pop/shift cleanly', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://state-list.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'st-list-alice',
+      'Alice',
+      20
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'st-list-bob',
+      'Bob',
+      20
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'CRDT List Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId];
+    await Promise.all([aliceRoom.waitForMesh(ids), bobRoom.waitForMesh(ids)]);
+    await Promise.all([aliceRoom.state.ready, bobRoom.state.ready]);
+
+    type Card = { suit: string; rank: string; tag?: string };
+    const aliceCards = aliceRoom.defineState({ hand: [] as Card[], deck: [] as string[] });
+    const bobCards = bobRoom.defineState({ hand: [] as Card[], deck: [] as string[] });
+
+    const cardA: Card = { suit: 'spades', rank: 'A' };
+    const cardB: Card = { suit: 'hearts', rank: 'A' };
+    const cardB2: Card = { suit: 'hearts', rank: 'A' }; // Structurally identical to cardB!
+    const cardC: Card = { suit: 'clubs', rank: 'K' };
+
+    await aliceCards.ordered.hand.set([cardA, cardB, cardB2, cardC]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+
+    // 1. Concurrent remove(itemC) on Alice + unshift(itemX) on Bob:
+    //    index shift MUST NOT cause the wrong item to be deleted!
+    const aliceHand = aliceCards.hand.get();
+    const cardX: Card = { suit: 'diamonds', rank: '2' };
+    const pRemoveC = aliceCards.hand.remove(aliceHand[3]);
+    const pUnshiftX = bobCards.hand.unshift(cardX);
+    await Promise.all([pRemoveC, pUnshiftX]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+
+    expect(aliceCards.hand.get()).toEqual([cardX, cardA, cardB, cardB2]);
+    expect(bobCards.hand.get()).toEqual([cardX, cardA, cardB, cardB2]);
+
+    // 2. WeakMap object identity disambiguates structurally identical items:
+    //    Update the 2nd Ace of Hearts via setItem and remove the 1st Ace of Hearts!
+    const liveHand = aliceCards.hand.get();
+    const firstHeart = liveHand[2];
+    const secondHeart = liveHand[3];
+    expect(firstHeart).toEqual(secondHeart);
+    const taggedHeart: Card = { suit: 'hearts', rank: 'A', tag: 'second' };
+    await aliceCards.hand.setItem(secondHeart, taggedHeart);
+    await bobCards.hand.remove(bobCards.hand.get()[2]); // removes firstHeart
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+
+    expect(aliceCards.hand.get()).toEqual([cardX, cardA, taggedHeart]);
+    expect(bobCards.hand.get()).toEqual([cardX, cardA, taggedHeart]);
+    expect(aliceCards.hand.has(taggedHeart)).toBe(true);
+    expect(aliceCards.hand.has(firstHeart)).toBe(false);
+
+    // 3. Concurrent remove(anchor) on Alice + insertAfter(anchor, Y) on Bob:
+    //    tombstone preserves anchor position so Y still lands between cardX and taggedHeart!
+    const cardY: Card = { suit: 'clubs', rank: '7' };
+    const aliceA = aliceCards.hand.get()[1];
+    const bobA = bobCards.hand.get()[1];
+    await Promise.all([
+      aliceCards.hand.remove(aliceA),
+      bobCards.hand.insertAfter(bobA, cardY),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+
+    expect(aliceCards.hand.get()).toEqual([cardX, cardY, taggedHeart]);
+    expect(bobCards.hand.get()).toEqual([cardX, cardY, taggedHeart]);
+
+    // 4. moveAfter moving first item after last item (cycle-free!) & concurrent moveAfter (no duplication!)
+    const hNow = aliceCards.hand.get();
+    await aliceCards.hand.moveAfter(hNow[0], hNow[2]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+    expect(aliceCards.hand.get()).toEqual([cardY, taggedHeart, cardX]);
+    expect(bobCards.hand.get()).toEqual([cardY, taggedHeart, cardX]);
+
+    // Concurrent moves on the same item converge identically without duplicating it!
+    const aItems = aliceCards.hand.get();
+    const bItems = bobCards.hand.get();
+    await Promise.all([
+      aliceCards.hand.moveAfter(aItems[2], null),
+      bobCards.hand.moveAfter(bItems[2], bItems[0]),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+    expect(aliceCards.hand.get()).toEqual(bobCards.hand.get());
+    expect(aliceCards.hand.get().length).toBe(3);
+
+    // 5. insertBefore, insertAt, removeAt, moveAt
+    const cardZ: Card = { suit: 'spades', rank: 'Q' };
+    await aliceCards.hand.insertBefore(aliceCards.hand.get()[0], cardZ);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+    expect(bobCards.hand.get()[0]).toEqual(cardZ);
+
+    await aliceCards.hand.moveAt(0, 3);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+    expect(bobCards.hand.get()[3]).toEqual(cardZ);
+
+    await bobCards.hand.removeAt(3);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+    expect(aliceCards.hand.get().length).toBe(3);
+
+    // 6. Ordered pop() and shift() atomically draw distinct cards!
+    await aliceCards.ordered.deck.set(['c1', 'c2', 'c3']);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceCards.flush(), bobCards.flush()]);
+
+    const [drawnA, drawnB] = await Promise.all([
+      aliceCards.ordered.deck.pop(),
+      bobCards.ordered.deck.pop(),
+    ]);
+    expect(new Set([drawnA, drawnB])).toEqual(new Set(['c3', 'c2']));
+    const shifted = await bobCards.ordered.deck.shift();
+    expect(shifted).toBe('c1');
+    const emptyPop = await aliceCards.ordered.deck.pop();
+    expect(emptyPop).toBeUndefined();
+    expect(bobCards.deck.get()).toEqual([]);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('patch() and createPatch() handle nested objects, undefined deletes, null values, and resilient array patching', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://state-patch.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'st-patch-alice',
+      'Alice',
+      15
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'st-patch-bob',
+      'Bob',
+      15
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Patch Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId];
+    await Promise.all([aliceRoom.waitForMesh(ids), bobRoom.waitForMesh(ids)]);
+    await Promise.all([aliceRoom.state.ready, bobRoom.state.ready]);
+
+    type PlayerState = {
+      name: string;
+      hp: number;
+      shield?: number;
+      target: string | null;
+      items: Array<{ id: string; qty: number }>;
+    };
+    const aliceState = aliceRoom.defineState<{ player?: PlayerState }>({});
+    const bobState = bobRoom.defineState<{ player?: PlayerState }>({});
+
+    await aliceState.ordered.player.set({
+      name: 'Hero',
+      hp: 100,
+      shield: 25,
+      target: 'goblin',
+      items: [
+        { id: 'sword', qty: 1 },
+        { id: 'potion', qty: 3 },
+        { id: 'torch', qty: 2 },
+      ],
+    });
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+
+    // 1. Object patch preserves untouched sibling keys (name), deletes undefined (shield), and stores null (target).
+    const before = aliceState.player.get()!;
+    const after: PlayerState = {
+      ...before,
+      hp: 80,
+      target: null,
+      items: [before.items[0], { id: 'potion', qty: 2 }, before.items[2]],
+    };
+    delete after.shield;
+
+    const generated = createPatch(before, after);
+    expect(generated).toEqual({
+      hp: 80,
+      shield: undefined,
+      target: null,
+      items: { '1': { id: 'potion', qty: 2 } },
+    });
+
+    // Concurrently while Alice applies the patch, Bob unshifts a new item into `items`
+    // and updates `name` — neither edit should be clobbered!
+    await Promise.all([
+      aliceState.player.patch(generated),
+      bobState.player.patch({ name: 'Champion' }),
+      bobState.player.items.unshift({ id: 'map', qty: 1 }),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+
+    const finalAlice = aliceState.player.get()!;
+    const finalBob = bobState.player.get()!;
+    expect(finalAlice).toEqual(finalBob);
+    expect(finalAlice.name).toBe('Champion');
+    expect(finalAlice.hp).toBe(80);
+    expect('shield' in finalAlice).toBe(false);
+    expect(finalAlice.target).toBeNull();
+    expect(finalAlice.items).toEqual([
+      { id: 'map', qty: 1 },
+      { id: 'sword', qty: 1 },
+      { id: 'potion', qty: 2 },
+      { id: 'torch', qty: 2 },
+    ]);
+
+    // 2. Sparse numeric-index deletion ({ 2: undefined }) & array diff patch preserving WeakMap IDs!
+    await aliceState.player.items.patch({ '2': undefined }); // removes 'potion'
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(bobState.player.items.get().map((x) => x.id)).toEqual([
+      'map',
+      'sword',
+      'torch',
+    ]);
+
+    // Array diff via createPatch removing 'sword' while Bob concurrently pushes 'ring':
+    const snap = aliceState.player.get()!;
+    const withoutSword = {
+      ...snap,
+      items: [snap.items[0], snap.items[2]],
+    };
+    const arrPatch = createPatch(snap, withoutSword);
+    await Promise.all([
+      aliceState.player.patch(arrPatch),
+      bobState.player.items.push({ id: 'ring', qty: 1 }),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.player.items.get().map((x) => x.id)).toEqual([
+      'map',
+      'torch',
+      'ring',
+    ]);
+    expect(bobState.player.items.get()).toEqual(aliceState.player.items.get());
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('Supports setMax/setMin, clamped add, toggle, OR-Sets, ifUnmodified (ABA-safe), and atomic transactions', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://state-ext.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'st-ext-alice',
+      'Alice',
+      15
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'st-ext-bob',
+      'Bob',
+      15
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Extended Primitives Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId];
+    await Promise.all([aliceRoom.waitForMesh(ids), bobRoom.waitForMesh(ids)]);
+    await Promise.all([aliceRoom.state.ready, bobRoom.state.ready]);
+
+    const defaults = {
+      highScore: 10,
+      bestTime: 100,
+      hp: 50,
+      paused: false,
+      seat: null as string | null,
+      readyPlayers: new Set<string>(),
+      gold: 100,
+      inventory: [] as string[],
+    };
+    const aliceState = aliceRoom.defineState(defaults);
+    const bobState = bobRoom.defineState(defaults);
+
+    // 1. Commutative setMax / setMin in eventual mode!
+    await Promise.all([
+      aliceState.highScore.setMax(75),
+      bobState.highScore.setMax(120),
+      aliceState.bestTime.setMin(42),
+      bobState.bestTime.setMin(55),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.highScore.get()).toBe(120);
+    expect(bobState.highScore.get()).toBe(120);
+    expect(aliceState.bestTime.get()).toBe(42);
+    expect(bobState.bestTime.get()).toBe(42);
+
+    // Lower setMax / higher setMin is a no-op; subsequent set() resets cleanly.
+    await aliceState.highScore.setMax(30);
+    expect(aliceState.highScore.get()).toBe(120);
+    await aliceState.ordered.highScore.set(0);
+    await clock.advanceUntilIdle();
+    await bobState.flush();
+    expect(bobState.highScore.get()).toBe(0);
+
+    // 2. Clamped ordered add({ min, max }) and ordered toggle()
+    await aliceState.ordered.hp.add(-200, { min: 0, max: 100 });
+    await clock.advanceUntilIdle();
+    await bobState.flush();
+    expect(aliceState.hp.get()).toBe(0);
+    expect(bobState.hp.get()).toBe(0);
+
+    await bobState.ordered.hp.add(500, { min: 0, max: 100 });
+    await clock.advanceUntilIdle();
+    await aliceState.flush();
+    expect(aliceState.hp.get()).toBe(100);
+    expect(bobState.hp.get()).toBe(100);
+
+    await aliceState.ordered.paused.toggle();
+    await bobState.ordered.paused.toggle();
+    await bobState.ordered.paused.toggle();
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.paused.get()).toBe(true);
+    expect(bobState.paused.get()).toBe(true);
+
+    // 3. OR-Set: add, remove, has, clear, add-wins concurrency, and late-join hydration!
+    await aliceState.readyPlayers.add('alice');
+    await bobState.readyPlayers.add('bob');
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.readyPlayers.has('bob')).toBe(true);
+    expect(bobState.readyPlayers.get()).toEqual(new Set(['alice', 'bob']));
+
+    // Add-wins: Alice removes 'bob' concurrently while Bob re-adds 'bob' -> 'bob' survives!
+    await Promise.all([
+      aliceState.readyPlayers.remove('bob'),
+      bobState.readyPlayers.add('bob'),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.readyPlayers.has('bob')).toBe(true);
+    expect(bobState.readyPlayers.has('bob')).toBe(true);
+
+    // Clear removes observed entries without losing a concurrent add('carol').
+    await Promise.all([
+      aliceState.readyPlayers.clear(),
+      bobState.readyPlayers.add('carol'),
+    ]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.readyPlayers.get()).toEqual(new Set(['carol']));
+    expect(bobState.readyPlayers.get()).toEqual(new Set(['carol']));
+
+    // 4. Version-guarded { ifUnmodified: true } prevents races & ABA transitions!
+    await aliceState.ordered.seat.set(null);
+    await clock.advanceUntilIdle();
+    await bobState.flush();
+
+    // ABA on Alice while Bob tries to claim with stale version:
+    await expect(
+      aliceState.ordered.seat.set('alice', { ifUnmodified: true })
+    ).resolves.toBeUndefined();
+    await aliceState.ordered.seat.set(null); // back to null (ABA!)
+    // Before Bob flushes Alice's ABA, Bob still sees the old version -> ifUnmodified MUST reject!
+    await expect(
+      bobState.ordered.seat.set('bob', { ifUnmodified: true })
+    ).rejects.toThrow(/Conflict/i);
+    await clock.advanceUntilIdle();
+    await bobState.flush();
+    // After seeing the latest version, Bob's ifUnmodified succeeds!
+    await expect(
+      bobState.ordered.seat.set('bob', { ifUnmodified: true })
+    ).resolves.toBeUndefined();
+    expect(aliceState.seat.get()).toBe('bob');
+
+    // 5. Atomic multi-path transaction: commits under a single seq, and rolls back completely on failure!
+    const seqBeforeTx = aliceState.lastSeq;
+    await aliceState.ordered.transaction((tx) => {
+      tx.gold.add(-50, { min: 0 });
+      tx.inventory.push('shield');
+    });
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.lastSeq).toBe(seqBeforeTx + 1);
+    expect(bobState.gold.get()).toBe(50);
+    expect(bobState.inventory.get()).toEqual(['shield']);
+
+    // Failing 2nd sub-op (type error pushing onto a number) MUST roll back the 1st sub-op (gold)!
+    await expect(
+      bobState.ordered.transaction((tx) => {
+        tx.gold.add(-40, { min: 0 });
+        (tx.gold as unknown as { push: (x: unknown) => Promise<void> }).push('bad');
+      })
+    ).rejects.toThrow(/non-array/i);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.gold.get()).toBe(50);
+    expect(bobState.gold.get()).toBe(50);
+
+    // Late joiner hydrates Set + RGA List + bounds cleanly via snapshot!
+    const carol = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'st-ext-carol',
+      'Cathy',
+      15
+    );
+    const carolRoom = await carol.sdk.joinRoom({ roomId: created.id });
+    const carolState = carolRoom.defineState(defaults);
+    await carolRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId, carolRoom.clientId]);
+    await carolState.ready;
+    expect(carolState.readyPlayers.get()).toEqual(new Set(['carol']));
+    expect(carolState.inventory.get()).toEqual(['shield']);
+    expect(carolState.gold.get()).toBe(50);
+    expect(carolState.bestTime.get()).toBe(42);
+    expect(carolState.paused.get()).toBe(true);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave(), carolRoom.leave()]);
     await server.close();
   });
 });

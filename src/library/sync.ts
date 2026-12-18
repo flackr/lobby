@@ -25,6 +25,19 @@ export type ConsistencyMode = 'ordered' | 'eventual' | 'transient';
 
 export interface MutationOptions {
   consistency?: ConsistencyMode;
+  /**
+   * When `true` (supported in `ordered` mode only), the broadcaster rejects the
+   * mutation if the target node was modified since the version observed by this
+   * client at call time.
+   */
+  ifUnmodified?: boolean;
+}
+
+export interface AddMutationOptions extends MutationOptions {
+  /** Optional inclusive lower clamp (supported in `ordered` mode only). */
+  min?: number;
+  /** Optional inclusive upper clamp (supported in `ordered` mode only). */
+  max?: number;
 }
 
 export interface VersionStamp {
@@ -32,8 +45,32 @@ export interface VersionStamp {
   hlc: HlcTimestamp;
 }
 
-export type StateOpKind = 'set' | 'push' | 'add' | 'delete';
-export type StateChangeOp = StateOpKind | 'snapshot' | 'sync';
+export interface ExpectedNodeVersion {
+  orderedSeq: number;
+  maxOrderedSeq: number;
+  lastModStamp: VersionStamp | null;
+}
+
+export type StateOpKind =
+  | 'set'
+  | 'delete'
+  | 'add'
+  | 'setMax'
+  | 'setMin'
+  | 'toggle'
+  | 'push'
+  | 'list.insert'
+  | 'list.remove'
+  | 'list.setItem'
+  | 'list.move'
+  | 'list.pop'
+  | 'list.shift'
+  | 'set.add'
+  | 'set.remove'
+  | 'set.clear'
+  | 'batch';
+
+export type StateChangeOp = StateOpKind | 'patch' | 'transaction' | 'snapshot' | 'sync';
 
 export interface StateChange {
   op: StateChangeOp;
@@ -56,6 +93,34 @@ export interface AddOpRecord {
   stamp: VersionStamp;
 }
 
+export interface BoundRecord {
+  value: number;
+  stamp: VersionStamp;
+}
+
+export interface ListPositionRecord {
+  posId: string;
+  itemId: string;
+  afterPosId: string | null;
+  atTail?: boolean;
+  insertStamp: VersionStamp;
+}
+
+export interface ListItemMeta {
+  value: unknown;
+  valueStamp: VersionStamp;
+  activePosId: string;
+  moveStamp: VersionStamp;
+  deleted?: boolean;
+  deleteStamp?: VersionStamp;
+}
+
+export interface SetEntryRecord {
+  value: unknown;
+  tags: Record<string, VersionStamp>;
+}
+
+/** Legacy list push format kept for deserializing older snapshots cleanly. */
 export interface PushOpRecord {
   item: unknown;
   stamp: VersionStamp;
@@ -65,12 +130,19 @@ export interface PushOpRecord {
 export interface SerializedTreeNode {
   orderedSeq: number;
   writeStamp: VersionStamp | null;
-  kind: 'empty' | 'deleted' | 'object' | 'primitive' | 'list';
+  lastModStamp?: VersionStamp | null;
+  kind: 'empty' | 'deleted' | 'object' | 'primitive' | 'list' | 'set';
   children?: Record<string, SerializedTreeNode>;
   baseValue?: unknown;
   adds?: Record<string, AddOpRecord>;
+  boundMax?: BoundRecord;
+  boundMin?: BoundRecord;
+  positions?: Record<string, ListPositionRecord>;
+  itemMeta?: Record<string, ListItemMeta>;
+  /** Legacy fields (migrated transparently on deserialize). */
   baseItems?: unknown[];
   pushes?: Record<string, PushOpRecord>;
+  setEntries?: Record<string, SetEntryRecord>;
 }
 
 export interface SerializedSharedState {
@@ -89,13 +161,21 @@ interface StateTreeNode {
   orderedSeq: number;
   maxOrderedSeq: number;
   writeStamp: VersionStamp | null;
-  kind: 'empty' | 'deleted' | 'object' | 'primitive' | 'list';
+  lastModStamp: VersionStamp | null;
+  kind: 'empty' | 'deleted' | 'object' | 'primitive' | 'list' | 'set';
   children?: Map<string, StateTreeNode>;
   baseValue?: unknown;
   adds?: Record<string, AddOpRecord>;
-  baseItems?: unknown[];
-  pushes?: Record<string, PushOpRecord>;
+  boundMax?: BoundRecord;
+  boundMin?: BoundRecord;
+  positions?: Record<string, ListPositionRecord>;
+  itemMeta?: Record<string, ListItemMeta>;
+  setEntries?: Record<string, SetEntryRecord>;
   transient?: TransientOverlay;
+}
+
+interface EncodedSetWireValue {
+  __lobbySet: unknown[];
 }
 
 export interface StateOpPayload {
@@ -105,6 +185,16 @@ export interface StateOpPayload {
   value?: unknown;
   item?: unknown;
   delta?: number;
+  min?: number;
+  max?: number;
+  itemId?: string;
+  afterItemId?: string | null;
+  afterPosId?: string | null;
+  atTail?: boolean;
+  observedTags?: string[];
+  observedByKey?: Record<string, string[]>;
+  ops?: StateOpPayload[];
+  expectedVersion?: ExpectedNodeVersion;
   baseSeq: number;
   hlc: HlcTimestamp;
 }
@@ -175,7 +265,8 @@ interface PendingOrderedConfirmation {
   opId: string;
   envelope: SignedEnvelope<StateOpPayload>;
   appliedSeq: number | null;
-  resolve: () => void;
+  appliedResult: unknown;
+  resolve: (value?: unknown) => void;
   reject: (err: Error) => void;
 }
 
@@ -211,9 +302,28 @@ export interface SharedStateHost {
 type ReservedStateKeys =
   | 'get'
   | 'set'
+  | 'patch'
   | 'push'
+  | 'unshift'
+  | 'insertAfter'
+  | 'insertBefore'
+  | 'insertAt'
+  | 'remove'
+  | 'removeAt'
+  | 'setItem'
+  | 'setAt'
+  | 'moveAfter'
+  | 'moveAt'
+  | 'pop'
+  | 'shift'
+  | 'clear'
+  | 'has'
   | 'add'
+  | 'setMax'
+  | 'setMin'
+  | 'toggle'
   | 'delete'
+  | 'transaction'
   | 'on'
   | 'at'
   | 'ordered'
@@ -232,14 +342,67 @@ type ReservedStateKeys =
   | 'finally'
   | 'toJSON';
 
+type ListElem<T> = T extends readonly (infer U)[] ? U : unknown;
+type SetOrListElem<T> = T extends Set<infer S>
+  ? S
+  : T extends readonly (infer U)[]
+    ? U
+    : unknown;
+
 export type StateNodeMethods<T> = {
   get(): T;
   set(value: T, options?: MutationOptions): Promise<void>;
-  push(
-    item: T extends readonly (infer U)[] ? U : unknown,
+  patch(partial: unknown, options?: MutationOptions): Promise<void>;
+  push(item: ListElem<T>, options?: MutationOptions): Promise<void>;
+  unshift(item: ListElem<T>, options?: MutationOptions): Promise<void>;
+  insertAfter(
+    anchorItem: ListElem<T> | null,
+    item: ListElem<T>,
     options?: MutationOptions
   ): Promise<void>;
-  add(delta: number, options?: MutationOptions): Promise<void>;
+  insertBefore(
+    anchorItem: ListElem<T> | null,
+    item: ListElem<T>,
+    options?: MutationOptions
+  ): Promise<void>;
+  insertAt(
+    index: number,
+    item: ListElem<T>,
+    options?: MutationOptions
+  ): Promise<void>;
+  remove(item: SetOrListElem<T>, options?: MutationOptions): Promise<void>;
+  removeAt(index: number, options?: MutationOptions): Promise<void>;
+  setItem(
+    item: ListElem<T>,
+    nextValue: ListElem<T>,
+    options?: MutationOptions
+  ): Promise<void>;
+  setAt(
+    index: number,
+    nextValue: ListElem<T>,
+    options?: MutationOptions
+  ): Promise<void>;
+  moveAfter(
+    item: ListElem<T>,
+    anchorItem: ListElem<T> | null,
+    options?: MutationOptions
+  ): Promise<void>;
+  moveAt(
+    fromIndex: number,
+    toIndex: number,
+    options?: MutationOptions
+  ): Promise<void>;
+  pop(options?: MutationOptions): Promise<ListElem<T> | undefined>;
+  shift(options?: MutationOptions): Promise<ListElem<T> | undefined>;
+  clear(options?: MutationOptions): Promise<void>;
+  has(item: SetOrListElem<T>): boolean;
+  add(
+    deltaOrItem: T extends Set<infer S> ? S : number,
+    options?: AddMutationOptions
+  ): Promise<void>;
+  setMax(value: number, options?: MutationOptions): Promise<void>;
+  setMin(value: number, options?: MutationOptions): Promise<void>;
+  toggle(options?: MutationOptions): Promise<void>;
   delete(options?: MutationOptions): Promise<void>;
   on(
     listener: (node: StateNode<T>, change: StateChange) => void
@@ -253,15 +416,17 @@ export type StateNodeMethods<T> = {
 type StateChildren<T> =
   T extends readonly unknown[]
     ? unknown
-    : T extends Record<string, unknown>
-      ? string extends keyof T
-        ? { [key: string]: StateNode<T[string]> }
-        : {
-            [K in Exclude<keyof T & string, ReservedStateKeys>]: StateNode<
-              T[K]
-            >;
-          }
-      : { [key: string]: StateNode<unknown> };
+    : T extends Set<unknown>
+      ? unknown
+      : T extends Record<string, unknown>
+        ? string extends keyof T
+          ? { [key: string]: StateNode<T[string]> }
+          : {
+              [K in Exclude<keyof T & string, ReservedStateKeys>]: StateNode<
+                T[K]
+              >;
+            }
+        : { [key: string]: StateNode<unknown> };
 
 export type StateNode<T = Record<string, unknown>> = StateNodeMethods<T> &
   StateChildren<T>;
@@ -270,11 +435,20 @@ export type SharedStateRoot<T = Record<string, unknown>> = StateNode<T> & {
   readonly ready: Promise<void>;
   readonly lastSeq: number;
   readonly persistedSeq: number;
+  readonly ordered: SharedStateRoot<T>;
+  readonly eventual: SharedStateRoot<T>;
+  readonly transient: SharedStateRoot<T>;
+  transaction(fn: (tx: StateNode<T>) => void): Promise<void>;
   flush(): Promise<void>;
   setDefaults(defaults: Record<string, unknown>): void;
   commitSnapshot(): Promise<void>;
   exportSnapshot(): SerializedSharedState;
   destroy(): void;
+};
+
+const ZERO_STAMP: VersionStamp = {
+  seq: 0,
+  hlc: { physical: 0, counter: 0, peerId: '' },
 };
 
 export function compareVersion(a: VersionStamp, b: VersionStamp): number {
@@ -284,13 +458,71 @@ export function compareVersion(a: VersionStamp, b: VersionStamp): number {
   return compareHlc(a.hlc, b.hlc);
 }
 
+function maxStamp(
+  a: VersionStamp | null | undefined,
+  b: VersionStamp | null | undefined
+): VersionStamp | null {
+  if (!a) return b ? { seq: b.seq, hlc: { ...b.hlc } } : null;
+  if (!b) return { seq: a.seq, hlc: { ...a.hlc } };
+  const winner = compareVersion(a, b) >= 0 ? a : b;
+  return { seq: winner.seq, hlc: { ...winner.hlc } };
+}
+
+function stampsEqual(
+  a: VersionStamp | null | undefined,
+  b: VersionStamp | null | undefined
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return compareVersion(a, b) === 0;
+}
+
+function isSet(value: unknown): value is Set<unknown> {
+  return (
+    value instanceof Set ||
+    Object.prototype.toString.call(value) === '[object Set]'
+  );
+}
+
+function isMap(value: unknown): value is Map<unknown, unknown> {
+  return (
+    value instanceof Map ||
+    Object.prototype.toString.call(value) === '[object Map]'
+  );
+}
+
 function cloneValue<T>(value: T): T {
-  if (value === undefined) return value;
+  if (value === null || typeof value !== 'object') {
+    return value;
+  }
+  if (isSet(value)) {
+    const out = new Set<unknown>();
+    for (const entry of value) {
+      out.add(cloneValue(entry));
+    }
+    return out as unknown as T;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneValue(item)) as unknown as T;
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = cloneValue(v);
+    }
+    return out as unknown as T;
+  }
   return structuredClone(value);
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+  if (
+    typeof value !== 'object' ||
+    value === null ||
+    Array.isArray(value) ||
+    isSet(value) ||
+    isMap(value)
+  ) {
     return false;
   }
   const proto = Object.getPrototypeOf(value);
@@ -299,6 +531,172 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   }
   // Support plain objects created across realms (e.g. structuredClone / Jest VM / iframes).
   return Object.getPrototypeOf(proto) === null;
+}
+
+function isEncodedSetWire(value: unknown): value is EncodedSetWireValue {
+  return (
+    isPlainObject(value) &&
+    Object.keys(value).length === 1 &&
+    Array.isArray(value.__lobbySet)
+  );
+}
+
+function encodeWireValue(value: unknown): unknown {
+  if (isSet(value)) {
+    return {
+      __lobbySet: Array.from(value, (entry) => encodeWireValue(entry)),
+    } satisfies EncodedSetWireValue;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => encodeWireValue(item));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (v !== undefined) {
+        out[k] = encodeWireValue(v);
+      }
+    }
+    return out;
+  }
+  return cloneValue(value);
+}
+
+function decodeWireValue(value: unknown): unknown {
+  if (isEncodedSetWire(value)) {
+    return new Set(value.__lobbySet.map((entry) => decodeWireValue(entry)));
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => decodeWireValue(item));
+  }
+  if (isPlainObject(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = decodeWireValue(v);
+    }
+    return out;
+  }
+  return cloneValue(value);
+}
+
+function canonicalKey(value: unknown): string {
+  if (value === null) return 'null';
+  if (value === undefined) return 'undefined';
+  if (typeof value === 'number') {
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
+  if (typeof value === 'string' || typeof value === 'boolean') {
+    return JSON.stringify(value);
+  }
+  if (isSet(value)) {
+    const items = Array.from(value, (v) => canonicalKey(v)).sort();
+    return `Set[${items.join(',')}]`;
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => canonicalKey(v)).join(',')}]`;
+  }
+  if (isPlainObject(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalKey(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (isSet(a) && isSet(b)) {
+    if (a.size !== b.size) return false;
+    const keysA = new Set(Array.from(a, (v) => canonicalKey(v)));
+    for (const v of b) {
+      if (!keysA.has(canonicalKey(v))) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (isPlainObject(a) && isPlainObject(b)) {
+    const keysA = Object.keys(a).filter((k) => a[k] !== undefined);
+    const keysB = Object.keys(b).filter((k) => b[k] !== undefined);
+    if (keysA.length !== keysB.length) return false;
+    for (const k of keysA) {
+      if (!(k in b) || !deepEqual(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+function isNumericIndexPatch(value: unknown): value is Record<string, unknown> {
+  if (!isPlainObject(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length === 0) return false;
+  return keys.every((k) => /^(0|[1-9]\d*)$/.test(k));
+}
+
+/**
+ * Generates a minimal recursive patch transforming `prev` into `next` for use
+ * with `node.patch(patch)`.
+ *
+ * - Removed keys in plain objects are represented with value `undefined`.
+ * - Unchanged keys/subtrees are omitted.
+ * - Same-length arrays with index edits emit a sparse numeric-index patch
+ *   (`{ 1: newVal }`); arrays whose length changed preserve object references
+ *   so `node.patch(...)` can diff surviving elements by their internal IDs.
+ * - Returns `undefined` if `prev` and `next` are deeply equal.
+ */
+export function createPatch(prev: unknown, next: unknown): unknown {
+  if (deepEqual(prev, next)) {
+    return undefined;
+  }
+  if (isPlainObject(prev) && isPlainObject(next)) {
+    const out: Record<string, unknown> = {};
+    let changed = false;
+    for (const k of Object.keys(prev)) {
+      if (prev[k] === undefined) continue;
+      if (!(k in next) || next[k] === undefined) {
+        out[k] = undefined;
+        changed = true;
+      }
+    }
+    for (const k of Object.keys(next)) {
+      const nextVal = next[k];
+      if (nextVal === undefined) continue;
+      if (!(k in prev) || prev[k] === undefined) {
+        out[k] = nextVal;
+        changed = true;
+      } else {
+        const sub = createPatch(prev[k], nextVal);
+        if (sub !== undefined || !deepEqual(prev[k], nextVal)) {
+          out[k] = sub;
+          changed = true;
+        }
+      }
+    }
+    return changed ? out : undefined;
+  }
+  if (Array.isArray(prev) && Array.isArray(next)) {
+    if (prev.length === next.length) {
+      const sparse: Record<string, unknown> = {};
+      let changed = false;
+      for (let i = 0; i < next.length; i++) {
+        if (!deepEqual(prev[i], next[i])) {
+          sparse[String(i)] = next[i];
+          changed = true;
+        }
+      }
+      return changed ? sparse : undefined;
+    }
+    // Preserve original object references in `next` so `node.patch()` can match
+    // surviving items via the internal WeakMap element IDs.
+    return next.slice();
+  }
+  return next;
 }
 
 function encodePath(path: readonly string[]): string {
@@ -325,21 +723,156 @@ function createEmptyNode(): StateTreeNode {
     orderedSeq: 0,
     maxOrderedSeq: 0,
     writeStamp: null,
+    lastModStamp: null,
     kind: 'empty',
   };
 }
 
-function recomputeMaxOrderedSeq(node: StateTreeNode): number {
+function clearNodePayload(node: StateTreeNode): void {
+  delete node.children;
+  delete node.baseValue;
+  delete node.adds;
+  delete node.boundMax;
+  delete node.boundMin;
+  delete node.positions;
+  delete node.itemMeta;
+  delete node.setEntries;
+}
+
+function recomputeNodeTracking(node: StateTreeNode): void {
   let maxSeq = node.orderedSeq;
+  let modStamp = maxStamp(node.writeStamp, node.lastModStamp);
   if (node.children) {
     for (const child of node.children.values()) {
       if (child.maxOrderedSeq > maxSeq) {
         maxSeq = child.maxOrderedSeq;
       }
+      modStamp = maxStamp(modStamp, child.lastModStamp);
     }
   }
   node.maxOrderedSeq = maxSeq;
-  return maxSeq;
+  node.lastModStamp = modStamp;
+}
+
+function buildListFromArray(
+  items: unknown[],
+  prefixId: string,
+  stamp: VersionStamp
+): {
+  positions: Record<string, ListPositionRecord>;
+  itemMeta: Record<string, ListItemMeta>;
+} {
+  const positions: Record<string, ListPositionRecord> = {};
+  const itemMeta: Record<string, ListItemMeta> = {};
+  let prevPosId: string | null = null;
+  for (let i = 0; i < items.length; i++) {
+    const id = `${prefixId}:${i}`;
+    positions[id] = {
+      posId: id,
+      itemId: id,
+      afterPosId: prevPosId,
+      atTail: true,
+      insertStamp: { seq: stamp.seq, hlc: { ...stamp.hlc } },
+    };
+    itemMeta[id] = {
+      value: cloneValue(items[i]),
+      valueStamp: { seq: stamp.seq, hlc: { ...stamp.hlc } },
+      activePosId: id,
+      moveStamp: { seq: stamp.seq, hlc: { ...stamp.hlc } },
+    };
+    prevPosId = id;
+  }
+  return { positions, itemMeta };
+}
+
+function buildSetEntriesFromIterable(
+  items: Iterable<unknown>,
+  prefixTag: string,
+  stamp: VersionStamp
+): Record<string, SetEntryRecord> {
+  const entries: Record<string, SetEntryRecord> = {};
+  let idx = 0;
+  for (const val of items) {
+    const decoded = decodeWireValue(val);
+    const key = canonicalKey(decoded);
+    if (!entries[key]) {
+      entries[key] = {
+        value: cloneValue(decoded),
+        tags: {},
+      };
+    }
+    entries[key].tags[`${prefixTag}:${idx++}`] = {
+      seq: stamp.seq,
+      hlc: { ...stamp.hlc },
+    };
+  }
+  return entries;
+}
+
+function materializeListRecords(
+  positions: Record<string, ListPositionRecord>,
+  itemMeta: Record<string, ListItemMeta>
+): Array<{ itemId: string; posId: string; value: unknown }> {
+  const childrenByAfter = new Map<string | null, ListPositionRecord[]>();
+  const allPos = Object.values(positions);
+
+  for (const pos of allPos) {
+    const parentKey =
+      pos.afterPosId !== null && pos.afterPosId in positions
+        ? pos.afterPosId
+        : null;
+    let bucket = childrenByAfter.get(parentKey);
+    if (!bucket) {
+      bucket = [];
+      childrenByAfter.set(parentKey, bucket);
+    }
+    bucket.push(pos);
+  }
+
+  for (const bucket of childrenByAfter.values()) {
+    bucket.sort((a, b) => {
+      const aTail = Boolean(a.atTail);
+      const bTail = Boolean(b.atTail);
+      if (aTail !== bTail) {
+        // Explicit head/middle inserts come before tail appends anchored to the same node.
+        return aTail ? 1 : -1;
+      }
+      if (aTail) {
+        // Tail appends sort oldest-first so sequential/concurrent pushes preserve chronological order.
+        const cmp = compareVersion(a.insertStamp, b.insertStamp);
+        if (cmp !== 0) return cmp;
+        return a.posId < b.posId ? -1 : a.posId > b.posId ? 1 : 0;
+      }
+      // Head/middle inserts sort newest-first (classic RGA) so unshift/insertAfter place newer items directly after anchor.
+      const cmp = compareVersion(b.insertStamp, a.insertStamp);
+      if (cmp !== 0) return cmp;
+      return b.posId < a.posId ? -1 : b.posId > a.posId ? 1 : 0;
+    });
+  }
+
+  const result: Array<{ itemId: string; posId: string; value: unknown }> = [];
+  const visited = new Set<string>();
+
+  const dfs = (afterKey: string | null) => {
+    const children = childrenByAfter.get(afterKey);
+    if (!children) return;
+    for (const pos of children) {
+      if (visited.has(pos.posId)) continue;
+      visited.add(pos.posId);
+      const meta = itemMeta[pos.itemId];
+      if (meta && !meta.deleted && meta.activePosId === pos.posId) {
+        result.push({
+          itemId: pos.itemId,
+          posId: pos.posId,
+          value: meta.value,
+        });
+      }
+      dfs(pos.posId);
+    }
+  };
+
+  dfs(null);
+  return result;
 }
 
 function serializeTreeNode(node: StateTreeNode): SerializedTreeNode {
@@ -348,6 +881,14 @@ function serializeTreeNode(node: StateTreeNode): SerializedTreeNode {
     writeStamp: node.writeStamp
       ? { seq: node.writeStamp.seq, hlc: { ...node.writeStamp.hlc } }
       : null,
+    ...(node.lastModStamp
+      ? {
+          lastModStamp: {
+            seq: node.lastModStamp.seq,
+            hlc: { ...node.lastModStamp.hlc },
+          },
+        }
+      : {}),
     kind: node.kind,
   };
   if (node.kind === 'object' && node.children) {
@@ -357,7 +898,8 @@ function serializeTreeNode(node: StateTreeNode): SerializedTreeNode {
         child.kind === 'empty' &&
         child.orderedSeq === 0 &&
         child.maxOrderedSeq === 0 &&
-        child.writeStamp === null
+        child.writeStamp === null &&
+        child.lastModStamp === null
       ) {
         continue;
       }
@@ -369,22 +911,35 @@ function serializeTreeNode(node: StateTreeNode): SerializedTreeNode {
     if (node.adds && Object.keys(node.adds).length > 0) {
       out.adds = cloneValue(node.adds);
     }
-  } else if (node.kind === 'list') {
-    out.baseItems = cloneValue(node.baseItems ?? []);
-    if (node.pushes && Object.keys(node.pushes).length > 0) {
-      out.pushes = cloneValue(node.pushes);
+    if (node.boundMax) {
+      out.boundMax = cloneValue(node.boundMax);
     }
+    if (node.boundMin) {
+      out.boundMin = cloneValue(node.boundMin);
+    }
+  } else if (node.kind === 'list') {
+    out.positions = cloneValue(node.positions ?? {});
+    out.itemMeta = cloneValue(node.itemMeta ?? {});
+  } else if (node.kind === 'set') {
+    out.setEntries = cloneValue(node.setEntries ?? {});
   }
   return out;
 }
 
 function deserializeTreeNode(raw: SerializedTreeNode): StateTreeNode {
+  const writeStamp = raw.writeStamp
+    ? { seq: raw.writeStamp.seq, hlc: { ...raw.writeStamp.hlc } }
+    : null;
+  const lastModStamp = raw.lastModStamp
+    ? { seq: raw.lastModStamp.seq, hlc: { ...raw.lastModStamp.hlc } }
+    : writeStamp
+      ? { seq: writeStamp.seq, hlc: { ...writeStamp.hlc } }
+      : null;
   const node: StateTreeNode = {
     orderedSeq: raw.orderedSeq || 0,
     maxOrderedSeq: raw.orderedSeq || 0,
-    writeStamp: raw.writeStamp
-      ? { seq: raw.writeStamp.seq, hlc: { ...raw.writeStamp.hlc } }
-      : null,
+    writeStamp,
+    lastModStamp,
     kind: raw.kind || 'empty',
   };
   if (raw.kind === 'object') {
@@ -400,13 +955,60 @@ function deserializeTreeNode(raw: SerializedTreeNode): StateTreeNode {
     if (raw.adds) {
       node.adds = cloneValue(raw.adds);
     }
-  } else if (raw.kind === 'list') {
-    node.baseItems = cloneValue(raw.baseItems ?? []);
-    if (raw.pushes) {
-      node.pushes = cloneValue(raw.pushes);
+    if (raw.boundMax) {
+      node.boundMax = cloneValue(raw.boundMax);
     }
+    if (raw.boundMin) {
+      node.boundMin = cloneValue(raw.boundMin);
+    }
+  } else if (raw.kind === 'list') {
+    if (raw.positions && raw.itemMeta) {
+      node.positions = cloneValue(raw.positions);
+      node.itemMeta = cloneValue(raw.itemMeta);
+    } else {
+      // Transparent migration from legacy { baseItems, pushes } snapshots.
+      const baseStamp = writeStamp ?? ZERO_STAMP;
+      const { positions, itemMeta } = buildListFromArray(
+        raw.baseItems ?? [],
+        'legacy',
+        baseStamp
+      );
+      let tailPosId: string | null =
+        (raw.baseItems ?? []).length > 0
+          ? `legacy:${(raw.baseItems ?? []).length - 1}`
+          : null;
+      if (raw.pushes) {
+        const sortedPushes = Object.entries(raw.pushes).sort(
+          ([idA, a], [idB, b]) => {
+            const cmp = compareVersion(a.stamp, b.stamp);
+            if (cmp !== 0) return cmp;
+            return idA < idB ? -1 : idA > idB ? 1 : 0;
+          }
+        );
+        for (const [pushId, rec] of sortedPushes) {
+          positions[pushId] = {
+            posId: pushId,
+            itemId: pushId,
+            afterPosId: tailPosId,
+            atTail: true,
+            insertStamp: cloneValue(rec.stamp),
+          };
+          itemMeta[pushId] = {
+            value: cloneValue(rec.item),
+            valueStamp: cloneValue(rec.stamp),
+            activePosId: pushId,
+            moveStamp: cloneValue(rec.stamp),
+          };
+          tailPosId = pushId;
+        }
+      }
+      node.positions = positions;
+      node.itemMeta = itemMeta;
+    }
+  } else if (raw.kind === 'set') {
+    node.setEntries = cloneValue(raw.setEntries ?? {});
   }
-  recomputeMaxOrderedSeq(node);
+  recomputeNodeTracking(node);
   return node;
 }
 
@@ -431,7 +1033,8 @@ function clearTransientSubtree(
 ): void {
   if (node.transient) {
     const staleByOrdered =
-      orderedSeqCutoff !== undefined && node.transient.stamp.seq < orderedSeqCutoff;
+      orderedSeqCutoff !== undefined &&
+      node.transient.stamp.seq < orderedSeqCutoff;
     const staleByStamp = compareVersion(node.transient.stamp, minStamp) <= 0;
     if (staleByOrdered || staleByStamp) {
       delete node.transient;
@@ -474,6 +1077,8 @@ export class SharedState {
   #resolveReady!: () => void;
   #isReady: boolean = false;
   #proxy: SharedStateRoot<Record<string, unknown>>;
+  #listItemIds: WeakMap<object, string> = new WeakMap();
+  #activeTransactionOps: StateOpPayload[] | null = null;
 
   constructor(
     host: SharedStateHost,
@@ -581,39 +1186,178 @@ export class SharedState {
     return this.#materializeNode(cursor, defaultVal, true);
   }
 
-  #validateOpType(
+  #getCommittedListEntries(
+    path: readonly string[]
+  ): Array<{ itemId: string; posId: string; value: unknown }> {
+    const resolved = this.#findNode(path);
+    const node = resolved && !resolved.ancestorTransient ? resolved.node : null;
+    if (node && node.kind === 'list') {
+      return materializeListRecords(node.positions ?? {}, node.itemMeta ?? {});
+    }
+    if (node && node.kind !== 'empty') {
+      return [];
+    }
+    const defaultVal = readDefaultAt(this.#defaults, path);
+    if (Array.isArray(defaultVal)) {
+      return defaultVal.map((value, idx) => ({
+        itemId: `default:${idx}`,
+        posId: `default:${idx}`,
+        value,
+      }));
+    }
+    return [];
+  }
+
+  #getCommittedSetEntries(
+    path: readonly string[]
+  ): Record<string, SetEntryRecord> {
+    const resolved = this.#findNode(path);
+    const node = resolved && !resolved.ancestorTransient ? resolved.node : null;
+    if (node && node.kind === 'set') {
+      return node.setEntries ?? {};
+    }
+    if (node && node.kind !== 'empty') {
+      return {};
+    }
+    const defaultVal = readDefaultAt(this.#defaults, path);
+    if (isSet(defaultVal)) {
+      return buildSetEntriesFromIterable(defaultVal, 'default', ZERO_STAMP);
+    }
+    return {};
+  }
+
+  #isSetNode(path: readonly string[]): boolean {
+    const current = this.#getCommittedValue(path);
+    return isSet(current);
+  }
+
+  #captureExpectedVersion(path: readonly string[]): ExpectedNodeVersion {
+    const { effectiveOrderedSeq, effectiveLastModStamp, existingNode } =
+      this.#inspectAncestors(path);
+    return {
+      orderedSeq: effectiveOrderedSeq,
+      maxOrderedSeq: existingNode
+        ? Math.max(effectiveOrderedSeq, existingNode.maxOrderedSeq)
+        : effectiveOrderedSeq,
+      lastModStamp: effectiveLastModStamp
+        ? {
+            seq: effectiveLastModStamp.seq,
+            hlc: { ...effectiveLastModStamp.hlc },
+          }
+        : null,
+    };
+  }
+
+  #checkExpectedVersion(
     path: readonly string[],
-    op: StateOpKind,
-    includeTransient: boolean
+    expected: ExpectedNodeVersion
   ): string | null {
-    if (op !== 'push' && op !== 'add') {
-      return null;
-    }
-    const current = includeTransient
-      ? this.getAt(path)
-      : this.#getCommittedValue(path);
-    if (op === 'push' && current !== undefined && !Array.isArray(current)) {
-      return `Cannot push to non-array at path "${path.join('.')}"`;
-    }
+    const current = this.#captureExpectedVersion(path);
     if (
-      op === 'add' &&
-      current !== undefined &&
-      typeof current !== 'number'
+      current.orderedSeq !== expected.orderedSeq ||
+      current.maxOrderedSeq !== expected.maxOrderedSeq ||
+      !stampsEqual(current.lastModStamp, expected.lastModStamp)
     ) {
-      return `Cannot add to non-number at path "${path.join('.')}"`;
+      return `Conflict: node at path "${path.join('.')}" was modified`;
     }
     return null;
+  }
+
+  #registerItemId(item: unknown, itemId: string): void {
+    if (typeof item === 'object' && item !== null) {
+      this.#listItemIds.set(item, itemId);
+    }
+  }
+
+  #resolveListItemId(
+    path: readonly string[],
+    item: unknown
+  ): { itemId: string; posId: string | null } | null {
+    const entries = this.#getCommittedListEntries(path);
+    if (typeof item === 'object' && item !== null) {
+      const trackedId = this.#listItemIds.get(item);
+      if (trackedId) {
+        const liveMatch = entries.find((e) => e.itemId === trackedId);
+        if (liveMatch) {
+          return { itemId: liveMatch.itemId, posId: liveMatch.posId };
+        }
+        // Item may have been concurrently deleted/tombstoned: keep anchor ID valid for insertAfter!
+        const resolved = this.#findNode(path);
+        const node = resolved?.node;
+        if (node?.kind === 'list' && node.itemMeta && trackedId in node.itemMeta) {
+          return {
+            itemId: trackedId,
+            posId: node.itemMeta[trackedId].activePosId,
+          };
+        }
+        return { itemId: trackedId, posId: trackedId };
+      }
+    }
+    const found = entries.find((e) => deepEqual(e.value, item));
+    if (found) {
+      return { itemId: found.itemId, posId: found.posId };
+    }
+    return null;
+  }
+
+  #validateOp(op: StateOpPayload, includeTransient: boolean): string | null {
+    if (op.expectedVersion) {
+      const verErr = this.#checkExpectedVersion(op.path, op.expectedVersion);
+      if (verErr) return verErr;
+    }
+
+    const current = includeTransient
+      ? this.getAt(op.path)
+      : this.#getCommittedValue(op.path);
+
+    switch (op.op) {
+      case 'push':
+      case 'list.insert':
+      case 'list.remove':
+      case 'list.setItem':
+      case 'list.move':
+      case 'list.pop':
+      case 'list.shift':
+        if (current !== undefined && !Array.isArray(current)) {
+          return `Cannot perform ${op.op} on non-array at path "${op.path.join('.')}"`;
+        }
+        return null;
+      case 'add':
+      case 'setMax':
+      case 'setMin':
+        if (current !== undefined && typeof current !== 'number') {
+          return `Cannot perform ${op.op} on non-number at path "${op.path.join('.')}"`;
+        }
+        return null;
+      case 'toggle':
+        if (current !== undefined && typeof current !== 'boolean') {
+          return `Cannot toggle non-boolean at path "${op.path.join('.')}"`;
+        }
+        return null;
+      case 'set.add':
+      case 'set.remove':
+      case 'set.clear':
+        if (current !== undefined && !isSet(current)) {
+          return `Cannot perform ${op.op} on non-Set at path "${op.path.join('.')}"`;
+        }
+        return null;
+      default:
+        return null;
+    }
   }
 
   getAt(path: readonly string[]): unknown {
     const resolved = this.#findNode(path);
     const defaultVal = readDefaultAt(this.#defaults, path);
     if (!resolved) {
+      if (Array.isArray(defaultVal)) {
+        for (let i = 0; i < defaultVal.length; i++) {
+          this.#registerItemId(defaultVal[i], `default:${i}`);
+        }
+      }
       return defaultVal;
     }
     const { node, ancestorTransient } = resolved;
-    // If an ancestor has a newer transient overlay than this node's own state,
-    // read through that ancestor's transient value.
     if (ancestorTransient) {
       if (ancestorTransient.deleted) {
         return undefined;
@@ -628,6 +1372,29 @@ export class SharedState {
       return cloneValue(cursor);
     }
     return this.#materializeNode(node, defaultVal);
+  }
+
+  hasAt(path: readonly string[], item: unknown): boolean {
+    const current = this.getAt(path);
+    if (isSet(current)) {
+      const targetKey = canonicalKey(item);
+      for (const v of current) {
+        if (canonicalKey(v) === targetKey) return true;
+      }
+      return false;
+    }
+    if (Array.isArray(current)) {
+      if (typeof item === 'object' && item !== null) {
+        const trackedId = this.#listItemIds.get(item);
+        if (trackedId) {
+          return this.#getCommittedListEntries(path).some(
+            (e) => e.itemId === trackedId
+          );
+        }
+      }
+      return current.some((v) => deepEqual(v, item));
+    }
+    return false;
   }
 
   onAt(
@@ -652,49 +1419,67 @@ export class SharedState {
     };
   }
 
-  mutate(
+  #makeBaseOp(
     op: StateOpKind,
     path: readonly string[],
-    payload: { value?: unknown; item?: unknown; delta?: number },
-    consistency: ConsistencyMode = 'eventual'
-  ): Promise<void> {
+    extra: Partial<StateOpPayload>,
+    options?: MutationOptions
+  ): StateOpPayload {
+    const opId = this.#nextOpId();
+    const hlc = this.#host.hlc.tick();
+    return {
+      opId,
+      op,
+      path: [...path],
+      ...extra,
+      ...(options?.ifUnmodified
+        ? { expectedVersion: this.#captureExpectedVersion(path) }
+        : {}),
+      baseSeq: this.#lastSeq,
+      hlc,
+    };
+  }
+
+  #dispatchOp<R = void>(
+    stateOp: StateOpPayload,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<R> {
     if (this.#destroyed) {
       return Promise.reject(new Error('SharedState has been destroyed'));
     }
 
-    const opId = this.#nextOpId();
-    const hlc = this.#host.hlc.tick();
-    const stateOp: StateOpPayload = {
-      opId,
-      op,
-      path: [...path],
-      ...(payload.value !== undefined
-        ? { value: cloneValue(payload.value) }
-        : {}),
-      ...(payload.item !== undefined ? { item: cloneValue(payload.item) } : {}),
-      ...(payload.delta !== undefined ? { delta: payload.delta } : {}),
-      baseSeq: this.#lastSeq,
-      hlc,
-    };
+    if (this.#activeTransactionOps) {
+      this.#activeTransactionOps.push(stateOp);
+      return Promise.resolve(undefined as R);
+    }
+
+    if (options?.ifUnmodified && consistency !== 'ordered') {
+      return Promise.reject(
+        new TypeError('ifUnmodified is only supported in ordered consistency mode')
+      );
+    }
 
     if (consistency === 'ordered') {
-      return this.#submitOrderedOp(stateOp);
+      return this.#submitOrderedOp(stateOp) as Promise<R>;
     }
 
     if (consistency === 'transient') {
-      const typeErr = this.#validateOpType(path, op, true);
+      const typeErr = this.#validateOp(stateOp, true);
       if (typeErr) {
         return Promise.reject(new TypeError(typeErr));
       }
       const applied = this.#applyTransientOp(stateOp, {
-        op,
+        op: stateOp.op,
         source: 'local',
         consistency: 'transient',
         fromUserId: this.#host.localUserId,
         fromClientId: this.#host.localClientId,
-        ...(stateOp.item !== undefined ? { item: stateOp.item } : {}),
+        ...(stateOp.item !== undefined ? { item: cloneValue(stateOp.item) } : {}),
         ...(stateOp.delta !== undefined ? { delta: stateOp.delta } : {}),
-        ...(stateOp.value !== undefined ? { value: stateOp.value } : {}),
+        ...(stateOp.value !== undefined
+          ? { value: decodeWireValue(stateOp.value) }
+          : {}),
       });
       if (applied) {
         const wire: TransientOpWire = {
@@ -705,25 +1490,26 @@ export class SharedState {
         };
         this.#host.mesh.broadcast('transient', wire);
       }
-      return Promise.resolve();
+      return Promise.resolve(undefined as R);
     }
 
-    // Eventual consistency: validate and apply locally synchronously so un-awaited
-    // chained calls (e.g. set([]) followed by push(...)) see the updated structure
-    // immediately, while signing & broadcasting preserve strict FIFO order.
-    const typeErr = this.#validateOpType(path, op, false);
+    // Eventual consistency: validate & apply locally synchronously so un-awaited
+    // chained calls see the updated structure immediately.
+    const typeErr = this.#validateOp(stateOp, false);
     if (typeErr) {
       return Promise.reject(new TypeError(typeErr));
     }
     this.#applyEventualOp(stateOp, {
-      op,
+      op: stateOp.op,
       source: 'local',
       consistency: 'eventual',
       fromUserId: this.#host.localUserId,
       fromClientId: this.#host.localClientId,
-      ...(stateOp.item !== undefined ? { item: stateOp.item } : {}),
+      ...(stateOp.item !== undefined ? { item: cloneValue(stateOp.item) } : {}),
       ...(stateOp.delta !== undefined ? { delta: stateOp.delta } : {}),
-      ...(stateOp.value !== undefined ? { value: stateOp.value } : {}),
+      ...(stateOp.value !== undefined
+        ? { value: decodeWireValue(stateOp.value) }
+        : {}),
     });
 
     const sendTask = this.#outboundQueue.then(async () => {
@@ -744,7 +1530,817 @@ export class SharedState {
       this.#host.mesh.broadcast('eventual', wire);
     });
     this.#outboundQueue = sendTask.catch(() => {});
-    return sendTask;
+    return sendTask as Promise<R>;
+  }
+
+  mutate(
+    op: StateOpKind,
+    path: readonly string[],
+    payload: { value?: unknown; item?: unknown; delta?: number },
+    consistency: ConsistencyMode = 'eventual',
+    options?: MutationOptions
+  ): Promise<void> {
+    if (op === 'push') {
+      return this.#mutateListPush(path, payload.item, consistency, options);
+    }
+    const extra: Partial<StateOpPayload> = {};
+    if (payload.value !== undefined) {
+      extra.value = encodeWireValue(payload.value);
+    }
+    if (payload.item !== undefined) {
+      extra.item = cloneValue(payload.item);
+    }
+    if (payload.delta !== undefined) {
+      extra.delta = payload.delta;
+    }
+    const stateOp = this.#makeBaseOp(op, path, extra, options);
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateAdd(
+    path: readonly string[],
+    deltaOrItem: unknown,
+    consistency: ConsistencyMode,
+    options?: AddMutationOptions
+  ): Promise<void> {
+    if (this.#isSetNode(path)) {
+      if (consistency === 'transient') {
+        return Promise.reject(
+          new TypeError('Set add is not supported in transient consistency mode')
+        );
+      }
+      const stateOp = this.#makeBaseOp(
+        'set.add',
+        path,
+        { item: encodeWireValue(deltaOrItem) },
+        options
+      );
+      return this.#dispatchOp<void>(stateOp, consistency, options);
+    }
+
+    if (typeof deltaOrItem !== 'number' || !Number.isFinite(deltaOrItem)) {
+      return Promise.reject(
+        new TypeError(`Expected finite number for add() at path "${path.join('.')}"`)
+      );
+    }
+    const hasClamp = options?.min !== undefined || options?.max !== undefined;
+    if (hasClamp && consistency !== 'ordered') {
+      return Promise.reject(
+        new TypeError('Clamped add({ min, max }) is only supported in ordered mode')
+      );
+    }
+    const stateOp = this.#makeBaseOp(
+      'add',
+      path,
+      {
+        delta: deltaOrItem,
+        ...(options?.min !== undefined ? { min: options.min } : {}),
+        ...(options?.max !== undefined ? { max: options.max } : {}),
+      },
+      options
+    );
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateBound(
+    kind: 'setMax' | 'setMin',
+    path: readonly string[],
+    value: number,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError(`${kind}() is not supported in transient consistency mode`)
+      );
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return Promise.reject(
+        new TypeError(`Expected finite number for ${kind}() at path "${path.join('.')}"`)
+      );
+    }
+    const stateOp = this.#makeBaseOp(kind, path, { value }, options);
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateToggle(
+    path: readonly string[],
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency !== 'ordered') {
+      return Promise.reject(
+        new TypeError('toggle() is only supported in ordered consistency mode')
+      );
+    }
+    const stateOp = this.#makeBaseOp('toggle', path, {}, options);
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListPush(
+    path: readonly string[],
+    item: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    const entries = this.#getCommittedListEntries(path);
+    const tail = entries.length > 0 ? entries[entries.length - 1] : null;
+    const stateOp = this.#makeBaseOp(
+      'push',
+      path,
+      {
+        item: cloneValue(item),
+        afterItemId: tail ? tail.itemId : null,
+        afterPosId: tail ? tail.posId : null,
+        atTail: true,
+      },
+      options
+    );
+    stateOp.itemId = stateOp.opId;
+    this.#registerItemId(item, stateOp.opId);
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListInsertAfter(
+    path: readonly string[],
+    anchorItem: unknown | null,
+    item: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('List insert is not supported in transient consistency mode')
+      );
+    }
+    let afterItemId: string | null = null;
+    let afterPosId: string | null = null;
+    if (anchorItem !== null && anchorItem !== undefined) {
+      const resolved = this.#resolveListItemId(path, anchorItem);
+      if (!resolved) {
+        return Promise.reject(
+          new Error(`Anchor item not found in list at path "${path.join('.')}"`)
+        );
+      }
+      afterItemId = resolved.itemId;
+      afterPosId = resolved.posId;
+    }
+    const stateOp = this.#makeBaseOp(
+      'list.insert',
+      path,
+      {
+        item: cloneValue(item),
+        afterItemId,
+        afterPosId,
+        atTail: false,
+      },
+      options
+    );
+    stateOp.itemId = stateOp.opId;
+    this.#registerItemId(item, stateOp.opId);
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListInsertBefore(
+    path: readonly string[],
+    anchorItem: unknown | null,
+    item: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (anchorItem === null || anchorItem === undefined) {
+      return this.#mutateListPush(path, item, consistency, options);
+    }
+    const entries = this.#getCommittedListEntries(path);
+    const resolved = this.#resolveListItemId(path, anchorItem);
+    if (!resolved) {
+      return Promise.reject(
+        new Error(`Anchor item not found in list at path "${path.join('.')}"`)
+      );
+    }
+    const idx = entries.findIndex((e) => e.itemId === resolved.itemId);
+    if (idx <= 0) {
+      return this.#mutateListInsertAfter(path, null, item, consistency, options);
+    }
+    const pred = entries[idx - 1];
+    const stateOp = this.#makeBaseOp(
+      'list.insert',
+      path,
+      {
+        item: cloneValue(item),
+        afterItemId: pred.itemId,
+        afterPosId: pred.posId,
+        atTail: false,
+      },
+      options
+    );
+    stateOp.itemId = stateOp.opId;
+    this.#registerItemId(item, stateOp.opId);
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListInsertAt(
+    path: readonly string[],
+    index: number,
+    item: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    const entries = this.#getCommittedListEntries(path);
+    const clamped = Math.max(0, Math.min(Math.floor(index), entries.length));
+    if (clamped === entries.length) {
+      return this.#mutateListPush(path, item, consistency, options);
+    }
+    if (clamped === 0) {
+      return this.#mutateListInsertAfter(path, null, item, consistency, options);
+    }
+    const pred = entries[clamped - 1];
+    const stateOp = this.#makeBaseOp(
+      'list.insert',
+      path,
+      {
+        item: cloneValue(item),
+        afterItemId: pred.itemId,
+        afterPosId: pred.posId,
+        atTail: false,
+      },
+      options
+    );
+    stateOp.itemId = stateOp.opId;
+    this.#registerItemId(item, stateOp.opId);
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateRemove(
+    path: readonly string[],
+    item: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('remove() is not supported in transient consistency mode')
+      );
+    }
+    if (this.#isSetNode(path)) {
+      const entries = this.#getCommittedSetEntries(path);
+      const key = canonicalKey(item);
+      const entry = entries[key];
+      const observedTags = entry ? Object.keys(entry.tags) : [];
+      const stateOp = this.#makeBaseOp(
+        'set.remove',
+        path,
+        { item: encodeWireValue(item), observedTags },
+        options
+      );
+      return this.#dispatchOp<void>(stateOp, consistency, options);
+    }
+
+    const resolved = this.#resolveListItemId(path, item);
+    if (!resolved) {
+      return Promise.resolve();
+    }
+    const stateOp = this.#makeBaseOp(
+      'list.remove',
+      path,
+      { itemId: resolved.itemId },
+      options
+    );
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateRemoveAt(
+    path: readonly string[],
+    index: number,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('removeAt() is not supported in transient consistency mode')
+      );
+    }
+    const entries = this.#getCommittedListEntries(path);
+    const idx = Math.floor(index);
+    if (idx < 0 || idx >= entries.length) {
+      return Promise.resolve();
+    }
+    const stateOp = this.#makeBaseOp(
+      'list.remove',
+      path,
+      { itemId: entries[idx].itemId },
+      options
+    );
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListSetItem(
+    path: readonly string[],
+    item: unknown,
+    nextValue: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('setItem() is not supported in transient consistency mode')
+      );
+    }
+    const resolved = this.#resolveListItemId(path, item);
+    if (!resolved) {
+      return Promise.reject(
+        new Error(`Item not found in list at path "${path.join('.')}"`)
+      );
+    }
+    this.#registerItemId(nextValue, resolved.itemId);
+    const stateOp = this.#makeBaseOp(
+      'list.setItem',
+      path,
+      { itemId: resolved.itemId, value: cloneValue(nextValue) },
+      options
+    );
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListSetAt(
+    path: readonly string[],
+    index: number,
+    nextValue: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('setAt() is not supported in transient consistency mode')
+      );
+    }
+    const entries = this.#getCommittedListEntries(path);
+    const idx = Math.floor(index);
+    if (idx < 0 || idx >= entries.length) {
+      return Promise.reject(
+        new RangeError(`Index ${index} out of bounds at path "${path.join('.')}"`)
+      );
+    }
+    const target = entries[idx];
+    this.#registerItemId(nextValue, target.itemId);
+    const stateOp = this.#makeBaseOp(
+      'list.setItem',
+      path,
+      { itemId: target.itemId, value: cloneValue(nextValue) },
+      options
+    );
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListMoveAfter(
+    path: readonly string[],
+    item: unknown,
+    anchorItem: unknown | null,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('moveAfter() is not supported in transient consistency mode')
+      );
+    }
+    const itemResolved = this.#resolveListItemId(path, item);
+    if (!itemResolved) {
+      return Promise.reject(
+        new Error(`Item not found in list at path "${path.join('.')}"`)
+      );
+    }
+    let afterItemId: string | null = null;
+    let afterPosId: string | null = null;
+    if (anchorItem !== null && anchorItem !== undefined) {
+      const anchorResolved = this.#resolveListItemId(path, anchorItem);
+      if (!anchorResolved) {
+        return Promise.reject(
+          new Error(`Anchor item not found in list at path "${path.join('.')}"`)
+        );
+      }
+      if (anchorResolved.itemId === itemResolved.itemId) {
+        return Promise.resolve();
+      }
+      afterItemId = anchorResolved.itemId;
+      afterPosId = anchorResolved.posId;
+    }
+    const stateOp = this.#makeBaseOp(
+      'list.move',
+      path,
+      {
+        itemId: itemResolved.itemId,
+        afterItemId,
+        afterPosId,
+      },
+      options
+    );
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListMoveAt(
+    path: readonly string[],
+    fromIndex: number,
+    toIndex: number,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('moveAt() is not supported in transient consistency mode')
+      );
+    }
+    const entries = this.#getCommittedListEntries(path);
+    const from = Math.floor(fromIndex);
+    if (from < 0 || from >= entries.length) {
+      return Promise.reject(
+        new RangeError(`fromIndex ${fromIndex} out of bounds`)
+      );
+    }
+    const to = Math.max(0, Math.min(Math.floor(toIndex), entries.length - 1));
+    if (from === to) {
+      return Promise.resolve();
+    }
+    const moving = entries[from];
+    const withoutMoving = entries.filter((_, idx) => idx !== from);
+    const anchor = to === 0 ? null : withoutMoving[to - 1];
+    const stateOp = this.#makeBaseOp(
+      'list.move',
+      path,
+      {
+        itemId: moving.itemId,
+        afterItemId: anchor ? anchor.itemId : null,
+        afterPosId: anchor ? anchor.posId : null,
+      },
+      options
+    );
+    return this.#dispatchOp<void>(stateOp, consistency, options);
+  }
+
+  #mutateListPopOrShift<T>(
+    kind: 'list.pop' | 'list.shift',
+    path: readonly string[],
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<T | undefined> {
+    if (consistency !== 'ordered') {
+      return Promise.reject(
+        new TypeError(`${kind === 'list.pop' ? 'pop' : 'shift'}() is only supported in ordered mode`)
+      );
+    }
+    const stateOp = this.#makeBaseOp(kind, path, {}, options);
+    return this.#dispatchOp<T | undefined>(stateOp, consistency, options);
+  }
+
+  #mutateClear(
+    path: readonly string[],
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    if (consistency === 'transient') {
+      return Promise.reject(
+        new TypeError('clear() is not supported in transient consistency mode')
+      );
+    }
+    if (this.#isSetNode(path)) {
+      const entries = this.#getCommittedSetEntries(path);
+      const observedByKey: Record<string, string[]> = {};
+      for (const [k, entry] of Object.entries(entries)) {
+        const tags = Object.keys(entry.tags);
+        if (tags.length > 0) {
+          observedByKey[k] = tags;
+        }
+      }
+      const stateOp = this.#makeBaseOp(
+        'set.clear',
+        path,
+        { observedByKey },
+        options
+      );
+      return this.#dispatchOp<void>(stateOp, consistency, options);
+    }
+
+    const current = this.#getCommittedValue(path);
+    if (Array.isArray(current)) {
+      const entries = this.#getCommittedListEntries(path);
+      if (entries.length === 0) return Promise.resolve();
+      const subOps = entries.map((e) =>
+        this.#makeBaseOp('list.remove', path, { itemId: e.itemId })
+      );
+      const batchOp = this.#makeBaseOp('batch', path, { ops: subOps }, options);
+      return this.#dispatchOp<void>(batchOp, consistency, options);
+    }
+    if (isPlainObject(current)) {
+      const keys = Object.keys(current);
+      if (keys.length === 0) return Promise.resolve();
+      const subOps = keys.map((k) =>
+        this.#makeBaseOp('delete', [...path, k], {})
+      );
+      const batchOp = this.#makeBaseOp('batch', path, { ops: subOps }, options);
+      return this.#dispatchOp<void>(batchOp, consistency, options);
+    }
+    return Promise.resolve();
+  }
+
+  #buildListPatchOps(
+    path: readonly string[],
+    patchVal: unknown,
+    outOps: StateOpPayload[]
+  ): void {
+    const live = this.#getCommittedListEntries(path);
+
+    if (isNumericIndexPatch(patchVal)) {
+      const indices = Object.keys(patchVal)
+        .map((k) => Number(k))
+        .sort((a, b) => a - b);
+      for (const idx of indices) {
+        const val = patchVal[String(idx)];
+        if (val === undefined) {
+          if (idx < live.length) {
+            outOps.push(
+              this.#makeBaseOp('list.remove', path, { itemId: live[idx].itemId })
+            );
+          }
+        } else if (idx < live.length) {
+          const target = live[idx];
+          const nextItemVal =
+            isPlainObject(target.value) && isPlainObject(val)
+              ? this.#applyPlainObjectPatch(target.value, val)
+              : val;
+          this.#registerItemId(nextItemVal, target.itemId);
+          outOps.push(
+            this.#makeBaseOp('list.setItem', path, {
+              itemId: target.itemId,
+              value: cloneValue(nextItemVal),
+            })
+          );
+        } else {
+          const tail = live.length > 0 ? live[live.length - 1] : null;
+          const pushOp = this.#makeBaseOp('push', path, {
+            item: cloneValue(val),
+            afterItemId: tail ? tail.itemId : null,
+            afterPosId: tail ? tail.posId : null,
+            atTail: true,
+          });
+          pushOp.itemId = pushOp.opId;
+          this.#registerItemId(val, pushOp.opId);
+          outOps.push(pushOp);
+        }
+      }
+      return;
+    }
+
+    if (!Array.isArray(patchVal)) {
+      outOps.push(
+        this.#makeBaseOp('set', path, { value: encodeWireValue(patchVal) })
+      );
+      return;
+    }
+
+    // Diff next array against current live elements into element-ID ops!
+    const matchedLiveIdx = new Array<number>(patchVal.length).fill(-1);
+    const usedLive = new Set<number>();
+
+    // Pass 1: exact WeakMap itemId match for object references.
+    for (let i = 0; i < patchVal.length; i++) {
+      const item = patchVal[i];
+      if (typeof item === 'object' && item !== null) {
+        const trackedId = this.#listItemIds.get(item);
+        if (trackedId) {
+          const liveIdx = live.findIndex(
+            (e, idx) => !usedLive.has(idx) && e.itemId === trackedId
+          );
+          if (liveIdx !== -1) {
+            matchedLiveIdx[i] = liveIdx;
+            usedLive.add(liveIdx);
+          }
+        }
+      }
+    }
+
+    // Pass 2: exact deep-value match (preserving relative order).
+    let searchFrom = 0;
+    for (let i = 0; i < patchVal.length; i++) {
+      if (matchedLiveIdx[i] !== -1) continue;
+      let found = -1;
+      for (let j = searchFrom; j < live.length; j++) {
+        if (!usedLive.has(j) && deepEqual(live[j].value, patchVal[i])) {
+          found = j;
+          break;
+        }
+      }
+      if (found === -1) {
+        for (let j = 0; j < searchFrom; j++) {
+          if (!usedLive.has(j) && deepEqual(live[j].value, patchVal[i])) {
+            found = j;
+            break;
+          }
+        }
+      }
+      if (found !== -1) {
+        matchedLiveIdx[i] = found;
+        usedLive.add(found);
+        searchFrom = found + 1;
+      }
+    }
+
+    // Pass 3: same-index in-place replacement when both sides are unmatched at index i.
+    for (let i = 0; i < Math.min(patchVal.length, live.length); i++) {
+      if (matchedLiveIdx[i] === -1 && !usedLive.has(i)) {
+        matchedLiveIdx[i] = i;
+        usedLive.add(i);
+      }
+    }
+
+    // Remove unmatched live items.
+    for (let j = 0; j < live.length; j++) {
+      if (!usedLive.has(j)) {
+        outOps.push(
+          this.#makeBaseOp('list.remove', path, { itemId: live[j].itemId })
+        );
+      }
+    }
+
+    // Compute surviving order to detect any elements that actually moved.
+    const survivingOrder: number[] = [];
+    for (let i = 0; i < patchVal.length; i++) {
+      if (matchedLiveIdx[i] !== -1) {
+        survivingOrder.push(matchedLiveIdx[i]);
+      }
+    }
+    // Longest Increasing Subsequence of surviving live indices stays stationary;
+    // only elements outside the LIS need a `list.move` op!
+    const stationary = new Set<number>();
+    if (survivingOrder.length > 0) {
+      const dp = new Array<number>(survivingOrder.length).fill(1);
+      const prev = new Array<number>(survivingOrder.length).fill(-1);
+      let bestEnd = 0;
+      for (let i = 0; i < survivingOrder.length; i++) {
+        for (let k = 0; k < i; k++) {
+          if (survivingOrder[k] < survivingOrder[i] && dp[k] + 1 > dp[i]) {
+            dp[i] = dp[k] + 1;
+            prev[i] = k;
+          }
+        }
+        if (dp[i] > dp[bestEnd]) bestEnd = i;
+      }
+      for (let cur = bestEnd; cur !== -1; cur = prev[cur]) {
+        stationary.add(survivingOrder[cur]);
+      }
+    }
+
+    let prevItemId: string | null = null;
+    let prevPosId: string | null = null;
+    for (let i = 0; i < patchVal.length; i++) {
+      const nextItem = patchVal[i];
+      const liveIdx = matchedLiveIdx[i];
+      if (liveIdx === -1) {
+        const insOp = this.#makeBaseOp('list.insert', path, {
+          item: cloneValue(nextItem),
+          afterItemId: prevItemId,
+          afterPosId: prevPosId,
+          atTail: false,
+        });
+        insOp.itemId = insOp.opId;
+        this.#registerItemId(nextItem, insOp.opId);
+        outOps.push(insOp);
+        prevItemId = insOp.opId;
+        prevPosId = insOp.opId;
+      } else {
+        const entry = live[liveIdx];
+        if (!stationary.has(liveIdx)) {
+          const moveOp = this.#makeBaseOp('list.move', path, {
+            itemId: entry.itemId,
+            afterItemId: prevItemId,
+            afterPosId: prevPosId,
+          });
+          outOps.push(moveOp);
+          prevItemId = entry.itemId;
+          prevPosId = moveOp.opId;
+        } else {
+          prevItemId = entry.itemId;
+          prevPosId = entry.posId;
+        }
+        if (!deepEqual(entry.value, nextItem)) {
+          this.#registerItemId(nextItem, entry.itemId);
+          outOps.push(
+            this.#makeBaseOp('list.setItem', path, {
+              itemId: entry.itemId,
+              value: cloneValue(nextItem),
+            })
+          );
+        }
+      }
+    }
+  }
+
+  #applyPlainObjectPatch(
+    base: Record<string, unknown>,
+    patch: Record<string, unknown>
+  ): Record<string, unknown> {
+    const out = cloneValue(base);
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) {
+        delete out[k];
+      } else if (isPlainObject(v) && isPlainObject(out[k])) {
+        out[k] = this.#applyPlainObjectPatch(out[k], v);
+      } else {
+        out[k] = cloneValue(v);
+      }
+    }
+    return out;
+  }
+
+  #collectPatchOps(
+    path: readonly string[],
+    partial: unknown,
+    outOps: StateOpPayload[]
+  ): void {
+    const current = this.#getCommittedValue(path);
+    if (Array.isArray(current)) {
+      this.#buildListPatchOps(path, partial, outOps);
+      return;
+    }
+    if (!isPlainObject(partial)) {
+      if (partial === undefined) {
+        outOps.push(this.#makeBaseOp('delete', path, {}));
+      } else {
+        outOps.push(
+          this.#makeBaseOp('set', path, { value: encodeWireValue(partial) })
+        );
+      }
+      return;
+    }
+
+    for (const k of Object.keys(partial)) {
+      const val = partial[k];
+      const childPath = [...path, k];
+      if (val === undefined) {
+        outOps.push(this.#makeBaseOp('delete', childPath, {}));
+        continue;
+      }
+      const childCurrent = this.#getCommittedValue(childPath);
+      if (Array.isArray(childCurrent)) {
+        if (Array.isArray(val) || isNumericIndexPatch(val)) {
+          this.#buildListPatchOps(childPath, val, outOps);
+          continue;
+        }
+      }
+      if (isPlainObject(val) && (childCurrent === undefined || isPlainObject(childCurrent))) {
+        this.#collectPatchOps(childPath, val, outOps);
+      } else {
+        outOps.push(
+          this.#makeBaseOp('set', childPath, { value: encodeWireValue(val) })
+        );
+      }
+    }
+  }
+
+  #mutatePatch(
+    path: readonly string[],
+    partial: unknown,
+    consistency: ConsistencyMode,
+    options?: MutationOptions
+  ): Promise<void> {
+    const subOps: StateOpPayload[] = [];
+    this.#collectPatchOps(path, partial, subOps);
+    if (subOps.length === 0) {
+      return Promise.resolve();
+    }
+    if (
+      consistency === 'transient' &&
+      subOps.some((s) => s.op !== 'set' && s.op !== 'delete' && s.op !== 'push')
+    ) {
+      return Promise.reject(
+        new TypeError('List element patches are not supported in transient mode')
+      );
+    }
+    const batchOp = this.#makeBaseOp('batch', path, { ops: subOps }, options);
+    return this.#dispatchOp<void>(batchOp, consistency, options);
+  }
+
+  transaction(fn: (tx: StateNode<Record<string, unknown>>) => void): Promise<void> {
+    if (this.#destroyed) {
+      return Promise.reject(new Error('SharedState has been destroyed'));
+    }
+    if (this.#activeTransactionOps) {
+      return Promise.reject(new Error('Nested transactions are not supported'));
+    }
+    const recorded: StateOpPayload[] = [];
+    this.#activeTransactionOps = recorded;
+    try {
+      const txProxy = this.#createNodeProxy([], 'ordered', false);
+      fn(txProxy as StateNode<Record<string, unknown>>);
+    } catch (err) {
+      this.#activeTransactionOps = null;
+      return Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+    this.#activeTransactionOps = null;
+    if (recorded.length === 0) {
+      return Promise.resolve();
+    }
+    const batchOp = this.#makeBaseOp('batch', [], { ops: recorded });
+    return this.#dispatchOp<void>(batchOp, 'ordered');
   }
 
   exportSnapshot(): SerializedSharedState {
@@ -846,7 +2442,7 @@ export class SharedState {
       if (pending.appliedSeq !== null) {
         if (this.#host.persistenceMode === 'p2p_only') {
           this.#pendingConfirmations.delete(pending.opId);
-          pending.resolve();
+          pending.resolve(pending.appliedResult);
         }
         continue;
       }
@@ -916,6 +2512,9 @@ export class SharedState {
               return this.lastSeq;
             case 'persistedSeq':
               return this.persistedSeq;
+            case 'transaction':
+              return (fn: (tx: StateNode<Record<string, unknown>>) => void) =>
+                this.transaction(fn);
             case 'flush':
               return () => this.flush();
             case 'setDefaults':
@@ -934,29 +2533,204 @@ export class SharedState {
         switch (prop) {
           case 'get':
             return () => this.getAt(path);
+          case 'has':
+            return (item: unknown) => this.hasAt(path, item);
           case 'set':
             return (value: unknown, options?: MutationOptions) =>
               this.mutate(
                 'set',
                 path,
                 { value },
-                options?.consistency ?? defaultConsistency
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'patch':
+            return (partial: unknown, options?: MutationOptions) =>
+              this.#mutatePatch(
+                path,
+                partial,
+                options?.consistency ?? defaultConsistency,
+                options
               );
           case 'push':
             return (item: unknown, options?: MutationOptions) =>
-              this.mutate(
-                'push',
+              this.#mutateListPush(
                 path,
-                { item },
-                options?.consistency ?? defaultConsistency
+                item,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'unshift':
+            return (item: unknown, options?: MutationOptions) =>
+              this.#mutateListInsertAfter(
+                path,
+                null,
+                item,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'insertAfter':
+            return (
+              anchorItem: unknown | null,
+              item: unknown,
+              options?: MutationOptions
+            ) =>
+              this.#mutateListInsertAfter(
+                path,
+                anchorItem,
+                item,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'insertBefore':
+            return (
+              anchorItem: unknown | null,
+              item: unknown,
+              options?: MutationOptions
+            ) =>
+              this.#mutateListInsertBefore(
+                path,
+                anchorItem,
+                item,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'insertAt':
+            return (
+              index: number,
+              item: unknown,
+              options?: MutationOptions
+            ) =>
+              this.#mutateListInsertAt(
+                path,
+                index,
+                item,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'remove':
+            return (item: unknown, options?: MutationOptions) =>
+              this.#mutateRemove(
+                path,
+                item,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'removeAt':
+            return (index: number, options?: MutationOptions) =>
+              this.#mutateRemoveAt(
+                path,
+                index,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'setItem':
+            return (
+              item: unknown,
+              nextValue: unknown,
+              options?: MutationOptions
+            ) =>
+              this.#mutateListSetItem(
+                path,
+                item,
+                nextValue,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'setAt':
+            return (
+              index: number,
+              nextValue: unknown,
+              options?: MutationOptions
+            ) =>
+              this.#mutateListSetAt(
+                path,
+                index,
+                nextValue,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'moveAfter':
+            return (
+              item: unknown,
+              anchorItem: unknown | null,
+              options?: MutationOptions
+            ) =>
+              this.#mutateListMoveAfter(
+                path,
+                item,
+                anchorItem,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'moveAt':
+            return (
+              fromIndex: number,
+              toIndex: number,
+              options?: MutationOptions
+            ) =>
+              this.#mutateListMoveAt(
+                path,
+                fromIndex,
+                toIndex,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'pop':
+            return (options?: MutationOptions) =>
+              this.#mutateListPopOrShift(
+                'list.pop',
+                path,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'shift':
+            return (options?: MutationOptions) =>
+              this.#mutateListPopOrShift(
+                'list.shift',
+                path,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'clear':
+            return (options?: MutationOptions) =>
+              this.#mutateClear(
+                path,
+                options?.consistency ?? defaultConsistency,
+                options
               );
           case 'add':
-            return (delta: number, options?: MutationOptions) =>
-              this.mutate(
-                'add',
+            return (deltaOrItem: unknown, options?: AddMutationOptions) =>
+              this.#mutateAdd(
                 path,
-                { delta },
-                options?.consistency ?? defaultConsistency
+                deltaOrItem,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'setMax':
+            return (value: number, options?: MutationOptions) =>
+              this.#mutateBound(
+                'setMax',
+                path,
+                value,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'setMin':
+            return (value: number, options?: MutationOptions) =>
+              this.#mutateBound(
+                'setMin',
+                path,
+                value,
+                options?.consistency ?? defaultConsistency,
+                options
+              );
+          case 'toggle':
+            return (options?: MutationOptions) =>
+              this.#mutateToggle(
+                path,
+                options?.consistency ?? defaultConsistency,
+                options
               );
           case 'delete':
             return (options?: MutationOptions) =>
@@ -964,7 +2738,8 @@ export class SharedState {
                 'delete',
                 path,
                 {},
-                options?.consistency ?? defaultConsistency
+                options?.consistency ?? defaultConsistency,
+                options
               );
           case 'on':
             return (
@@ -1027,14 +2802,20 @@ export class SharedState {
       }
       if (cursor.kind !== 'object' || !cursor.children) {
         if (bestAncestorTransient) {
-          return { node: createEmptyNode(), ancestorTransient: bestAncestorTransient };
+          return {
+            node: createEmptyNode(),
+            ancestorTransient: bestAncestorTransient,
+          };
         }
         return null;
       }
       const next = cursor.children.get(path[i]);
       if (!next) {
         if (bestAncestorTransient) {
-          return { node: createEmptyNode(), ancestorTransient: bestAncestorTransient };
+          return {
+            node: createEmptyNode(),
+            ancestorTransient: bestAncestorTransient,
+          };
         }
         return null;
       }
@@ -1071,15 +2852,18 @@ export class SharedState {
   #inspectAncestors(path: readonly string[]): {
     effectiveOrderedSeq: number;
     effectiveWriteStamp: VersionStamp | null;
+    effectiveLastModStamp: VersionStamp | null;
     effectiveTransientStamp: VersionStamp | null;
     existingNode: StateTreeNode | null;
   } {
     let cursor: StateTreeNode | undefined = this.#root;
     let effectiveOrderedSeq = this.#root.orderedSeq;
     let effectiveWriteStamp = this.#root.writeStamp;
+    let effectiveLastModStamp = this.#root.writeStamp;
     let effectiveTransientStamp = this.#root.transient?.stamp ?? null;
 
-    for (const seg of path) {
+    for (let i = 0; i < path.length; i++) {
+      const seg = path[i];
       if (!cursor || cursor.kind !== 'object' || !cursor.children) {
         cursor = undefined;
         break;
@@ -1098,6 +2882,17 @@ export class SharedState {
       ) {
         effectiveWriteStamp = cursor.writeStamp;
       }
+      if (i === path.length - 1) {
+        effectiveLastModStamp = maxStamp(
+          effectiveWriteStamp,
+          cursor.lastModStamp
+        );
+      } else {
+        effectiveLastModStamp = maxStamp(
+          effectiveLastModStamp,
+          cursor.writeStamp
+        );
+      }
       if (
         cursor.transient &&
         (!effectiveTransientStamp ||
@@ -1107,9 +2902,14 @@ export class SharedState {
       }
     }
 
+    if (path.length === 0) {
+      effectiveLastModStamp = this.#root.lastModStamp;
+    }
+
     return {
       effectiveOrderedSeq,
       effectiveWriteStamp,
+      effectiveLastModStamp,
       effectiveTransientStamp,
       existingNode: cursor ?? null,
     };
@@ -1120,12 +2920,9 @@ export class SharedState {
     let cursor = this.#root;
     for (const seg of path) {
       if (cursor.kind !== 'object' || !cursor.children) {
+        clearNodePayload(cursor);
         cursor.kind = 'object';
         cursor.children = new Map();
-        delete cursor.baseValue;
-        delete cursor.adds;
-        delete cursor.baseItems;
-        delete cursor.pushes;
       }
       let next = cursor.children.get(seg);
       if (!next) {
@@ -1138,30 +2935,95 @@ export class SharedState {
     return chain;
   }
 
-  #updateMaxOrderedSeqUp(chain: StateTreeNode[]): void {
-    for (let i = chain.length - 1; i >= 0; i--) {
-      recomputeMaxOrderedSeq(chain[i]);
+  #updateTrackingUp(chain: StateTreeNode[], modStamp?: VersionStamp): void {
+    const leaf = chain[chain.length - 1];
+    if (modStamp) {
+      leaf.lastModStamp = maxStamp(leaf.lastModStamp, modStamp);
     }
+    for (let i = chain.length - 1; i >= 0; i--) {
+      recomputeNodeTracking(chain[i]);
+    }
+  }
+
+  #ensureListNode(
+    node: StateTreeNode,
+    path: readonly string[]
+  ): {
+    positions: Record<string, ListPositionRecord>;
+    itemMeta: Record<string, ListItemMeta>;
+  } {
+    if (node.kind !== 'list' || !node.positions || !node.itemMeta) {
+      const defaultArr = readDefaultAt(this.#defaults, path);
+      const init = buildListFromArray(
+        Array.isArray(defaultArr) ? defaultArr : [],
+        'default',
+        ZERO_STAMP
+      );
+      clearNodePayload(node);
+      node.kind = 'list';
+      node.positions = init.positions;
+      node.itemMeta = init.itemMeta;
+    }
+    return { positions: node.positions, itemMeta: node.itemMeta };
+  }
+
+  #ensureSetNode(
+    node: StateTreeNode,
+    path: readonly string[]
+  ): Record<string, SetEntryRecord> {
+    if (node.kind !== 'set' || !node.setEntries) {
+      const defaultSet = readDefaultAt(this.#defaults, path);
+      const entries =
+        isSet(defaultSet)
+          ? buildSetEntriesFromIterable(defaultSet, 'default', ZERO_STAMP)
+          : {};
+      clearNodePayload(node);
+      node.kind = 'set';
+      node.setEntries = entries;
+    }
+    return node.setEntries;
   }
 
   #populateNodeFromValue(
     node: StateTreeNode,
-    value: unknown,
+    rawValue: unknown,
     stamp: VersionStamp,
-    isOrdered: boolean
+    isOrdered: boolean,
+    opId: string
   ): void {
+    const value = decodeWireValue(rawValue);
     clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
     node.writeStamp = stamp;
+    node.lastModStamp = maxStamp(node.lastModStamp, stamp);
     if (isOrdered && stamp.seq > node.orderedSeq) {
       node.orderedSeq = stamp.seq;
     }
 
-    if (isPlainObject(value)) {
+    if (isSet(value)) {
+      const entries = buildSetEntriesFromIterable(value, opId, stamp);
+      // Preserve any add-tags strictly newer than this set stamp (out-of-order eventual convergence).
+      if (node.setEntries) {
+        for (const [k, existing] of Object.entries(node.setEntries)) {
+          for (const [tag, tagStamp] of Object.entries(existing.tags)) {
+            if (compareVersion(tagStamp, stamp) > 0) {
+              if (!entries[k]) {
+                entries[k] = { value: cloneValue(existing.value), tags: {} };
+              }
+              entries[k].tags[tag] = cloneValue(tagStamp);
+            }
+          }
+        }
+      }
+      clearNodePayload(node);
+      node.kind = 'set';
+      node.setEntries = entries;
+    } else if (isPlainObject(value)) {
       const existingChildren =
-        node.kind === 'object' && node.children ? node.children : new Map<string, StateTreeNode>();
+        node.kind === 'object' && node.children
+          ? node.children
+          : new Map<string, StateTreeNode>();
       const nextChildren = new Map<string, StateTreeNode>();
 
-      // Preserve any existing children that already have a strictly newer writeStamp.
       for (const [k, existingChild] of existingChildren) {
         if (
           existingChild.writeStamp &&
@@ -1181,34 +3043,31 @@ export class SharedState {
           continue;
         }
         const child = createEmptyNode();
-        this.#populateNodeFromValue(child, v, stamp, isOrdered);
+        this.#populateNodeFromValue(child, v, stamp, isOrdered, `${opId}.${k}`);
         nextChildren.set(k, child);
       }
 
+      clearNodePayload(node);
       node.kind = 'object';
       node.children = nextChildren;
-      delete node.baseValue;
-      delete node.adds;
-      delete node.baseItems;
-      delete node.pushes;
     } else if (Array.isArray(value)) {
-      // Keep any pushes strictly newer than this set stamp (for out-of-order eventual convergence).
-      const survivingPushes: Record<string, PushOpRecord> = {};
-      if (node.pushes) {
-        for (const [id, rec] of Object.entries(node.pushes)) {
-          if (compareVersion(rec.stamp, stamp) > 0) {
-            survivingPushes[id] = rec;
+      const { positions, itemMeta } = buildListFromArray(value, opId, stamp);
+      // Preserve any list elements inserted strictly after this set stamp.
+      if (node.positions && node.itemMeta) {
+        for (const [posId, pos] of Object.entries(node.positions)) {
+          if (compareVersion(pos.insertStamp, stamp) > 0) {
+            positions[posId] = cloneValue(pos);
+            if (node.itemMeta[pos.itemId]) {
+              itemMeta[pos.itemId] = cloneValue(node.itemMeta[pos.itemId]);
+            }
           }
         }
       }
+      clearNodePayload(node);
       node.kind = 'list';
-      node.baseItems = cloneValue(value);
-      node.pushes = survivingPushes;
-      delete node.children;
-      delete node.baseValue;
-      delete node.adds;
+      node.positions = positions;
+      node.itemMeta = itemMeta;
     } else {
-      // Primitive (number, string, boolean, null)
       const survivingAdds: Record<string, AddOpRecord> = {};
       if (node.adds) {
         for (const [id, rec] of Object.entries(node.adds)) {
@@ -1217,15 +3076,23 @@ export class SharedState {
           }
         }
       }
+      const survivingMax =
+        node.boundMax && compareVersion(node.boundMax.stamp, stamp) > 0
+          ? node.boundMax
+          : undefined;
+      const survivingMin =
+        node.boundMin && compareVersion(node.boundMin.stamp, stamp) > 0
+          ? node.boundMin
+          : undefined;
+      clearNodePayload(node);
       node.kind = 'primitive';
       node.baseValue = cloneValue(value);
       node.adds = survivingAdds;
-      delete node.children;
-      delete node.baseItems;
-      delete node.pushes;
+      if (survivingMax) node.boundMax = survivingMax;
+      if (survivingMin) node.boundMin = survivingMin;
     }
 
-    recomputeMaxOrderedSeq(node);
+    recomputeNodeTracking(node);
   }
 
   #materializeNode(
@@ -1233,45 +3100,71 @@ export class SharedState {
     defaultVal: unknown,
     ignoreTransient: boolean = false
   ): unknown {
-    // Check live transient overlay on this node (always newer than writeStamp when present).
     if (!ignoreTransient && node.transient) {
       if (node.transient.deleted) {
         return undefined;
       }
-      return cloneValue(node.transient.value);
+      return decodeWireValue(node.transient.value);
     }
 
     if (node.kind === 'deleted') {
       return undefined;
     }
     if (node.kind === 'empty') {
+      if (Array.isArray(defaultVal)) {
+        const cloned = cloneValue(defaultVal);
+        for (let i = 0; i < cloned.length; i++) {
+          this.#registerItemId(cloned[i], `default:${i}`);
+        }
+        return cloned;
+      }
       return defaultVal;
     }
     if (node.kind === 'primitive') {
       const adds = node.adds ? Object.values(node.adds) : [];
+      let val = cloneValue(node.baseValue);
       if (adds.length > 0) {
-        let sum = typeof node.baseValue === 'number' ? node.baseValue : 0;
+        let sum = typeof val === 'number' ? val : 0;
         for (const rec of adds) {
           sum += rec.delta;
         }
-        return sum;
+        val = sum;
       }
-      return cloneValue(node.baseValue);
+      if (node.boundMax && (typeof val === 'number' || val === undefined)) {
+        val =
+          typeof val === 'number'
+            ? Math.max(val, node.boundMax.value)
+            : node.boundMax.value;
+      }
+      if (node.boundMin && (typeof val === 'number' || val === undefined)) {
+        val =
+          typeof val === 'number'
+            ? Math.min(val, node.boundMin.value)
+            : node.boundMin.value;
+      }
+      return val;
     }
     if (node.kind === 'list') {
-      const base = cloneValue(node.baseItems ?? []);
-      const pushes = node.pushes ? Object.entries(node.pushes) : [];
-      if (pushes.length > 0) {
-        pushes.sort(([idA, a], [idB, b]) => {
-          const cmp = compareVersion(a.stamp, b.stamp);
-          if (cmp !== 0) return cmp;
-          return idA < idB ? -1 : idA > idB ? 1 : 0;
-        });
-        for (const [, rec] of pushes) {
-          base.push(cloneValue(rec.item));
+      const entries = materializeListRecords(
+        node.positions ?? {},
+        node.itemMeta ?? {}
+      );
+      return entries.map((e) => {
+        const cloned = cloneValue(e.value);
+        this.#registerItemId(cloned, e.itemId);
+        return cloned;
+      });
+    }
+    if (node.kind === 'set') {
+      const out = new Set<unknown>();
+      if (node.setEntries) {
+        for (const entry of Object.values(node.setEntries)) {
+          if (Object.keys(entry.tags).length > 0) {
+            out.add(cloneValue(entry.value));
+          }
         }
       }
-      return base;
+      return out;
     }
 
     // node.kind === 'object'
@@ -1300,23 +3193,77 @@ export class SharedState {
     op: StateOpPayload,
     stamp: VersionStamp,
     isOrdered: boolean,
-    meta: StateChangeMeta
-  ): boolean {
+    meta: StateChangeMeta,
+    suppressNotify: boolean = false
+  ): { applied: boolean; result?: unknown; notifications?: Array<{ path: string[]; meta: StateChangeMeta; includeDescendants: boolean }> } {
+    if (op.op === 'batch') {
+      const subOps = op.ops ?? [];
+      const notifications: Array<{
+        path: string[];
+        meta: StateChangeMeta;
+        includeDescendants: boolean;
+      }> = [];
+      let anyApplied = false;
+      for (const sub of subOps) {
+        const subMeta: StateChangeMeta = {
+          ...meta,
+          op: sub.op,
+          ...(sub.item !== undefined ? { item: cloneValue(sub.item) } : {}),
+          ...(sub.delta !== undefined ? { delta: sub.delta } : {}),
+          ...(sub.value !== undefined
+            ? { value: decodeWireValue(sub.value) }
+            : {}),
+        };
+        const res = this.#applyCommittedOp(sub, stamp, isOrdered, subMeta, true);
+        if (res.applied) {
+          anyApplied = true;
+          if (res.notifications) {
+            notifications.push(...res.notifications);
+          }
+        }
+      }
+      if (!suppressNotify) {
+        for (const n of notifications) {
+          this.#notifyChange(n.path, n.meta, n.includeDescendants);
+        }
+      }
+      return { applied: anyApplied, notifications };
+    }
+
     const { effectiveOrderedSeq, effectiveWriteStamp, existingNode } =
       this.#inspectAncestors(op.path);
 
     if (!isOrdered) {
       if (stamp.seq < effectiveOrderedSeq) {
-        return false;
+        return { applied: false };
       }
       if (
         (op.op === 'set' || op.op === 'delete') &&
         existingNode &&
         stamp.seq < existingNode.maxOrderedSeq
       ) {
-        return false;
+        return { applied: false };
       }
     }
+
+    const emitOrCollect = (
+      changedPath: string[],
+      changeMeta: StateChangeMeta,
+      includeDescendants: boolean,
+      result?: unknown
+    ) => {
+      if (suppressNotify) {
+        return {
+          applied: true,
+          result,
+          notifications: [
+            { path: changedPath, meta: changeMeta, includeDescendants },
+          ],
+        };
+      }
+      this.#notifyChange(changedPath, changeMeta, includeDescendants);
+      return { applied: true, result };
+    };
 
     if (op.op === 'set') {
       if (
@@ -1324,14 +3271,13 @@ export class SharedState {
         effectiveWriteStamp &&
         compareVersion(stamp, effectiveWriteStamp) <= 0
       ) {
-        return false;
+        return { applied: false };
       }
       const chain = this.#ensurePathNodes(op.path);
       const node = chain[chain.length - 1];
-      this.#populateNodeFromValue(node, op.value, stamp, isOrdered);
-      this.#updateMaxOrderedSeqUp(chain);
-      this.#notifyChange(op.path, meta, true);
-      return true;
+      this.#populateNodeFromValue(node, op.value, stamp, isOrdered, op.opId);
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, meta, true);
     }
 
     if (op.op === 'delete') {
@@ -1340,24 +3286,19 @@ export class SharedState {
         effectiveWriteStamp &&
         compareVersion(stamp, effectiveWriteStamp) <= 0
       ) {
-        return false;
+        return { applied: false };
       }
       const chain = this.#ensurePathNodes(op.path);
       const node = chain[chain.length - 1];
       clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+      clearNodePayload(node);
       node.kind = 'deleted';
       node.writeStamp = stamp;
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
-      delete node.children;
-      delete node.baseValue;
-      delete node.adds;
-      delete node.baseItems;
-      delete node.pushes;
-      this.#updateMaxOrderedSeqUp(chain);
-      this.#notifyChange(op.path, meta, true);
-      return true;
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, meta, true);
     }
 
     if (op.op === 'add') {
@@ -1367,24 +3308,38 @@ export class SharedState {
         effectiveWriteStamp &&
         compareVersion(stamp, effectiveWriteStamp) <= 0
       ) {
-        return false;
+        return { applied: false };
       }
-      if (this.#validateOpType(op.path, 'add', false) !== null) {
-        return false;
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
       }
       const chain = this.#ensurePathNodes(op.path);
       const node = chain[chain.length - 1];
-      if (node.adds && node.adds[op.opId]) {
-        return false;
-      }
       clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+
+      // Clamped ordered add evaluates deterministically against current committed value.
+      if (isOrdered && (op.min !== undefined || op.max !== undefined)) {
+        const curVal = this.#getCommittedValue(op.path);
+        let next = (typeof curVal === 'number' ? curVal : 0) + delta;
+        if (op.min !== undefined) next = Math.max(op.min, next);
+        if (op.max !== undefined) next = Math.min(op.max, next);
+        clearNodePayload(node);
+        node.kind = 'primitive';
+        node.baseValue = next;
+        node.writeStamp = stamp;
+        if (stamp.seq > node.orderedSeq) node.orderedSeq = stamp.seq;
+        this.#updateTrackingUp(chain, stamp);
+        return emitOrCollect(op.path, { ...meta, value: next }, false);
+      }
+
+      if (node.adds && node.adds[op.opId]) {
+        return { applied: false };
+      }
       if (node.kind !== 'primitive') {
         const defaultNum = readDefaultAt(this.#defaults, op.path);
+        clearNodePayload(node);
         node.kind = 'primitive';
         node.baseValue = typeof defaultNum === 'number' ? defaultNum : 0;
-        delete node.children;
-        delete node.baseItems;
-        delete node.pushes;
       }
       if (!node.adds) {
         node.adds = {};
@@ -1393,53 +3348,411 @@ export class SharedState {
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
-      this.#updateMaxOrderedSeqUp(chain);
-      this.#notifyChange(op.path, meta, false);
-      return true;
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, meta, false);
     }
 
-    if (op.op === 'push') {
+    if (op.op === 'setMax' || op.op === 'setMin') {
+      const val = typeof op.value === 'number' ? op.value : NaN;
+      if (!Number.isFinite(val)) return { applied: false };
       if (
         !isOrdered &&
         effectiveWriteStamp &&
         compareVersion(stamp, effectiveWriteStamp) <= 0
       ) {
-        return false;
+        return { applied: false };
       }
-      if (this.#validateOpType(op.path, 'push', false) !== null) {
-        return false;
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
       }
       const chain = this.#ensurePathNodes(op.path);
       const node = chain[chain.length - 1];
-      if (node.pushes && node.pushes[op.opId]) {
-        return false;
-      }
       clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
-      if (node.kind !== 'list') {
-        const defaultArr = readDefaultAt(this.#defaults, op.path);
-        node.kind = 'list';
-        node.baseItems = Array.isArray(defaultArr) ? cloneValue(defaultArr) : [];
-        delete node.children;
-        delete node.baseValue;
-        delete node.adds;
+      if (node.kind !== 'primitive') {
+        const defaultNum = readDefaultAt(this.#defaults, op.path);
+        clearNodePayload(node);
+        node.kind = 'primitive';
+        if (typeof defaultNum === 'number') {
+          node.baseValue = defaultNum;
+        }
       }
-      if (!node.pushes) {
-        node.pushes = {};
+      if (op.op === 'setMax') {
+        if (!node.boundMax || val > node.boundMax.value) {
+          node.boundMax = { value: val, stamp };
+        }
+      } else {
+        if (!node.boundMin || val < node.boundMin.value) {
+          node.boundMin = { value: val, stamp };
+        }
       }
-      node.pushes[op.opId] = {
-        item: cloneValue(op.item),
-        stamp,
-        ordered: isOrdered,
-      };
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
-      this.#updateMaxOrderedSeqUp(chain);
-      this.#notifyChange(op.path, meta, false);
-      return true;
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, meta, false);
     }
 
-    return false;
+    if (op.op === 'toggle') {
+      if (!isOrdered) return { applied: false };
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const curVal = this.#getCommittedValue(op.path);
+      const next = !curVal;
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      clearTransientSubtree(node, stamp, stamp.seq);
+      clearNodePayload(node);
+      node.kind = 'primitive';
+      node.baseValue = next;
+      node.writeStamp = stamp;
+      if (stamp.seq > node.orderedSeq) node.orderedSeq = stamp.seq;
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, { ...meta, value: next }, false);
+    }
+
+    if (op.op === 'push' || op.op === 'list.insert') {
+      if (
+        !isOrdered &&
+        effectiveWriteStamp &&
+        compareVersion(stamp, effectiveWriteStamp) <= 0
+      ) {
+        return { applied: false };
+      }
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const { positions, itemMeta } = this.#ensureListNode(node, op.path);
+      const itemId = op.itemId ?? op.opId;
+      if (positions[itemId]) {
+        return { applied: false };
+      }
+      clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+
+      let afterPosId: string | null;
+      const atTail = op.op === 'push' ? true : Boolean(op.atTail);
+      if (op.op === 'push' && isOrdered) {
+        // Ordered push always appends after the current live tail deterministically.
+        const live = materializeListRecords(positions, itemMeta);
+        afterPosId = live.length > 0 ? live[live.length - 1].posId : null;
+      } else if (op.afterPosId !== undefined) {
+        afterPosId = op.afterPosId;
+      } else if (op.afterItemId) {
+        afterPosId = itemMeta[op.afterItemId]?.activePosId ?? op.afterItemId;
+      } else {
+        afterPosId = null;
+      }
+
+      const clonedItem = cloneValue(op.item);
+      positions[itemId] = {
+        posId: itemId,
+        itemId,
+        afterPosId,
+        atTail,
+        insertStamp: stamp,
+      };
+      const existingMeta = itemMeta[itemId];
+      if (!existingMeta) {
+        itemMeta[itemId] = {
+          value: clonedItem,
+          valueStamp: stamp,
+          activePosId: itemId,
+          moveStamp: stamp,
+        };
+      } else if (compareVersion(stamp, existingMeta.valueStamp) > 0) {
+        existingMeta.value = clonedItem;
+        existingMeta.valueStamp = stamp;
+      }
+      if (isOrdered && stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      const notifyItem = cloneValue(op.item);
+      this.#registerItemId(notifyItem, itemId);
+      return emitOrCollect(op.path, { ...meta, item: notifyItem }, false);
+    }
+
+    if (op.op === 'list.remove') {
+      if (
+        !isOrdered &&
+        effectiveWriteStamp &&
+        compareVersion(stamp, effectiveWriteStamp) <= 0
+      ) {
+        return { applied: false };
+      }
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const itemId = op.itemId;
+      if (!itemId) return { applied: false };
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const { itemMeta } = this.#ensureListNode(node, op.path);
+      clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+      const target = itemMeta[itemId];
+      if (target) {
+        if (target.deleted) {
+          return { applied: false };
+        }
+        target.deleted = true;
+        target.deleteStamp = stamp;
+      } else {
+        // Out-of-order tombstone: record deletion so a late insert stays tombstoned.
+        itemMeta[itemId] = {
+          value: undefined,
+          valueStamp: ZERO_STAMP,
+          activePosId: itemId,
+          moveStamp: ZERO_STAMP,
+          deleted: true,
+          deleteStamp: stamp,
+        };
+      }
+      if (isOrdered && stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(
+        op.path,
+        { ...meta, item: target ? cloneValue(target.value) : undefined },
+        false
+      );
+    }
+
+    if (op.op === 'list.setItem') {
+      if (
+        !isOrdered &&
+        effectiveWriteStamp &&
+        compareVersion(stamp, effectiveWriteStamp) <= 0
+      ) {
+        return { applied: false };
+      }
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const itemId = op.itemId;
+      if (!itemId) return { applied: false };
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const { itemMeta } = this.#ensureListNode(node, op.path);
+      const target = itemMeta[itemId];
+      if (!target) return { applied: false };
+      if (!isOrdered && compareVersion(stamp, target.valueStamp) <= 0) {
+        return { applied: false };
+      }
+      clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+      target.value = cloneValue(op.value);
+      target.valueStamp = stamp;
+      if (isOrdered && stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      const notifyVal = cloneValue(op.value);
+      this.#registerItemId(notifyVal, itemId);
+      return emitOrCollect(
+        op.path,
+        { ...meta, item: notifyVal, value: notifyVal },
+        false
+      );
+    }
+
+    if (op.op === 'list.move') {
+      if (
+        !isOrdered &&
+        effectiveWriteStamp &&
+        compareVersion(stamp, effectiveWriteStamp) <= 0
+      ) {
+        return { applied: false };
+      }
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const itemId = op.itemId;
+      if (!itemId) return { applied: false };
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const { positions, itemMeta } = this.#ensureListNode(node, op.path);
+      const target = itemMeta[itemId];
+      if (!target || positions[op.opId]) return { applied: false };
+      clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+
+      let afterPosId: string | null;
+      if (op.afterPosId !== undefined) {
+        afterPosId = op.afterPosId;
+      } else if (op.afterItemId) {
+        afterPosId = itemMeta[op.afterItemId]?.activePosId ?? op.afterItemId;
+      } else {
+        afterPosId = null;
+      }
+
+      // Immutable new position node guarantees the afterPosId tree is strictly acyclic!
+      positions[op.opId] = {
+        posId: op.opId,
+        itemId,
+        afterPosId,
+        atTail: false,
+        insertStamp: stamp,
+      };
+      if (isOrdered || compareVersion(stamp, target.moveStamp) > 0) {
+        target.activePosId = op.opId;
+        target.moveStamp = stamp;
+      }
+      if (isOrdered && stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      const notifyItem = cloneValue(target.value);
+      this.#registerItemId(notifyItem, itemId);
+      return emitOrCollect(op.path, { ...meta, item: notifyItem }, false);
+    }
+
+    if (op.op === 'list.pop' || op.op === 'list.shift') {
+      if (!isOrdered) return { applied: false };
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const { positions, itemMeta } = this.#ensureListNode(node, op.path);
+      const live = materializeListRecords(positions, itemMeta);
+      if (live.length === 0) {
+        return { applied: false, result: undefined };
+      }
+      const chosen =
+        op.op === 'list.pop' ? live[live.length - 1] : live[0];
+      clearTransientSubtree(node, stamp, stamp.seq);
+      const target = itemMeta[chosen.itemId];
+      target.deleted = true;
+      target.deleteStamp = stamp;
+      if (stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      const removedVal = cloneValue(target.value);
+      return emitOrCollect(
+        op.path,
+        { ...meta, item: removedVal },
+        false,
+        removedVal
+      );
+    }
+
+    if (op.op === 'set.add') {
+      if (
+        !isOrdered &&
+        effectiveWriteStamp &&
+        compareVersion(stamp, effectiveWriteStamp) <= 0
+      ) {
+        return { applied: false };
+      }
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const entries = this.#ensureSetNode(node, op.path);
+      const decoded = decodeWireValue(op.item);
+      const key = canonicalKey(decoded);
+      if (!entries[key]) {
+        entries[key] = { value: cloneValue(decoded), tags: {} };
+      }
+      if (entries[key].tags[op.opId]) {
+        return { applied: false };
+      }
+      clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+      entries[key].tags[op.opId] = stamp;
+      if (isOrdered && stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, { ...meta, item: cloneValue(decoded) }, false);
+    }
+
+    if (op.op === 'set.remove') {
+      if (
+        !isOrdered &&
+        effectiveWriteStamp &&
+        compareVersion(stamp, effectiveWriteStamp) <= 0
+      ) {
+        return { applied: false };
+      }
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const entries = this.#ensureSetNode(node, op.path);
+      const decoded = decodeWireValue(op.item);
+      const key = canonicalKey(decoded);
+      const entry = entries[key];
+      if (!entry) return { applied: false };
+      clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+      let removedAny = false;
+      if (isOrdered && (!op.observedTags || op.observedTags.length === 0)) {
+        // Ordered remove with no prior local tags removes current entry cleanly.
+        if (Object.keys(entry.tags).length > 0) {
+          entry.tags = {};
+          removedAny = true;
+        }
+      } else {
+        for (const tag of op.observedTags ?? []) {
+          if (tag in entry.tags) {
+            delete entry.tags[tag];
+            removedAny = true;
+          }
+        }
+      }
+      if (Object.keys(entry.tags).length === 0) {
+        delete entries[key];
+      }
+      if (!removedAny) return { applied: false };
+      if (isOrdered && stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, { ...meta, item: cloneValue(decoded) }, false);
+    }
+
+    if (op.op === 'set.clear') {
+      if (
+        !isOrdered &&
+        effectiveWriteStamp &&
+        compareVersion(stamp, effectiveWriteStamp) <= 0
+      ) {
+        return { applied: false };
+      }
+      if (this.#validateOp({ ...op, expectedVersion: undefined }, false) !== null) {
+        return { applied: false };
+      }
+      const chain = this.#ensurePathNodes(op.path);
+      const node = chain[chain.length - 1];
+      const entries = this.#ensureSetNode(node, op.path);
+      clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
+      let removedAny = false;
+      const observedByKey = op.observedByKey ?? {};
+      for (const [key, tags] of Object.entries(observedByKey)) {
+        const entry = entries[key];
+        if (!entry) continue;
+        for (const tag of tags) {
+          if (tag in entry.tags) {
+            delete entry.tags[tag];
+            removedAny = true;
+          }
+        }
+        if (Object.keys(entry.tags).length === 0) {
+          delete entries[key];
+        }
+      }
+      if (!removedAny) return { applied: false };
+      if (isOrdered && stamp.seq > node.orderedSeq) {
+        node.orderedSeq = stamp.seq;
+      }
+      this.#updateTrackingUp(chain, stamp);
+      return emitOrCollect(op.path, meta, false);
+    }
+
+    return { applied: false };
   }
 
   #applyEventualOp(op: StateOpPayload, meta: StateChangeMeta): boolean {
@@ -1449,10 +3762,27 @@ export class SharedState {
     this.#appliedEventualOps.add(op.opId);
     this.#host.hlc.receive(op.hlc);
     const stamp: VersionStamp = { seq: op.baseSeq, hlc: op.hlc };
-    return this.#applyCommittedOp(op, stamp, false, meta);
+    return this.#applyCommittedOp(op, stamp, false, meta).applied;
   }
 
   #applyTransientOp(op: StateOpPayload, meta: StateChangeMeta): boolean {
+    if (op.op === 'batch') {
+      let any = false;
+      for (const sub of op.ops ?? []) {
+        const applied = this.#applyTransientOp(sub, {
+          ...meta,
+          op: sub.op,
+          ...(sub.item !== undefined ? { item: cloneValue(sub.item) } : {}),
+          ...(sub.delta !== undefined ? { delta: sub.delta } : {}),
+          ...(sub.value !== undefined
+            ? { value: decodeWireValue(sub.value) }
+            : {}),
+        });
+        if (applied) any = true;
+      }
+      return any;
+    }
+
     this.#host.hlc.receive(op.hlc);
     const stamp: VersionStamp = { seq: op.baseSeq, hlc: op.hlc };
     const {
@@ -1462,7 +3792,6 @@ export class SharedState {
       existingNode,
     } = this.#inspectAncestors(op.path);
 
-    // Reject if stale relative to any ordered update on this path or its ancestors.
     if (stamp.seq < effectiveOrderedSeq) {
       return false;
     }
@@ -1473,14 +3802,12 @@ export class SharedState {
     ) {
       return false;
     }
-    // Reject if older than the latest committed write on this path or ancestors.
     if (
       effectiveWriteStamp &&
       compareVersion(stamp, effectiveWriteStamp) <= 0
     ) {
       return false;
     }
-    // Reject if older than a newer transient packet that already arrived (out-of-order UDP protection).
     if (
       effectiveTransientStamp &&
       compareVersion(stamp, effectiveTransientStamp) <= 0
@@ -1506,7 +3833,7 @@ export class SharedState {
     }
 
     if (op.op === 'add') {
-      if (this.#validateOpType(op.path, 'add', true) !== null) {
+      if (this.#validateOp(op, true) !== null) {
         return false;
       }
       const current = this.getAt(op.path);
@@ -1518,7 +3845,7 @@ export class SharedState {
     }
 
     if (op.op === 'push') {
-      if (this.#validateOpType(op.path, 'push', true) !== null) {
+      if (this.#validateOp(op, true) !== null) {
         return false;
       }
       const current = this.getAt(op.path);
@@ -1534,8 +3861,8 @@ export class SharedState {
 
   // --- Ordered Submission & Broadcaster Flow ---
 
-  #submitOrderedOp(op: StateOpPayload): Promise<void> {
-    return new Promise<void>((resolve, reject) => {
+  #submitOrderedOp(op: StateOpPayload): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
       const sendTask = this.#outboundQueue.then(async () => {
         if (this.#destroyed) {
           reject(new Error('SharedState destroyed'));
@@ -1556,11 +3883,11 @@ export class SharedState {
           opId: op.opId,
           envelope,
           appliedSeq: null,
+          appliedResult: undefined,
           resolve,
           reject,
         });
         if (this.#reconnecting) {
-          // Cached in #pendingConfirmations until broadcaster recovery completes.
           return;
         }
         const broadcasterId = this.#host.getBroadcasterClientId();
@@ -1588,6 +3915,40 @@ export class SharedState {
       .then(() => this.#broadcasterProcessProposal(envelope, proposerClientId))
       .catch(() => {});
     this.#broadcasterProposalChain = task;
+  }
+
+  #validateProposalAtomic(op: StateOpPayload, stamp: VersionStamp): string | null {
+    if (op.op !== 'batch') {
+      return this.#validateOp(op, false);
+    }
+    if (op.expectedVersion) {
+      const verErr = this.#checkExpectedVersion(op.path, op.expectedVersion);
+      if (verErr) return verErr;
+    }
+    const subOps = op.ops ?? [];
+    if (subOps.length === 0) return null;
+
+    // Dry-run the batch on a cloned tree so multi-op transactions validate every
+    // step against prior sub-ops in the same transaction without mutating live state.
+    const savedTree = serializeTreeNode(this.#root);
+    try {
+      for (const sub of subOps) {
+        const err = this.#validateOp(sub, false);
+        if (err) {
+          return err;
+        }
+        this.#applyCommittedOp(
+          sub,
+          stamp,
+          true,
+          { op: sub.op, source: 'local', consistency: 'ordered' },
+          true
+        );
+      }
+      return null;
+    } finally {
+      this.#root = deserializeTreeNode(savedTree);
+    }
   }
 
   async #broadcasterProcessProposal(
@@ -1623,29 +3984,33 @@ export class SharedState {
       return;
     }
 
-    // Validate operation type against current committed state before assigning seq.
     const op = envelope.payload;
-    const typeErr = this.#validateOpType(op.path, op.op, false);
-    if (typeErr) {
+    const seq = this.#lastSeq + 1;
+    const epoch = this.#host.getEpoch();
+    this.#host.hlc.receive(op.hlc);
+    const orderedHlc = this.#host.hlc.tick();
+    const previewStamp: VersionStamp = { seq, hlc: orderedHlc };
+
+    const validationErr = this.#validateProposalAtomic(op, previewStamp);
+    if (validationErr) {
       const pending = this.#pendingConfirmations.get(op.opId);
       if (pending) {
         this.#pendingConfirmations.delete(op.opId);
-        pending.reject(new TypeError(typeErr));
+        pending.reject(
+          validationErr.startsWith('Conflict:')
+            ? new Error(validationErr)
+            : new TypeError(validationErr)
+        );
       } else if (proposerClientId !== this.#host.localClientId) {
         const rej: OrderedRejectedWire = {
           kind: 'ordered.rejected',
           opId: op.opId,
-          reason: typeErr,
+          reason: validationErr,
         };
         this.#host.mesh.sendTo(proposerClientId, 'ordered', rej);
       }
       return;
     }
-
-    const seq = this.#lastSeq + 1;
-    const epoch = this.#host.getEpoch();
-    this.#host.hlc.receive(op.hlc);
-    const orderedHlc = this.#host.hlc.tick();
 
     const eventWire: OrderedEventWire = {
       kind: 'ordered.event',
@@ -1665,7 +4030,7 @@ export class SharedState {
       fromClientId: proposerClientId,
       ...(op.item !== undefined ? { item: cloneValue(op.item) } : {}),
       ...(op.delta !== undefined ? { delta: op.delta } : {}),
-      ...(op.value !== undefined ? { value: cloneValue(op.value) } : {}),
+      ...(op.value !== undefined ? { value: decodeWireValue(op.value) } : {}),
     });
 
     this.#committedOrderedEvents.set(op.opId, eventWire);
@@ -1730,14 +4095,15 @@ export class SharedState {
     this.#host.hlc.receive(event.hlc);
     const stamp: VersionStamp = { seq: event.seq, hlc: event.hlc };
 
-    this.#applyCommittedOp(op, stamp, true, meta);
+    const { result } = this.#applyCommittedOp(op, stamp, true, meta);
 
     const pending = this.#pendingConfirmations.get(op.opId);
     if (pending) {
       pending.appliedSeq = event.seq;
+      pending.appliedResult = result;
       if (this.#host.persistenceMode === 'p2p_only') {
         this.#pendingConfirmations.delete(op.opId);
-        pending.resolve();
+        pending.resolve(result);
       } else {
         this.#resolvePersistedConfirmations();
       }
@@ -1751,7 +4117,7 @@ export class SharedState {
         pending.appliedSeq <= this.#persistedSeq
       ) {
         this.#pendingConfirmations.delete(opId);
-        pending.resolve();
+        pending.resolve(pending.appliedResult);
       }
     }
   }
@@ -1824,7 +4190,7 @@ export class SharedState {
             ? { delta: data.payload.delta }
             : {}),
           ...(data.payload.value !== undefined
-            ? { value: cloneValue(data.payload.value) }
+            ? { value: decodeWireValue(data.payload.value) }
             : {}),
         }
       );
@@ -1881,14 +4247,76 @@ export class SharedState {
     }
   }
 
+  #mergeListRecords(
+    local: StateTreeNode,
+    remotePositions: Record<string, ListPositionRecord>,
+    remoteItemMeta: Record<string, ListItemMeta>,
+    minStamp: VersionStamp | null
+  ): boolean {
+    if (!local.positions) local.positions = {};
+    if (!local.itemMeta) local.itemMeta = {};
+    let changed = false;
+
+    for (const [posId, pos] of Object.entries(remotePositions)) {
+      if (local.positions[posId]) continue;
+      if (minStamp && compareVersion(pos.insertStamp, minStamp) <= 0) continue;
+      if (pos.insertStamp.seq < local.orderedSeq) continue;
+      local.positions[posId] = cloneValue(pos);
+      changed = true;
+    }
+
+    for (const [itemId, rMeta] of Object.entries(remoteItemMeta)) {
+      const lMeta = local.itemMeta[itemId];
+      if (!lMeta) {
+        const bestStamp = maxStamp(
+          rMeta.valueStamp,
+          maxStamp(rMeta.moveStamp, rMeta.deleteStamp)
+        );
+        if (minStamp && bestStamp && compareVersion(bestStamp, minStamp) <= 0) {
+          continue;
+        }
+        local.itemMeta[itemId] = cloneValue(rMeta);
+        changed = true;
+        continue;
+      }
+      if (compareVersion(rMeta.valueStamp, lMeta.valueStamp) > 0) {
+        lMeta.value = cloneValue(rMeta.value);
+        lMeta.valueStamp = cloneValue(rMeta.valueStamp);
+        changed = true;
+      }
+      if (compareVersion(rMeta.moveStamp, lMeta.moveStamp) > 0) {
+        lMeta.activePosId = rMeta.activePosId;
+        lMeta.moveStamp = cloneValue(rMeta.moveStamp);
+        changed = true;
+      }
+      if (rMeta.deleted && !lMeta.deleted) {
+        lMeta.deleted = true;
+        lMeta.deleteStamp = rMeta.deleteStamp
+          ? cloneValue(rMeta.deleteStamp)
+          : undefined;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   #mergeSerializedTree(
     local: StateTreeNode,
-    remote: SerializedTreeNode,
+    remoteRaw: SerializedTreeNode,
     path: string[],
     changedPaths: string[][]
   ): void {
+    // Normalize any legacy remote list snapshots through deserializeTreeNode.
+    const remote =
+      remoteRaw.kind === 'list' && !remoteRaw.positions
+        ? serializeTreeNode(deserializeTreeNode(remoteRaw))
+        : remoteRaw;
+
     if (remote.orderedSeq > local.orderedSeq) {
       local.orderedSeq = remote.orderedSeq;
+    }
+    if (remote.lastModStamp) {
+      local.lastModStamp = maxStamp(local.lastModStamp, remote.lastModStamp);
     }
 
     const remoteWinsWrite =
@@ -1903,20 +4331,18 @@ export class SharedState {
       };
       clearTransientSubtree(local, stamp, remote.orderedSeq || undefined);
       local.writeStamp = stamp;
+      local.lastModStamp = maxStamp(local.lastModStamp, stamp);
 
       if (remote.kind === 'deleted') {
+        clearNodePayload(local);
         local.kind = 'deleted';
-        delete local.children;
-        delete local.baseValue;
-        delete local.adds;
-        delete local.baseItems;
-        delete local.pushes;
         changedPaths.push(path);
-        recomputeMaxOrderedSeq(local);
+        recomputeNodeTracking(local);
         return;
       }
 
       if (remote.kind === 'primitive') {
+        clearNodePayload(local);
         local.kind = 'primitive';
         local.baseValue = cloneValue(remote.baseValue);
         local.adds = {};
@@ -1927,43 +4353,42 @@ export class SharedState {
             }
           }
         }
-        delete local.children;
-        delete local.baseItems;
-        delete local.pushes;
+        if (remote.boundMax && compareVersion(remote.boundMax.stamp, stamp) > 0) {
+          local.boundMax = cloneValue(remote.boundMax);
+        }
+        if (remote.boundMin && compareVersion(remote.boundMin.stamp, stamp) > 0) {
+          local.boundMin = cloneValue(remote.boundMin);
+        }
         changedPaths.push(path);
-        recomputeMaxOrderedSeq(local);
+        recomputeNodeTracking(local);
         return;
       }
 
       if (remote.kind === 'list') {
+        clearNodePayload(local);
         local.kind = 'list';
-        local.baseItems = cloneValue(remote.baseItems ?? []);
-        local.pushes = {};
-        if (remote.pushes) {
-          for (const [id, rec] of Object.entries(remote.pushes)) {
-            if (compareVersion(rec.stamp, stamp) > 0) {
-              local.pushes[id] = cloneValue(rec);
-            }
-          }
-        }
-        delete local.children;
-        delete local.baseValue;
-        delete local.adds;
+        local.positions = cloneValue(remote.positions ?? {});
+        local.itemMeta = cloneValue(remote.itemMeta ?? {});
         changedPaths.push(path);
-        recomputeMaxOrderedSeq(local);
+        recomputeNodeTracking(local);
+        return;
+      }
+
+      if (remote.kind === 'set') {
+        clearNodePayload(local);
+        local.kind = 'set';
+        local.setEntries = cloneValue(remote.setEntries ?? {});
+        changedPaths.push(path);
+        recomputeNodeTracking(local);
         return;
       }
 
       if (remote.kind === 'object') {
         if (local.kind !== 'object' || !local.children) {
+          clearNodePayload(local);
           local.kind = 'object';
           local.children = new Map();
-          delete local.baseValue;
-          delete local.adds;
-          delete local.baseItems;
-          delete local.pushes;
         } else {
-          // Prune local children that are absent in remote and older than the winning object write.
           for (const [k, existingChild] of Array.from(local.children.entries())) {
             if (remote.children && k in remote.children) continue;
             if (
@@ -1975,11 +4400,10 @@ export class SharedState {
           }
         }
         changedPaths.push(path);
-        // Fall through to merge object children below.
       }
     }
 
-    // Same or older writeStamp: merge additive/commutative records and object children.
+    // Same or older writeStamp: merge commutative records and object children.
     if (remote.kind === 'object' && remote.children) {
       if (local.kind === 'empty') {
         local.kind = 'object';
@@ -2000,57 +4424,102 @@ export class SharedState {
           );
         }
       }
-    } else if (remote.kind === 'primitive' && remote.adds) {
+    } else if (remote.kind === 'primitive') {
       if (local.kind === 'empty') {
         local.kind = 'primitive';
-        local.baseValue = cloneValue(remote.baseValue ?? 0);
+        local.baseValue = cloneValue(remote.baseValue);
       }
       if (local.kind === 'primitive') {
-        if (!local.adds) local.adds = {};
-        let added = false;
-        for (const [id, rec] of Object.entries(remote.adds)) {
-          if (local.adds[id]) continue;
-          if (
-            local.writeStamp &&
-            compareVersion(rec.stamp, local.writeStamp) <= 0
-          ) {
-            continue;
+        let changed = false;
+        if (remote.adds) {
+          if (!local.adds) local.adds = {};
+          for (const [id, rec] of Object.entries(remote.adds)) {
+            if (local.adds[id]) continue;
+            if (
+              local.writeStamp &&
+              compareVersion(rec.stamp, local.writeStamp) <= 0
+            ) {
+              continue;
+            }
+            if (rec.stamp.seq < local.orderedSeq) continue;
+            local.adds[id] = cloneValue(rec);
+            changed = true;
           }
-          if (rec.stamp.seq < local.orderedSeq) continue;
-          local.adds[id] = cloneValue(rec);
-          added = true;
         }
-        if (added) {
+        if (
+          remote.boundMax &&
+          (!local.writeStamp ||
+            compareVersion(remote.boundMax.stamp, local.writeStamp) > 0) &&
+          remote.boundMax.stamp.seq >= local.orderedSeq &&
+          (!local.boundMax || remote.boundMax.value > local.boundMax.value)
+        ) {
+          local.boundMax = cloneValue(remote.boundMax);
+          changed = true;
+        }
+        if (
+          remote.boundMin &&
+          (!local.writeStamp ||
+            compareVersion(remote.boundMin.stamp, local.writeStamp) > 0) &&
+          remote.boundMin.stamp.seq >= local.orderedSeq &&
+          (!local.boundMin || remote.boundMin.value < local.boundMin.value)
+        ) {
+          local.boundMin = cloneValue(remote.boundMin);
+          changed = true;
+        }
+        if (changed) {
           changedPaths.push(path);
         }
       }
-    } else if (remote.kind === 'list' && remote.pushes) {
+    } else if (remote.kind === 'list' && remote.positions && remote.itemMeta) {
       if (local.kind === 'empty') {
         local.kind = 'list';
-        local.baseItems = cloneValue(remote.baseItems ?? []);
+        local.positions = {};
+        local.itemMeta = {};
       }
       if (local.kind === 'list') {
-        if (!local.pushes) local.pushes = {};
-        let pushed = false;
-        for (const [id, rec] of Object.entries(remote.pushes)) {
-          if (local.pushes[id]) continue;
-          if (
-            local.writeStamp &&
-            compareVersion(rec.stamp, local.writeStamp) <= 0
-          ) {
-            continue;
-          }
-          if (rec.stamp.seq < local.orderedSeq) continue;
-          local.pushes[id] = cloneValue(rec);
-          pushed = true;
+        const changed = this.#mergeListRecords(
+          local,
+          remote.positions,
+          remote.itemMeta,
+          local.writeStamp
+        );
+        if (changed) {
+          changedPaths.push(path);
         }
-        if (pushed) {
+      }
+    } else if (remote.kind === 'set' && remote.setEntries) {
+      if (local.kind === 'empty') {
+        local.kind = 'set';
+        local.setEntries = {};
+      }
+      if (local.kind === 'set') {
+        if (!local.setEntries) local.setEntries = {};
+        let changed = false;
+        for (const [k, rEntry] of Object.entries(remote.setEntries)) {
+          for (const [tag, tagStamp] of Object.entries(rEntry.tags)) {
+            if (
+              local.writeStamp &&
+              compareVersion(tagStamp, local.writeStamp) <= 0
+            ) {
+              continue;
+            }
+            if (tagStamp.seq < local.orderedSeq) continue;
+            if (!local.setEntries[k]) {
+              local.setEntries[k] = { value: cloneValue(rEntry.value), tags: {} };
+            }
+            if (!local.setEntries[k].tags[tag]) {
+              local.setEntries[k].tags[tag] = cloneValue(tagStamp);
+              changed = true;
+            }
+          }
+        }
+        if (changed) {
           changedPaths.push(path);
         }
       }
     }
 
-    recomputeMaxOrderedSeq(local);
+    recomputeNodeTracking(local);
   }
 
   // --- Wire Handling & Crypto Verification ---
@@ -2080,7 +4549,11 @@ export class SharedState {
         const pending = this.#pendingConfirmations.get(msg.opId);
         if (pending) {
           this.#pendingConfirmations.delete(msg.opId);
-          pending.reject(new TypeError(msg.reason));
+          pending.reject(
+            msg.reason.startsWith('Conflict:')
+              ? new Error(msg.reason)
+              : new TypeError(msg.reason)
+          );
         }
         return;
       }
@@ -2100,7 +4573,9 @@ export class SharedState {
           fromClientId,
           ...(op.item !== undefined ? { item: cloneValue(op.item) } : {}),
           ...(op.delta !== undefined ? { delta: op.delta } : {}),
-          ...(op.value !== undefined ? { value: cloneValue(op.value) } : {}),
+          ...(op.value !== undefined
+            ? { value: decodeWireValue(op.value) }
+            : {}),
         });
         return;
       }
@@ -2123,7 +4598,9 @@ export class SharedState {
           fromClientId,
           ...(op.item !== undefined ? { item: cloneValue(op.item) } : {}),
           ...(op.delta !== undefined ? { delta: op.delta } : {}),
-          ...(op.value !== undefined ? { value: cloneValue(op.value) } : {}),
+          ...(op.value !== undefined
+            ? { value: decodeWireValue(op.value) }
+            : {}),
         });
         return;
       }
@@ -2137,7 +4614,9 @@ export class SharedState {
           fromClientId: msg.fromClientId || fromClientId,
           ...(op.item !== undefined ? { item: cloneValue(op.item) } : {}),
           ...(op.delta !== undefined ? { delta: op.delta } : {}),
-          ...(op.value !== undefined ? { value: cloneValue(op.value) } : {}),
+          ...(op.value !== undefined
+            ? { value: decodeWireValue(op.value) }
+            : {}),
         });
         return;
       }
@@ -2250,7 +4729,6 @@ export class SharedState {
     if (this.#listeners.size === 0) return;
 
     const notified = new Set<string>();
-    // Notify the changed path and every ancestor (including root []).
     for (let len = changedPath.length; len >= 0; len--) {
       const prefixKey = encodePath(changedPath.slice(0, len));
       if (this.#listeners.has(prefixKey)) {
@@ -2258,7 +4736,6 @@ export class SharedState {
       }
     }
 
-    // If a subtree was replaced/deleted/hydrated, also notify listeners on descendants.
     if (includeDescendants) {
       for (const listenerKey of this.#listeners.keys()) {
         if (notified.has(listenerKey)) continue;

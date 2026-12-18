@@ -56,8 +56,11 @@ import type {
 import { computePartialMeshNeighbors, PeerMesh } from './mesh.ts';
 import {
   compareVersion,
+  createPatch,
   SharedState,
+  type AddMutationOptions,
   type ConsistencyMode,
+  type ExpectedNodeVersion,
   type MutationOptions,
   type SerializedSharedState,
   type SharedStateRoot,
@@ -90,6 +93,7 @@ export {
   normalizeLogLevel,
   SharedState,
   compareVersion,
+  createPatch,
   ServerTimeSync,
   HybridLogicalClock,
   compareHlc,
@@ -102,6 +106,8 @@ export type {
   HlcTimestamp,
   ConsistencyMode,
   MutationOptions,
+  AddMutationOptions,
+  ExpectedNodeVersion,
   VersionStamp,
   StateChange,
   StateChangeOp,
