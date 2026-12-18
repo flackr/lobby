@@ -7,6 +7,7 @@ import type {
   GainNodeLike,
   MediaStreamLike,
   MediaStreamTrackLike,
+  RTCDataChannelInterface,
   StereoPannerNodeLike,
 } from '../../src/common/interfaces.ts';
 import {
@@ -1008,6 +1009,163 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
     expect(bobRoom.connectionStatus).toBe('connected');
 
     await bobRoom.leave();
+    await server.close();
+  });
+
+  test('queues and delivers non-transient ordered messages when a WebRTC data channel throws on send()', async () => {
+    await clock.advanceBy(61 * 60 * 1000);
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://send-failure-recovery.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'sendfail-alice',
+      'Alice',
+      { latency: 10 }
+    );
+
+    // Wrap Bob's RTCPeerConnection so we can fault the first 'ordered' channel's send().
+    const uiBob = world.createClient();
+    const netBob = world.createClient({ latency: 10 });
+    const keys = await generateUserKeyPair();
+    const form = new FormData();
+    form.set('username', 'sendfail-bob');
+    form.set('password', 'pw123456');
+    form.set('alias', 'Bob');
+    form.set('algorithm', keys.algorithm);
+    form.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+    form.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+    expect(
+      (await uiBob.fetch(`${address}/api/register`, { method: 'POST', body: form }))
+        .status
+    ).toBe(200);
+
+    let failNextOrderedSend = false;
+    const OrigPC = netBob.RTCPeerConnection;
+    const wrapChannel = (dc: RTCDataChannelInterface) => {
+      if (dc.label !== 'ordered') return dc;
+      const origSend = dc.send.bind(dc);
+      dc.send = ((data: string | Buffer) => {
+        if (failNextOrderedSend) {
+          failNextOrderedSend = false;
+          throw new Error('Simulated abrupt data channel send failure');
+        }
+        origSend(data);
+      }) as typeof dc.send;
+      return dc;
+    };
+    const FaultyPC = function (
+      this: unknown,
+      config?: RTCConfiguration
+    ) {
+      const pc = new OrigPC(config);
+      const origCreateDC = pc.createDataChannel.bind(pc);
+      pc.createDataChannel = ((label: string, init?: RTCDataChannelInit) =>
+        wrapChannel(origCreateDC(label, init))) as typeof pc.createDataChannel;
+      const origAddListener = pc.addEventListener.bind(pc);
+      pc.addEventListener = ((
+        type: string,
+        cb: (ev: unknown) => void,
+        opts?: unknown
+      ) => {
+        if (type === 'datachannel') {
+          origAddListener(
+            'datachannel',
+            (ev: RTCDataChannelEvent) => {
+              wrapChannel(ev.channel as unknown as RTCDataChannelInterface);
+              cb(ev);
+            },
+            opts as boolean | EventListenerOptions | undefined
+          );
+          return;
+        }
+        origAddListener(
+          type as 'connectionstatechange',
+          cb as (ev: Event) => void,
+          opts as boolean | EventListenerOptions | undefined
+        );
+      }) as typeof pc.addEventListener;
+      return pc;
+    } as unknown as typeof OrigPC;
+
+    const bobSdk = new LobbyClient({
+      serverUrl: address,
+      fetch: netBob.fetch.bind(netBob),
+      WebSocket: netBob.WebSocket,
+      RTCPeerConnection: FaultyPC,
+      clock: world.clock.api(),
+      reconnectBaseDelayMs: 50,
+      maxReconnectAttempts: 5,
+    });
+    const redirectUri = `${baseUrl}/cb`;
+    const authReq = await bobSdk.buildAuthorizeUrl({
+      redirectUri,
+      scopes: ['profile', 'rooms'],
+    });
+    const params = new URL(
+      authReq.url.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        scope: 'profile rooms',
+        state: authReq.state,
+        code_challenge: params.get('code_challenge'),
+        code_challenge_method: 'S256',
+      }),
+    });
+    const { code } = (await approveResp.json()) as { code: string };
+    await bobSdk.exchangeAuthCode({
+      code,
+      redirectUri,
+      codeVerifier: authReq.codeVerifier,
+    });
+
+    const created = await alice.sdk.createRoom({
+      name: 'Reliable Delivery Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bobSdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId];
+    await Promise.all([
+      aliceRoom.waitForMesh(ids),
+      bobRoom.waitForMesh(ids),
+    ]);
+
+    const receivedOnAlice: unknown[] = [];
+    const gotMessage = new Promise<void>((resolve) => {
+      aliceRoom.mesh.onMessage((_from, channel, data) => {
+        if (
+          channel === 'ordered' &&
+          data &&
+          typeof data === 'object' &&
+          'criticalMove' in data
+        ) {
+          receivedOnAlice.push(data);
+          resolve();
+        }
+      });
+    });
+
+    // Trigger a send() failure on Bob's ordered channel -> PeerMesh must NOT drop
+    // the message, must trigger recovery, and must deliver it once reconnected!
+    failNextOrderedSend = true;
+    bobRoom.mesh.sendTo(aliceRoom.clientId, 'ordered', { criticalMove: 77 });
+    await gotMessage;
+
+    expect(receivedOnAlice).toEqual([{ criticalMove: 77 }]);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
     await server.close();
   });
 });

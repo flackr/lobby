@@ -572,10 +572,44 @@ export class PeerMesh {
     const dc = record.channels[channel];
     if (dc && dc.readyState === 'open') {
       const serialized = JSON.stringify(data);
-      dc.send(serialized);
-      if (!isStatsTelemetryData(data)) {
-        this.#p2pSentMessages += 1;
-        this.#p2pSentBytes += this.#encoder.encode(serialized).byteLength;
+      try {
+        dc.send(serialized);
+        if (!isStatsTelemetryData(data)) {
+          this.#p2pSentMessages += 1;
+          this.#p2pSentBytes += this.#encoder.encode(serialized).byteLength;
+        }
+        return;
+      } catch (err) {
+        this.#logger.warn('data channel send failed', {
+          peerId: record.entry.clientId,
+          channel,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (channel === 'transient') {
+      return;
+    }
+    // Never silently drop non-transient (ordered / eventual) messages:
+    // queue them and trigger recovery if the data channel is broken/closing.
+    record.outboundQueue.push({ channel, data });
+    if (
+      !this.#closed &&
+      record.everReady &&
+      (!dc || dc.readyState !== 'connecting')
+    ) {
+      const peerId = record.entry.clientId;
+      record.ready = false;
+      record.closed = true;
+      this.#saveOutboundQueue(peerId, record.outboundQueue);
+      this.#peers.delete(peerId);
+      try {
+        record.pc.close();
+      } catch {
+        // Ignore close errors on broken peer connection.
+      }
+      for (const listener of this.#peerDisconnectedListeners) {
+        listener(peerId);
       }
     }
   }
