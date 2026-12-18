@@ -5,6 +5,12 @@
 This repository contains the code for a robust and flexible lobby system designed to facilitate multiplayer games.
 It provides the foundation for features like user management, room creation, user joining, and handling real-time game events with persistence and different consistency levels.
 
+## Projects Using Lobby
+
+  * **[Voice](https://voice.serializer.ca/)** ([source](https://github.com/flackr/voice)) — Installable peer-to-peer voice, video, screen share, and text chat PWA with friends and room invites.
+  * **[Wormy](https://flackr.github.io/wormy/)** ([source](https://github.com/flackr/wormy)) — Multiplayer snake game using Lobby rooms, automatic broadcaster-hosted simulation, and synchronized room time.
+  * **[P2P Chat Example](examples/chat/index.html)** — Runnable reference app included in this repository demonstrating auth, shared state, and spatial voice chat.
+
 ## Key Features
 
   * **User Management:**
