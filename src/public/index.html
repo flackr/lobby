@@ -14,28 +14,59 @@
     <div id="app-container">
 
       <!-- ==============================
-        LOGIN SCREEN
+        LOGIN & GUEST SCREEN
         ============================== -->
       <section id="login-screen" class="screen">
-        <div class="card auth-form">
-          <h2 class="text-3xl font-extrabold text-white text-center">Welcome Back</h2>
-          <form class="space-y-4">
-            <div>
-              <label for="login-username">Username</label>
-              <input type="text" autocomplete="username" name="username" id="login-username" placeholder="user" required>
+        <div class="auth-choice-layout">
+          <div id="login-app-context" class="auth-context-banner hidden">
+            <h1 id="login-app-heading">Sign in to continue</h1>
+            <p id="login-app-subtitle"></p>
+          </div>
+
+          <div class="auth-choice-grid">
+            <div class="card auth-form guest-card">
+              <h2 class="text-3xl font-extrabold text-white text-center">Play as Guest</h2>
+              <p id="guest-card-subtitle" class="text-center text-sm text-gray-400 auth-card-desc">
+                Jump right in — no account required.
+              </p>
+              <form id="guest-form" class="space-y-4">
+                <div>
+                  <label for="guest-alias">Display name (optional)</label>
+                  <input type="text" id="guest-alias" name="alias" autocomplete="given-name" placeholder="Guest">
+                </div>
+                <button type="submit" class="btn btn-primary" id="guest-submit-btn">
+                  <span class="btn-text">Continue as Guest</span>
+                  <div class="loader"></div>
+                </button>
+              </form>
+              <p id="guest-scope-note" class="text-center text-xs text-gray-400 guest-scope-note hidden"></p>
+              <p id="guest-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
             </div>
-            <div>
-              <label for="login-password">Password</label>
-              <input type="password" id="login-password" name="password" autocomplete="current-password" placeholder="********" required>
+
+            <div class="card auth-form">
+              <h2 class="text-3xl font-extrabold text-white text-center">Sign In</h2>
+              <p class="text-center text-sm text-gray-400 auth-card-desc">
+                Use your Lobby account to keep your profile and friends.
+              </p>
+              <form id="login-form" class="space-y-4">
+                <div>
+                  <label for="login-username">Username</label>
+                  <input type="text" autocomplete="username" name="username" id="login-username" placeholder="user" required>
+                </div>
+                <div>
+                  <label for="login-password">Password</label>
+                  <input type="password" id="login-password" name="password" autocomplete="current-password" placeholder="********" required>
+                </div>
+                <button type="submit" class="btn btn-primary">
+                  Sign In
+                </button>
+              </form>
+              <p class="text-center text-sm text-gray-400" style="margin-top: 1.5rem;">
+                Don't have an account? <a href="#register" class="font-medium">Sign Up</a>
+              </p>
+              <p id="login-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
             </div>
-            <button type="submit" class="btn btn-primary">
-              Sign In
-            </button>
-          </form>
-          <p class="text-center text-sm text-gray-400" style="margin-top: 1.5rem;">
-            Don't have an account? <a href="#register" class="font-medium">Sign Up</a> or <a href="#guest" class="font-medium">Continue as Guest</a>
-          </p>
-          <p id="login-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
+          </div>
         </div>
       </section>
 
@@ -75,29 +106,6 @@
             Already have an account? <a href="#login" class="font-medium">Sign In</a>
           </p>
           <p id="register-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
-        </div>
-      </section>
-
-      <!-- ==============================
-        GUEST SCREEN
-        ============================== -->
-      <section id="guest-screen" class="screen hidden">
-        <div class="card auth-form">
-          <h2 class="text-3xl font-extrabold text-white text-center">Guest sign in</h2>
-          <form id="guest-form" class="space-y-4">
-            <div>
-              <label for="guest-alias">Alias</label>
-              <input type="text" id="guest-alias" name="alias" autocomplete="given-name" placeholder="Jane" required>
-            </div>
-            <button type="submit" class="btn btn-primary" id="guest-submit-btn">
-              <span class="btn-text">Confirm alias</span>
-              <div class="loader"></div>
-            </button>
-          </form>
-          <p class="text-center text-sm text-gray-400" style="margin-top: 1.5rem;">
-            Already have an account? <a href="#login" class="font-medium">Sign In</a>
-          </p>
-          <p id="guest-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
         </div>
       </section>
 
@@ -214,46 +222,37 @@
       </section>
 
       <!-- ==============================
-        OAUTH AUTHORIZATION SCREEN
+        CONTINUE / AUTHORIZATION SCREEN
         ============================== -->
       <section id="authorize-screen" class="screen hidden">
-        <div class="card" style="max-width: 576px; text-align: center;">
+        <div class="card continue-card" style="max-width: 480px; text-align: center;">
           <div style="display: flex; flex-direction: column; align-items: center;">
             <div class="auth-logo">
-              <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="#2c3e50" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="feather feather-zap"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+              <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
             </div>
-            <h2 id="authorize-app-title" class="text-3xl font-bold text-white" style="font-size: 1.875rem; font-weight: 700; color: var(--text-white);">Authorize "Test App or Game"</h2>
-            <p id="authorize-app-subtitle" class="text-gray-400" style="color: #9ca3af; margin-top: 0.5rem;">Test App or Game is requesting access to your account.</p>
+            <h2 id="authorize-app-title" class="continue-title">Continue</h2>
+            <p id="authorize-app-subtitle" class="continue-subtitle">Sign in to continue.</p>
           </div>
 
-          <div class="permissions-box" style="margin-top: 1.5rem;">
-            <h3>Permissions Requested:</h3>
-            <ul id="authorize-scopes-list">
-              <li>
-                <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 permission-granted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-                Read your basic profile (name)
-              </li>
-              <li>
-                <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 permission-granted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
-                Create or join associated rooms
-              </li>
-              <li>
-                <svg xmlns="http://www.w3.org/2000/svg" class="w-5 h-5 permission-warning" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 12.5a.5.5 0 0 1 .5-.5h4a.5.5 0 0 1 0 1h-4a.5.5 0 0 1-.5-.5z"/><rect x="1" y="5" width="22" height="14" rx="5" ry="5"/><path d="M8 10h.01"/><path d="M16 10h.01"/></svg>
-                View your friends list (Read-only)
-              </li>
-            </ul>
+          <div class="continue-note">
+            <p id="authorize-note-heading" class="continue-note-heading">This site will be able to:</p>
+            <ul id="authorize-scopes-list"></ul>
           </div>
 
           <p id="authorize-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
 
           <div class="auth-actions">
             <button id="authorize-button" class="btn btn-primary">
-              Authorize Access
+              Continue
             </button>
             <button id="deny-button" class="btn btn-secondary">
               Cancel
             </button>
           </div>
+
+          <p class="text-center text-sm text-gray-400" style="margin-top: 1.25rem; margin-bottom: 0;">
+            <a href="#login" id="switch-account-link">Use a different account</a>
+          </p>
         </div>
       </section>
 

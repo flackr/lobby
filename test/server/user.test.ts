@@ -391,7 +391,7 @@ describe('user management', () => {
     await server.close();
   });
 
-  test('Registers a guest user', async () => {
+  test('Registers a guest user (including default Guest alias with safeNames enabled)', async () => {
     await lobbyDb.initialized;
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world);
@@ -401,6 +401,7 @@ describe('user management', () => {
     const result = await tryCreate(client1, address, {
       username: null,
       password: null,
+      alias: 'Guest',
     });
     expect(result.status).toBe(200);
     await server.close();

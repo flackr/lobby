@@ -12,11 +12,27 @@ interface PendingAuthRequest {
 }
 
 const SCOPE_DESCRIPTIONS: Record<string, string> = {
-  profile: 'Read your basic profile (alias, username, public key)',
-  rooms: 'Create and join associated game rooms',
-  'rooms:read': 'View associated game rooms',
-  'friends:read': 'View your friends list (Read-only)',
+  profile: 'See your display name and profile',
+  rooms: 'Create and join game rooms for this site',
+  'rooms:read': 'View game rooms for this site',
+  'friends:read': 'See your friends list',
 };
+
+function formatAppLabel(request: PendingAuthRequest): string {
+  const raw = request.baseUrl || request.redirectUri;
+  try {
+    const parsed = new URL(raw);
+    const path =
+      parsed.pathname === '/'
+        ? ''
+        : parsed.pathname.endsWith('/')
+          ? parsed.pathname.slice(0, -1)
+          : parsed.pathname;
+    return `${parsed.host}${path}`;
+  } catch {
+    return raw;
+  }
+}
 
 let pendingAuthRequest: PendingAuthRequest | null = null;
 let pendingVerificationEmail: string | null = null;
@@ -57,8 +73,7 @@ export function showView(viewName: string) {
     if (
       viewName === 'login-screen' ||
       viewName === 'register-screen' ||
-      viewName === 'authorize-screen' ||
-      viewName === 'guest-screen'
+      viewName === 'authorize-screen'
     ) {
       document.body.style.alignItems = 'center';
     } else {
@@ -218,6 +233,74 @@ function renderSessions(sessions: Session[]) {
   }
 }
 
+async function approvePendingAuthRequest(
+  messageEl: HTMLElement | null
+): Promise<boolean> {
+  if (!pendingAuthRequest) {
+    window.location.hash = '#profile';
+    return true;
+  }
+  const req = pendingAuthRequest;
+  const response = await fetch('/api/auth/authorize', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      redirect_uri: req.redirectUri,
+      base_url: req.baseUrl,
+      scope: req.scope,
+      state: req.state,
+      code_challenge: req.codeChallenge,
+      code_challenge_method: req.codeChallengeMethod,
+    }),
+  });
+  if (!response.ok) {
+    if (messageEl) {
+      const errMsg = await readErrorMessage(response, 'Could not continue.');
+      messageEl.classList.add('error');
+      messageEl.textContent = errMsg;
+    }
+    return false;
+  }
+  const data = (await response.json()) as {
+    code: string;
+    state?: string | null;
+  };
+  const params: Record<string, string> = { code: data.code };
+  if (data.state) {
+    params.state = data.state;
+  }
+  pendingAuthRequest = null;
+  deliverAuthResult(req, params);
+  return true;
+}
+
+function renderLoginScreen() {
+  const banner = document.getElementById('login-app-context');
+  const heading = document.getElementById('login-app-heading');
+  const subtitle = document.getElementById('login-app-subtitle');
+  const guestScopeNote = document.getElementById('guest-scope-note');
+
+  if (pendingAuthRequest) {
+    const appLabel = formatAppLabel(pendingAuthRequest);
+    if (banner) banner.classList.remove('hidden');
+    if (heading) heading.textContent = `Continue to ${appLabel}`;
+    if (subtitle) {
+      subtitle.textContent =
+        'Play right away as a guest, or sign in with your Lobby account.';
+    }
+    if (guestScopeNote) {
+      guestScopeNote.classList.remove('hidden');
+      guestScopeNote.textContent = `Continuing lets ${appLabel} see your display name and connect you to its game rooms.`;
+    }
+  } else {
+    if (banner) banner.classList.add('hidden');
+    if (guestScopeNote) {
+      guestScopeNote.classList.add('hidden');
+      guestScopeNote.textContent = '';
+    }
+  }
+}
+
 async function renderAuthorizeScreen() {
   const parsed = parseAuthParams();
   if (parsed) {
@@ -230,6 +313,7 @@ async function renderAuthorizeScreen() {
   }
   const titleEl = document.getElementById('authorize-app-title');
   const subtitleEl = document.getElementById('authorize-app-subtitle');
+  const noteHeadingEl = document.getElementById('authorize-note-heading');
   const scopesEl = document.getElementById('authorize-scopes-list');
   const messageEl = document.getElementById('authorize-message');
   if (messageEl) {
@@ -237,25 +321,17 @@ async function renderAuthorizeScreen() {
     messageEl.classList.remove('error');
   }
 
+  if (titleEl) {
+    titleEl.textContent = `Continue as ${userInfo.user.alias}`;
+  }
+
   if (pendingAuthRequest) {
-    let appLabel = pendingAuthRequest.baseUrl || pendingAuthRequest.redirectUri;
-    try {
-      const parsed = new URL(appLabel);
-      const path =
-        parsed.pathname === '/'
-          ? ''
-          : parsed.pathname.endsWith('/')
-            ? parsed.pathname.slice(0, -1)
-            : parsed.pathname;
-      appLabel = `${parsed.origin}${path}`;
-    } catch {
-      // Keep raw string if invalid; server will reject on submit.
-    }
-    if (titleEl) {
-      titleEl.textContent = `Authorize ${appLabel}`;
-    }
+    const appLabel = formatAppLabel(pendingAuthRequest);
     if (subtitleEl) {
-      subtitleEl.textContent = `${appLabel} is requesting access to your Lobby account (${userInfo.user.alias}).`;
+      subtitleEl.textContent = `Continue to ${appLabel} with your Lobby profile.`;
+    }
+    if (noteHeadingEl) {
+      noteHeadingEl.textContent = `${appLabel} will be able to:`;
     }
     if (scopesEl) {
       scopesEl.innerHTML = '';
@@ -316,11 +392,14 @@ function hashChangeHandler() {
       void renderAuthorizeScreen();
       break;
     case 'guest':
-      showView('guest-screen');
+      showView('login-screen');
+      renderLoginScreen();
+      (document.getElementById('guest-alias') as HTMLInputElement | null)?.focus();
       break;
     case 'login':
     default:
       showView('login-screen');
+      renderLoginScreen();
       break;
   }
 }
@@ -335,7 +414,7 @@ function initializeUI() {
   window.addEventListener('hashchange', hashChangeHandler);
 
   const loginForm = document.querySelector(
-    '#login-screen form'
+    '#login-form'
   ) as HTMLFormElement;
   loginForm.addEventListener('submit', async (event) => {
     event.preventDefault();
@@ -398,25 +477,44 @@ function initializeUI() {
     guestForm.addEventListener('submit', async (event) => {
       event.preventDefault();
       const messageElement = document.getElementById('guest-message');
+      const submitBtn = document.getElementById(
+        'guest-submit-btn'
+      ) as HTMLButtonElement | null;
       if (messageElement) {
         messageElement.textContent = '';
         messageElement.classList.remove('error');
       }
-      const keyPair = await generateUserKeyPair();
-      const formData = new FormData(guestForm);
-      formData.set('algorithm', keyPair.algorithm);
-      formData.set('publicKeyJwk', JSON.stringify(keyPair.publicKeyJwk));
-      formData.set('privateKeyJwk', JSON.stringify(keyPair.privateKeyJwk));
-      const response = await fetch('/api/register', {
-        method: 'POST',
-        body: formData,
-      });
-      if (response.ok) {
-        navigateAfterAuth();
-      } else if (messageElement) {
-        const errMsg = await readErrorMessage(response);
-        messageElement.classList.add('error');
-        messageElement.textContent = `Guest sign-in failed: ${errMsg}`;
+      if (submitBtn) submitBtn.disabled = true;
+      guestForm.classList.add('loading');
+      try {
+        const keyPair = await generateUserKeyPair();
+        const formData = new FormData(guestForm);
+        const rawAlias = String(formData.get('alias') || '').trim();
+        formData.set('alias', rawAlias || 'Guest');
+        formData.set('algorithm', keyPair.algorithm);
+        formData.set('publicKeyJwk', JSON.stringify(keyPair.publicKeyJwk));
+        formData.set('privateKeyJwk', JSON.stringify(keyPair.privateKeyJwk));
+        const response = await fetch('/api/register', {
+          method: 'POST',
+          body: formData,
+        });
+        if (!response.ok) {
+          if (messageElement) {
+            const errMsg = await readErrorMessage(response);
+            messageElement.classList.add('error');
+            messageElement.textContent = `Guest sign-in failed: ${errMsg}`;
+          }
+          return;
+        }
+        // No subsequent confirmation screen for guests — go straight back to the game!
+        if (pendingAuthRequest) {
+          await approvePendingAuthRequest(messageElement);
+        } else {
+          window.location.hash = '#profile';
+        }
+      } finally {
+        guestForm.classList.remove('loading');
+        if (submitBtn) submitBtn.disabled = false;
       }
     });
   }
@@ -447,44 +545,14 @@ function initializeUI() {
     ?.addEventListener('click', async (event) => {
       event.preventDefault();
       const messageEl = document.getElementById('authorize-message');
-      if (!pendingAuthRequest) {
-        window.location.hash = '#profile';
-        return;
-      }
-      const req = pendingAuthRequest;
-      const response = await fetch('/api/auth/authorize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          redirect_uri: req.redirectUri,
-          base_url: req.baseUrl,
-          scope: req.scope,
-          state: req.state,
-          code_challenge: req.codeChallenge,
-          code_challenge_method: req.codeChallengeMethod,
-        }),
-      });
-      if (!response.ok) {
-        if (messageEl) {
-          const errMsg = await readErrorMessage(
-            response,
-            'Authorization failed.'
-          );
-          messageEl.classList.add('error');
-          messageEl.textContent = errMsg;
-        }
-        return;
-      }
-      const data = (await response.json()) as {
-        code: string;
-        state?: string | null;
-      };
-      const params: Record<string, string> = { code: data.code };
-      if (data.state) {
-        params.state = data.state;
-      }
-      pendingAuthRequest = null;
-      deliverAuthResult(req, params);
+      await approvePendingAuthRequest(messageEl);
+    });
+  document
+    .querySelector('#switch-account-link')
+    ?.addEventListener('click', async (event) => {
+      event.preventDefault();
+      await fetch('/api/logout', { method: 'POST' });
+      window.location.hash = '#login';
     });
   document.querySelector('#deny-button')?.addEventListener('click', (event) => {
     event.preventDefault();

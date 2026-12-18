@@ -398,8 +398,8 @@ export class AuthenticationHandler {
       };
     }
 
-    // Check for safe name if enabled.
-    if (this.#config.safeNames) {
+    // Check for safe name if enabled (always allow default "Guest" alias).
+    if (this.#config.safeNames && alias.toLowerCase() !== 'guest') {
       const safeNameCheck = await this.#config.db.query(
         `SELECT 1 FROM safe_names WHERE name = $1;`,
         [alias.toLowerCase()]
