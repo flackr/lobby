@@ -141,6 +141,9 @@ export function hasScope(session: Session, required: AuthScope): boolean {
   if (required === 'rooms:read' && scopes.includes('rooms')) {
     return true;
   }
+  if (required === 'friends:read' && scopes.includes('friends')) {
+    return true;
+  }
   return false;
 }
 

@@ -48,6 +48,7 @@ import {
 import type {
   AuthScope,
   AuthTokenResponse,
+  FriendEntry,
   PersistenceMode,
   RoomSummary,
   RoomVisibility,
@@ -116,6 +117,7 @@ export type {
   SharedStateRoot,
   SerializedSharedState,
   AuthTokenResponse,
+  FriendEntry,
   LiveStatsSnapshot,
   RoomSummary,
   RoomVisibility,
@@ -2875,6 +2877,71 @@ export class LobbyClient {
     return { session: this.#session, privateKey: this.#privateKey };
   }
 
+  async listFriends(): Promise<FriendEntry[]> {
+    const { session } = this.#requireAuth();
+    const response = await this.#fetch(`${this.#serverUrl}/api/friends`, {
+      headers: { Authorization: `Bearer ${session.token}` },
+    });
+    if (!response.ok) {
+      const err = (await response.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new Error(
+        err.message || `Failed to list friends (${response.status})`
+      );
+    }
+    const body = (await response.json()) as { friends: FriendEntry[] };
+    return body.friends;
+  }
+
+  async addFriend(input: {
+    username?: string;
+    userId?: number;
+  }): Promise<FriendEntry> {
+    const { session } = this.#requireAuth();
+    const response = await this.#fetch(`${this.#serverUrl}/api/friends`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${session.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(input),
+    });
+    if (!response.ok) {
+      const err = (await response.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new Error(
+        err.message || `Failed to add friend (${response.status})`
+      );
+    }
+    const body = (await response.json()) as { friend: FriendEntry };
+    return body.friend;
+  }
+
+  async removeFriend(userId: number): Promise<boolean> {
+    const { session } = this.#requireAuth();
+    const response = await this.#fetch(
+      `${this.#serverUrl}/api/friends/${encodeURIComponent(String(userId))}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${session.token}` },
+      }
+    );
+    if (response.status === 404) {
+      return false;
+    }
+    if (!response.ok) {
+      const err = (await response.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new Error(
+        err.message || `Failed to remove friend (${response.status})`
+      );
+    }
+    return true;
+  }
+
   async listRooms(): Promise<RoomSummary[]> {
     const { session } = this.#requireAuth();
     const response = await this.#fetch(`${this.#serverUrl}/api/rooms`, {
@@ -2909,6 +2976,27 @@ export class LobbyClient {
         message?: string;
       };
       throw new Error(err.message || `Failed to create room (${response.status})`);
+    }
+    const body = (await response.json()) as { room: RoomSummary };
+    return body.room;
+  }
+
+  async closeRoom(roomId: number): Promise<RoomSummary> {
+    const { session } = this.#requireAuth();
+    const response = await this.#fetch(
+      `${this.#serverUrl}/api/rooms/${encodeURIComponent(String(roomId))}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${session.token}` },
+      }
+    );
+    if (!response.ok) {
+      const err = (await response.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new Error(
+        err.message || `Failed to close room (${response.status})`
+      );
     }
     const body = (await response.json()) as { room: RoomSummary };
     return body.room;

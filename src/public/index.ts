@@ -15,6 +15,7 @@ const SCOPE_DESCRIPTIONS: Record<string, string> = {
   profile: 'See your display name and profile',
   rooms: 'Create and join game rooms for this site',
   'rooms:read': 'View game rooms for this site',
+  friends: 'View and manage your friends list',
   'friends:read': 'See your friends list',
 };
 

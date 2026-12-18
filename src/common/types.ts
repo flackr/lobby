@@ -1,6 +1,11 @@
 export type KeyAlgorithm = 'ECDSA-P256';
 
-export type AuthScope = 'profile' | 'rooms' | 'rooms:read' | 'friends:read';
+export type AuthScope =
+  | 'profile'
+  | 'rooms'
+  | 'rooms:read'
+  | 'friends'
+  | 'friends:read';
 
 export type ApprovalLevel = 'denied' | 'p2p_only' | 'persisted';
 export type PersistenceMode = 'p2p_only' | 'persisted';
@@ -11,6 +16,7 @@ export const VALID_AUTH_SCOPES: readonly AuthScope[] = [
   'profile',
   'rooms',
   'rooms:read',
+  'friends',
   'friends:read',
 ];
 

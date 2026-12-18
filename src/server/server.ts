@@ -711,11 +711,11 @@ export class Server {
         res.end(JSON.stringify({ friends }));
         return;
       } else if (req.url == '/api/friends' && req.method == 'POST') {
-        if (!isFirstPartySession(session)) {
+        if (!hasScope(session, 'friends')) {
           res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
-              message: 'Forbidden: First-party session required',
+              message: 'Forbidden: Missing friends scope',
             })
           );
           return;
@@ -877,14 +877,14 @@ export class Server {
       } else if (req.method == 'DELETE') {
         const friendMatch = req.url.match(/^\/api\/friends\/(\d+)$/);
         if (friendMatch) {
-          if (!isFirstPartySession(session)) {
+          if (!hasScope(session, 'friends')) {
             res.writeHead(403, {
               ...headers,
               'Content-Type': 'application/json',
             });
             res.end(
               JSON.stringify({
-                message: 'Forbidden: First-party session required',
+                message: 'Forbidden: Missing friends scope',
               })
             );
             return;

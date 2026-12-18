@@ -440,6 +440,42 @@ describe('friends, base_url approval policies & room management', () => {
     );
     expect(resp.status).toBe(200);
 
+    // Delegated token with `friends` scope CAN list, add, and remove friends.
+    const aliceFriendsWriteToken = await authorizeGame(
+      aliceUi,
+      aliceGame,
+      address,
+      gameBase,
+      'profile rooms friends'
+    );
+    resp = await aliceGame.fetch(`${address}/api/friends`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${aliceFriendsWriteToken.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ username: 'friends-cathy' }),
+    });
+    expect(resp.status).toBe(200);
+    const addedFriend = ((await resp.json()) as { friend: FriendEntry }).friend;
+    expect(addedFriend.username).toBe('friends-cathy');
+
+    resp = await aliceGame.fetch(`${address}/api/friends`, {
+      headers: { Authorization: `Bearer ${aliceFriendsWriteToken.token}` },
+    });
+    expect(resp.status).toBe(200);
+    const listed = ((await resp.json()) as { friends: FriendEntry[] }).friends;
+    expect(listed.some((f) => f.username === 'friends-cathy')).toBe(true);
+
+    resp = await aliceGame.fetch(
+      `${address}/api/friends/${addedFriend.user_id}`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${aliceFriendsWriteToken.token}` },
+      }
+    );
+    expect(resp.status).toBe(200);
+
     await server.close();
   });
 
