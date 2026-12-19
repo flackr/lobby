@@ -96,6 +96,10 @@ async function createPlayer(
     maxReconnectAttempts?: number;
     maxUnpersistedEvents?: number;
     snapshotEventThreshold?: number;
+    broadcasterConnectWatchdogMs?: number;
+    backgroundHandoffDelayMs?: number;
+    isDocumentHidden?: () => boolean;
+    onVisibilityChange?: (callback: () => void) => () => void;
     clock?: MockClock;
     wrapWebSocket?: (
       BaseWs: new (
@@ -142,6 +146,10 @@ async function createPlayer(
     maxReconnectAttempts: options.maxReconnectAttempts ?? 5,
     maxUnpersistedEvents: options.maxUnpersistedEvents,
     snapshotEventThreshold: options.snapshotEventThreshold,
+    broadcasterConnectWatchdogMs: options.broadcasterConnectWatchdogMs,
+    backgroundHandoffDelayMs: options.backgroundHandoffDelayMs,
+    isDocumentHidden: options.isDocumentHidden,
+    onVisibilityChange: options.onVisibilityChange,
     getUserMedia: async () => createMockAudioStream(`mic-${username}`),
     createAudioContext: () => new SimpleAudioContext(),
   });
@@ -2426,5 +2434,530 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
 
     await Promise.all([bobRoomA.leave(), bobRoomB.leave()]);
     await server2.close();
+  });
+
+  test('watchdog detects frozen/zombie broadcaster, server health.ping evicts it, and waiting peer becomes broadcaster', async () => {
+    const world = new MockEnvironment(clock);
+    const serverClock = new MockClock({ autoAdvance: false });
+    const bobTimerClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      appLivenessProbeTimeoutMs: 1_500,
+      clock: serverClock.api(),
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://zombie-evict.example';
+
+    let aliceFrozen = false;
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'zombie-alice',
+      'alice',
+      {
+        latency: 10,
+        wrapWebSocket: (BaseWs) =>
+          class FreezableWs extends BaseWs {
+            override send(data: string | Buffer): void {
+              if (aliceFrozen) {
+                // Simulate a frozen browser tab: TCP/WS stays open, but JS never sends replies.
+                return;
+              }
+              super.send(data);
+            }
+          },
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'zombie-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: bobTimerClock,
+        broadcasterConnectWatchdogMs: 2_000,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Zombie Broadcaster Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    expect(aliceRoom.isBroadcaster).toBe(true);
+
+    // Freeze Alice's JS tab (WS remains open on the server, simulating Chrome Tab Freeze).
+    aliceFrozen = true;
+
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const bobState = bobRoom.defineState(roomDefaults);
+    expect(bobRoom.isBroadcaster).toBe(false);
+    expect(bobRoom.broadcasterClientId).toBe(aliceRoom.clientId);
+
+    let bobUnblocked = false;
+    const bobReadyPromise = Promise.all([
+      bobRoom.waitForBroadcaster(),
+      bobState.ready,
+    ]).then(() => {
+      bobUnblocked = true;
+    });
+
+    await clock.advanceUntilIdle();
+    expect(bobUnblocked).toBe(false);
+
+    // At 2,000ms Bob's watchdog fires, retries offer, and notifies server (`broadcaster.unresponsive`).
+    await bobTimerClock.advanceBy(2_000);
+    await clock.advanceUntilIdle();
+
+    // Server sent `health.ping` to frozen Alice; at 1,499ms she hasn't timed out yet.
+    await serverClock.advanceBy(1_499);
+    await clock.advanceUntilIdle();
+    expect(bobUnblocked).toBe(false);
+
+    // At 1,500ms the liveness probe expires -> server evicts frozen Alice and promotes Bob!
+    await serverClock.advanceBy(1);
+    await bobReadyPromise;
+    await clock.advanceUntilIdle();
+
+    expect(bobUnblocked).toBe(true);
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(bobRoom.epoch).toBe(2);
+    await bobState.ordered.log.push('bob-took-over');
+    expect(bobState.log.get()).toEqual(['bob-took-over']);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('server idle zombie sweep evicts frozen tab while keeping responsive peers connected', async () => {
+    const world = new MockEnvironment(clock);
+    const serverClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      appLivenessIdleMs: 9_000,
+      appLivenessProbeTimeoutMs: 2_000,
+      clock: serverClock.api(),
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://zombie-sweep.example';
+
+    let aliceFrozen = false;
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'sweep-alice',
+      'alice',
+      {
+        latency: 10,
+        wrapWebSocket: (BaseWs) =>
+          class FreezableWs extends BaseWs {
+            override send(data: string | Buffer): void {
+              if (aliceFrozen) return;
+              super.send(data);
+            }
+          },
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'sweep-bob',
+      'bob',
+      { latency: 10 }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Idle Sweep Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    const bobPromoted = new Promise<void>((resolve) => {
+      bobRoom.onBroadcasterChange((id) => {
+        if (id === bobRoom.clientId) resolve();
+      });
+    });
+
+    // Freeze Alice; Bob remains alive and responsive to health.ping.
+    aliceFrozen = true;
+
+    // Advance 9s so the idle sweep probes both silent clients.
+    await serverClock.advanceBy(9_000);
+    await clock.advanceUntilIdle();
+
+    // Advance 2s so frozen Alice's probe times out while Bob (who replied health.pong) stays!
+    await serverClock.advanceBy(2_000);
+    await bobPromoted;
+    await clock.advanceUntilIdle();
+
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(bobRoom.isServerWsConnected).toBe(true);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('watchdog falls back to WS relay when broadcaster JS is alive but WebRTC handshake is stalled', async () => {
+    const world = new MockEnvironment(clock);
+    const serverClock = new MockClock({ autoAdvance: false });
+    const bobTimerClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      appLivenessProbeTimeoutMs: 1_000,
+      clock: serverClock.api(),
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://stalled-relay.example';
+
+    // Alice's JS is alive (answers health.ping!) but her WebRTC signaling never replies.
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'stall-alice',
+      'alice',
+      {
+        latency: 10,
+        wrapWebSocket: (BaseWs) =>
+          class NoWebRtcSignalingWs extends BaseWs {
+            override send(data: string | Buffer): void {
+              if (typeof data === 'string') {
+                const msg = JSON.parse(data) as { type?: string };
+                if (
+                  msg.type === 'signal.offer' ||
+                  msg.type === 'signal.answer' ||
+                  msg.type === 'signal.ice'
+                ) {
+                  return;
+                }
+              }
+              super.send(data);
+            }
+          },
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'stall-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: bobTimerClock,
+        broadcasterConnectWatchdogMs: 1_000,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Stalled Relay Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    await aliceState.ready;
+    await aliceState.ordered.log.push('from-alive-broadcaster');
+
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const bobState = bobRoom.defineState(roomDefaults);
+    const bobReady = Promise.all([
+      bobRoom.waitForBroadcaster(),
+      bobState.ready,
+    ]);
+
+    // Phase 1 at 1,000ms: retries offer + reports unresponsive -> server probes Alice -> Alice responds health.pong!
+    await bobTimerClock.advanceBy(1_000);
+    await clock.advanceUntilIdle();
+    await serverClock.advanceBy(1_000);
+    await clock.advanceUntilIdle();
+    expect(aliceRoom.isBroadcaster).toBe(true);
+
+    // Phase 2 at 2,000ms: watchdog falls back to WS relay -> Bob connects and receives live state!
+    await bobTimerClock.advanceBy(1_000);
+    await bobReady;
+    await clock.advanceUntilIdle();
+
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    expect(bobRoom.broadcasterClientId).toBe(aliceRoom.clientId);
+    expect(bobRoom.mesh.isPeerRelayed(aliceRoom.clientId)).toBe(true);
+    expect(bobState.log.get()).toEqual(['from-alive-broadcaster']);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('broadcaster proactively hands off leadership to a foreground peer when tab is hidden', async () => {
+    const world = new MockEnvironment(clock);
+    const visTimerClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      broadcasterSwitchCooldownMs: 60_000,
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://bg-handoff.example';
+
+    let aliceHidden = false;
+    const aliceVisListeners = new Set<() => void>();
+    const setAliceHidden = (hidden: boolean) => {
+      aliceHidden = hidden;
+      for (const cb of aliceVisListeners) cb();
+    };
+
+    let bobHidden = false;
+    const bobVisListeners = new Set<() => void>();
+    const setBobHidden = (hidden: boolean) => {
+      bobHidden = hidden;
+      for (const cb of bobVisListeners) cb();
+    };
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'bghand-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: visTimerClock,
+        backgroundHandoffDelayMs: 3_000,
+        isDocumentHidden: () => aliceHidden,
+        onVisibilityChange: (cb) => {
+          aliceVisListeners.add(cb);
+          return () => aliceVisListeners.delete(cb);
+        },
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'bghand-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: visTimerClock,
+        backgroundHandoffDelayMs: 3_000,
+        isDocumentHidden: () => bobHidden,
+        onVisibilityChange: (cb) => {
+          bobVisListeners.add(cb);
+          return () => bobVisListeners.delete(cb);
+        },
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Background Handoff Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+    expect(aliceRoom.isBroadcaster).toBe(true);
+
+    // Brief tab switch (< 3s) cancels handoff cleanly when Alice returns to foreground.
+    setAliceHidden(true);
+    await visTimerClock.advanceBy(2_000);
+    setAliceHidden(false);
+    await visTimerClock.advanceBy(5_000);
+    await clock.advanceUntilIdle();
+    expect(aliceRoom.isBroadcaster).toBe(true);
+
+    // If Bob is ALSO hidden, Alice does not bounce leadership to another hidden peer.
+    setBobHidden(true);
+    await clock.advanceUntilIdle();
+    setAliceHidden(true);
+    await visTimerClock.advanceBy(3_000);
+    await clock.advanceUntilIdle();
+    expect(aliceRoom.isBroadcaster).toBe(true);
+
+    // When Bob is in the foreground and Alice stays hidden for 3s, Alice hands off to Bob
+    // immediately (bypassing the 60s connectivity switch cooldown)!
+    setAliceHidden(false);
+    setBobHidden(false);
+    await clock.advanceUntilIdle();
+
+    const bobPromoted = new Promise<void>((resolve) => {
+      bobRoom.onBroadcasterChange((id) => {
+        if (id === bobRoom.clientId) resolve();
+      });
+    });
+
+    setAliceHidden(true);
+    await visTimerClock.advanceBy(2_999);
+    await clock.advanceUntilIdle();
+    expect(aliceRoom.isBroadcaster).toBe(true);
+
+    await visTimerClock.advanceBy(1);
+    await bobPromoted;
+    await clock.advanceUntilIdle();
+
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(aliceRoom.isBroadcaster).toBe(false);
+    expect(bobRoom.epoch).toBe(2);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('watchdog does not interrupt active WebRTC negotiation once SDP answer is received', async () => {
+    const world = new MockEnvironment(clock);
+    const bobTimerClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://negotiating-wait.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'negwait-alice',
+      'alice',
+      { latency: 10 }
+    );
+
+    // Give Bob a WebRTC PC whose ICE completes slowly (only when triggered manually),
+    // while SDP offer/answer exchange completes normally right away.
+    const uiBob = world.createClient({ latency: 10 });
+    const netBob = world.createClient({ latency: 10 });
+    const keys = await generateUserKeyPair();
+    const form = new FormData();
+    form.set('username', 'negwait-bob');
+    form.set('password', 'pw123456');
+    form.set('alias', 'bob');
+    form.set('algorithm', keys.algorithm);
+    form.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+    form.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+    expect(
+      (await uiBob.fetch(`${address}/api/register`, { method: 'POST', body: form }))
+        .status
+    ).toBe(200);
+
+    let offerCount = 0;
+    const deferredIceSends: (() => void)[] = [];
+    const OrigBobPC = netBob.RTCPeerConnection;
+    const CountingPC = function (this: unknown, config?: RTCConfiguration) {
+      const pc = new OrigBobPC(config);
+      const origCreateOffer = pc.createOffer.bind(pc);
+      pc.createOffer = async () => {
+        offerCount++;
+        return origCreateOffer();
+      };
+      return pc;
+    } as unknown as typeof OrigBobPC;
+
+    const OrigBobWs = netBob.WebSocket;
+    class DeferredIceWs extends OrigBobWs {
+      override send(data: string | Buffer): void {
+        if (typeof data === 'string') {
+          const msg = JSON.parse(data) as { type?: string };
+          if (msg.type === 'signal.ice') {
+            deferredIceSends.push(() => super.send(data));
+            return;
+          }
+        }
+        super.send(data);
+      }
+    }
+
+    const bobSdk = new LobbyClient({
+      serverUrl: address,
+      fetch: netBob.fetch.bind(netBob),
+      WebSocket: DeferredIceWs,
+      RTCPeerConnection: CountingPC,
+      clock: bobTimerClock.api(),
+      broadcasterConnectWatchdogMs: 1_000,
+    });
+    const redirectUri = `${baseUrl}/cb`;
+    const authReq = await bobSdk.buildAuthorizeUrl({
+      redirectUri,
+      scopes: ['profile', 'rooms'],
+    });
+    const params = new URL(
+      authReq.url.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: redirectUri,
+        scope: 'profile rooms',
+        state: authReq.state,
+        code_challenge: params.get('code_challenge'),
+        code_challenge_method: 'S256',
+      }),
+    });
+    const { code } = (await approveResp.json()) as { code: string };
+    await bobSdk.exchangeAuthCode({
+      code,
+      redirectUri,
+      codeVerifier: authReq.codeVerifier,
+    });
+
+    const created = await alice.sdk.createRoom({
+      name: 'Slow ICE Negotiation Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bobSdk.joinRoom({ roomId: created.id });
+    for (
+      let i = 0;
+      i < 10 &&
+      bobRoom.mesh.getPeerHandshakeState(aliceRoom.clientId) !== 'negotiating';
+      i++
+    ) {
+      await new Promise((r) => setImmediate(r));
+      await clock.advanceUntilIdle();
+    }
+
+    // SDP offer/answer succeeded, so Bob is actively 'negotiating' ICE!
+    expect(bobRoom.mesh.getPeerHandshakeState(aliceRoom.clientId)).toBe(
+      'negotiating'
+    );
+    const initialOffers = offerCount;
+
+    // Advance past BOTH watchdog phases (5x watchdog interval): watchdog MUST NOT
+    // re-offer or prematurely force WS relay while ICE is actively negotiating!
+    await bobTimerClock.advanceBy(5_000);
+    await clock.advanceUntilIdle();
+    expect(offerCount).toBe(initialOffers);
+    expect(bobRoom.mesh.isPeerRelayed(aliceRoom.clientId)).toBe(false);
+    expect(bobRoom.mesh.getPeerHandshakeState(aliceRoom.clientId)).toBe(
+      'negotiating'
+    );
+
+    // Now let the slow ICE candidates finish -> direct P2P WebRTC connects cleanly!
+    for (const run of deferredIceSends.splice(0)) run();
+    await bobRoom.waitForBroadcaster();
+    expect(bobRoom.mesh.isPeerReady(aliceRoom.clientId)).toBe(true);
+    expect(bobRoom.mesh.isPeerRelayed(aliceRoom.clientId)).toBe(false);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
   });
 });

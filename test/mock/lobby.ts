@@ -31,6 +31,9 @@ export type LobbyServerOptions = {
   statsRateWindowMs?: number;
   broadcasterSwitchCooldownMs?: number;
   broadcasterReconnectGraceMs?: number;
+  appLivenessIdleMs?: number;
+  appLivenessProbeTimeoutMs?: number;
+  appLivenessRecentThresholdMs?: number;
   clock?: ClockAPI;
 };
 
@@ -63,6 +66,9 @@ const createLobbyServer = (
       statsRateWindowMs: options.statsRateWindowMs,
       broadcasterSwitchCooldownMs: options.broadcasterSwitchCooldownMs,
       broadcasterReconnectGraceMs: options.broadcasterReconnectGraceMs,
+      appLivenessIdleMs: options.appLivenessIdleMs,
+      appLivenessProbeTimeoutMs: options.appLivenessProbeTimeoutMs,
+      appLivenessRecentThresholdMs: options.appLivenessRecentThresholdMs,
       /* Small limits to speed up limit testing */
       limits: {
         authCodeMinutes: 5,

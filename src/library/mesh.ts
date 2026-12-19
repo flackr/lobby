@@ -92,6 +92,7 @@ interface PeerConnectionRecord {
   ready: boolean;
   everReady: boolean;
   offerPending: boolean;
+  remoteSignaled: boolean;
   closed: boolean;
   outboundQueue: { channel: MeshChannelName; data: unknown }[];
   inboundBuffer: { channel: MeshChannelName; data: unknown }[];
@@ -258,6 +259,31 @@ export class PeerMesh {
   isPeerRelayed(clientId: string): boolean {
     const rec = this.#peers.get(clientId);
     return Boolean(rec && rec.viaRelay);
+  }
+
+  /**
+   * Reports the current WebRTC handshake stage for `clientId`:
+   * - `'ready'` / `'relayed'`: peer is connected and ready for messaging.
+   * - `'negotiating'`: remote SDP offer/answer was received; ICE is actively
+   *   running and will reach either `'connected'` or WebRTC's native `'failed'` state.
+   * - `'waiting-signal'`: peer connection exists but no SDP offer/answer has
+   *   been received yet (WebRTC will never transition to `'failed'` on its own).
+   * - `'missing'`: no peer connection record exists yet.
+   */
+  getPeerHandshakeState(
+    clientId: string
+  ): 'missing' | 'waiting-signal' | 'negotiating' | 'ready' | 'relayed' {
+    const rec = this.#peers.get(clientId);
+    if (!rec || rec.closed) {
+      return 'missing';
+    }
+    if (rec.ready) {
+      return rec.viaRelay ? 'relayed' : 'ready';
+    }
+    if (rec.remoteSignaled || rec.pc.remoteDescription) {
+      return 'negotiating';
+    }
+    return 'waiting-signal';
   }
 
   /**
@@ -438,6 +464,45 @@ export class PeerMesh {
     void this.#initiateOffer(record);
   }
 
+  /**
+   * Transitions a peer whose direct WebRTC handshake has stalled (e.g. unanswered
+   * offer or stuck ICE) onto server WebSocket relay fallback if allowed.
+   */
+  fallbackToRelay(clientId: string): boolean {
+    if (this.#closed || clientId === this.#config.localClientId) {
+      return false;
+    }
+    const canRelay =
+      Boolean(this.#config.sendRelay) &&
+      (this.#config.canRelay ? this.#config.canRelay() : true);
+    if (!canRelay) {
+      return false;
+    }
+    let record = this.#peers.get(clientId);
+    if (!record) {
+      const entry = this.#directory.get(clientId);
+      if (!entry) {
+        return false;
+      }
+      record = this.#createPeerRecord(entry);
+    }
+    if (record.closed || record.ready) {
+      return record.ready;
+    }
+    this.#logger.info('stalled WebRTC handshake; falling back to WS relay', {
+      peerId: clientId,
+    });
+    record.viaRelay = true;
+    record.verified = true;
+    try {
+      record.pc.close();
+    } catch {
+      // Ignore close errors on stalled peer connection.
+    }
+    this.#promotePeerReady(record);
+    return true;
+  }
+
   #saveOutboundQueue(
     clientId: string,
     items: { channel: MeshChannelName; data: unknown }[]
@@ -520,6 +585,7 @@ export class PeerMesh {
     if (type === 'signal.answer') {
       record.offerPending = false;
       await record.pc.setRemoteDescription(data as RTCSessionDescriptionInit);
+      record.remoteSignaled = true;
       await this.#flushPendingIce(record);
       return;
     }
@@ -544,6 +610,7 @@ export class PeerMesh {
   ): Promise<void> {
     if (record.closed) return;
     await record.pc.setRemoteDescription(offer);
+    record.remoteSignaled = true;
     await this.#flushPendingIce(record);
     const answer = await record.pc.createAnswer();
     await record.pc.setLocalDescription(answer);
@@ -557,6 +624,9 @@ export class PeerMesh {
   ): void {
     if (this.#closed) {
       return;
+    }
+    if (!this.isPeerReady(fromClientId)) {
+      this.fallbackToRelay(fromClientId);
     }
     this.#deliverOrForward(fromClientId, channel, data);
   }
@@ -792,6 +862,7 @@ export class PeerMesh {
       ready: false,
       everReady: false,
       offerPending: false,
+      remoteSignaled: false,
       closed: false,
       outboundQueue: savedQueue,
       inboundBuffer: [],

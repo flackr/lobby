@@ -9,10 +9,13 @@ import type {
   BaseUrlStatsEntry,
   BroadcasterAssignedPayload,
   BroadcasterTransferPayload,
+  BroadcasterUnresponsivePayload,
   CommittedEventItem,
   ErrorPayload,
   EventsCommittedPayload,
   EventsCommitPayload,
+  HealthPingPayload,
+  HealthPongPayload,
   LiveStatsPoint,
   LiveStatsSnapshot,
   PeerDirectoryEntry,
@@ -71,6 +74,23 @@ export interface SignalingHandlerConfig {
    * Set to 0 to immediately elect the first reconnecting peer.
    */
   broadcasterReconnectGraceMs?: number;
+  /**
+   * Application-level idle timeout (ms) before probing a silent client with
+   * JSON `health.ping` (which frozen browser tabs cannot answer). 0 disables
+   * periodic idle sweeps and join-time pre-probes (default 0; production sets 90000).
+   */
+  appLivenessIdleMs?: number;
+  /**
+   * Timeout (ms) waiting for `health.pong` before evicting an unresponsive client
+   * (default 5000).
+   */
+  appLivenessProbeTimeoutMs?: number;
+  /**
+   * On peer join (when `appLivenessIdleMs > 0`), proactively probe the current
+   * broadcaster if it has had no application-level message for at least this
+   * many milliseconds (default 5000).
+   */
+  appLivenessRecentThresholdMs?: number;
 }
 
 interface TrafficSample {
@@ -91,6 +111,8 @@ interface ConnectedClient {
   detachedRooms: Set<number>;
   closed: boolean;
   isAlive: boolean;
+  lastAppActivityAtMs: number;
+  pendingHealthProbe: { probeId: string; timerId: number } | null;
 }
 
 interface HeartbeatCapableSocket extends WebSocketInterface {
@@ -193,6 +215,11 @@ export class SignalingHandler {
   #wsHeartbeatIntervalMs: number;
   #broadcasterSwitchCooldownMs: number;
   #broadcasterReconnectGraceMs: number;
+  #appLivenessIdleMs: number;
+  #appLivenessProbeTimeoutMs: number;
+  #appLivenessRecentThresholdMs: number;
+  #livenessTimerId: number | null = null;
+  #healthProbeCounter: number = 0;
   #shuttingDown: boolean = false;
   #clients: Map<string, ConnectedClient> = new Map();
   #rooms: Map<number, RoomRuntimeState> = new Map();
@@ -229,6 +256,10 @@ export class SignalingHandler {
       config.broadcasterSwitchCooldownMs ?? 60_000;
     this.#broadcasterReconnectGraceMs =
       config.broadcasterReconnectGraceMs ?? 20_000;
+    this.#appLivenessIdleMs = config.appLivenessIdleMs ?? 0;
+    this.#appLivenessProbeTimeoutMs = config.appLivenessProbeTimeoutMs ?? 5_000;
+    this.#appLivenessRecentThresholdMs =
+      config.appLivenessRecentThresholdMs ?? 5_000;
   }
 
   attach(wss: WebSocketServerInterface): void {
@@ -240,6 +271,79 @@ export class SignalingHandler {
         this.#sweepDeadSockets();
       }, this.#wsHeartbeatIntervalMs);
     }
+    if (this.#appLivenessIdleMs > 0 && this.#livenessTimerId === null) {
+      const sweepIntervalMs = Math.max(
+        1_000,
+        Math.floor(this.#appLivenessIdleMs / 3)
+      );
+      this.#livenessTimerId = this.#clock.setInterval(() => {
+        this.#sweepIdleClients();
+      }, sweepIntervalMs);
+    }
+  }
+
+  #sweepIdleClients(): void {
+    if (this.#shuttingDown || this.#appLivenessIdleMs <= 0) {
+      return;
+    }
+    const now = this.#clock.performance.now();
+    for (const client of Array.from(this.#clients.values())) {
+      if (client.closed || client.pendingHealthProbe !== null) {
+        continue;
+      }
+      if (now - client.lastAppActivityAtMs >= this.#appLivenessIdleMs) {
+        this.#probeClientLiveness(client, 'idle-sweep');
+      }
+    }
+  }
+
+  #probeClientLiveness(client: ConnectedClient, reason: string): void {
+    if (
+      client.closed ||
+      this.#shuttingDown ||
+      client.pendingHealthProbe !== null ||
+      this.#appLivenessProbeTimeoutMs <= 0
+    ) {
+      return;
+    }
+    const probeId = `hp-${++this.#healthProbeCounter}`;
+    const timerId = this.#clock.setTimeout(() => {
+      void this.#evictUnresponsiveClient(client, reason);
+    }, this.#appLivenessProbeTimeoutMs);
+    client.pendingHealthProbe = { probeId, timerId };
+    this.#send<HealthPingPayload>(client.socket, {
+      v: PROTOCOL_VERSION,
+      type: 'health.ping',
+      payload: { probeId },
+    });
+  }
+
+  #clearPendingHealthProbe(client: ConnectedClient): void {
+    if (client.pendingHealthProbe !== null) {
+      this.#clock.clearTimeout(client.pendingHealthProbe.timerId);
+      client.pendingHealthProbe = null;
+    }
+  }
+
+  async #evictUnresponsiveClient(
+    client: ConnectedClient,
+    reason: string
+  ): Promise<void> {
+    client.pendingHealthProbe = null;
+    if (client.closed || this.#shuttingDown) {
+      return;
+    }
+    try {
+      const sock = client.socket as HeartbeatCapableSocket;
+      if (typeof sock.terminate === 'function') {
+        sock.terminate();
+      } else if (client.socket.readyState === 0 || client.socket.readyState === 1) {
+        client.socket.close(4009, `Unresponsive client (${reason})`);
+      }
+    } catch {
+      // Ignore socket close errors; proceed with immediate room eviction.
+    }
+    await this.#handleDisconnect(client);
   }
 
   #sweepDeadSockets(): void {
@@ -271,6 +375,13 @@ export class SignalingHandler {
     if (this.#heartbeatTimerId !== null) {
       this.#clock.clearInterval(this.#heartbeatTimerId);
       this.#heartbeatTimerId = null;
+    }
+    if (this.#livenessTimerId !== null) {
+      this.#clock.clearInterval(this.#livenessTimerId);
+      this.#livenessTimerId = null;
+    }
+    for (const client of this.#clients.values()) {
+      this.#clearPendingHealthProbe(client);
     }
     const playTimeUpdates: Promise<unknown>[] = [];
     for (const roomState of this.#rooms.values()) {
@@ -1116,6 +1227,8 @@ export class SignalingHandler {
       detachedRooms: new Set(),
       closed: false,
       isAlive: true,
+      lastAppActivityAtMs: this.#clock.performance.now(),
+      pendingHealthProbe: null,
     };
     const rawSock = socket as HeartbeatCapableSocket;
     if (typeof rawSock.on === 'function') {
@@ -1200,6 +1313,8 @@ export class SignalingHandler {
       return;
     }
     client.isAlive = true;
+    client.lastAppActivityAtMs = this.#clock.performance.now();
+    this.#clearPendingHealthProbe(client);
 
     const byteLength =
       typeof raw === 'string' ? Buffer.byteLength(raw, 'utf8') : raw.byteLength;
@@ -1340,6 +1455,22 @@ export class SignalingHandler {
 
       case 'broadcaster.transfer': {
         await this.#handleBroadcasterTransfer(client, msg);
+        return;
+      }
+
+      case 'broadcaster.unresponsive': {
+        this.#handleBroadcasterUnresponsive(client, msg);
+        return;
+      }
+
+      case 'health.pong': {
+        const pong = (msg.payload || {}) as Partial<HealthPongPayload>;
+        if (
+          client.pendingHealthProbe &&
+          (!pong.probeId || pong.probeId === client.pendingHealthProbe.probeId)
+        ) {
+          this.#clearPendingHealthProbe(client);
+        }
         return;
       }
 
@@ -1778,7 +1909,52 @@ export class SignalingHandler {
         });
       }
     }
+    if (
+      this.#appLivenessIdleMs > 0 &&
+      roomState.broadcasterClientId &&
+      roomState.broadcasterClientId !== client.clientId
+    ) {
+      const broadcaster = roomState.peers.get(roomState.broadcasterClientId);
+      if (
+        broadcaster &&
+        !broadcaster.closed &&
+        nowMs - broadcaster.lastAppActivityAtMs >=
+          this.#appLivenessRecentThresholdMs
+      ) {
+        this.#probeClientLiveness(broadcaster, 'peer-join-check');
+      }
+    }
     this.#broadcastStatsUpdate();
+  }
+
+  #handleBroadcasterUnresponsive(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): void {
+    if (msg.roomId === undefined) {
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      return;
+    }
+    const payload = (msg.payload || {}) as BroadcasterUnresponsivePayload;
+    if (
+      !roomState.broadcasterClientId ||
+      roomState.broadcasterClientId === client.clientId
+    ) {
+      return;
+    }
+    if (
+      payload.broadcasterClientId &&
+      payload.broadcasterClientId !== roomState.broadcasterClientId
+    ) {
+      return;
+    }
+    const broadcaster = roomState.peers.get(roomState.broadcasterClientId);
+    if (broadcaster && !broadcaster.closed) {
+      this.#probeClientLiveness(broadcaster, 'peer-reported-unresponsive');
+    }
   }
 
   async #handleBroadcasterGraceTimeout(roomId: number): Promise<void> {
@@ -2030,6 +2206,7 @@ export class SignalingHandler {
     const now = this.#clock.performance.now();
     if (
       payload.reason !== 'manual' &&
+      payload.reason !== 'backgrounded' &&
       this.#broadcasterSwitchCooldownMs > 0 &&
       now - roomState.lastBroadcasterChangeAtMs <
         this.#broadcasterSwitchCooldownMs
@@ -2542,6 +2719,7 @@ export class SignalingHandler {
       return;
     }
     client.closed = true;
+    this.#clearPendingHealthProbe(client);
     this.#clients.delete(client.clientId);
     if (this.#shuttingDown) {
       // Preserve rooms.broadcaster_client_id and broadcaster_epoch across

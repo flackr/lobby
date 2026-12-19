@@ -112,7 +112,20 @@ export interface BroadcasterAssignedPayload {
 export interface BroadcasterTransferPayload {
   targetClientId: string;
   epoch: number;
-  reason?: 'better-connectivity' | 'manual';
+  reason?: 'better-connectivity' | 'manual' | 'backgrounded';
+}
+
+export interface BroadcasterUnresponsivePayload {
+  broadcasterClientId?: string;
+  epoch?: number;
+}
+
+export interface HealthPingPayload {
+  probeId: string;
+}
+
+export interface HealthPongPayload {
+  probeId: string;
 }
 
 export interface CommittedEventItem {

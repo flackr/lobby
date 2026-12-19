@@ -41,9 +41,12 @@ import {
   PROTOCOL_VERSION,
   type BroadcasterAssignedPayload,
   type BroadcasterTransferPayload,
+  type BroadcasterUnresponsivePayload,
   type CommittedEventItem,
   type ErrorPayload,
   type EventsCommittedPayload,
+  type HealthPingPayload,
+  type HealthPongPayload,
   type LiveStatsSnapshot,
   type PeerDirectoryEntry,
   type PeerLeftPayload,
@@ -231,6 +234,8 @@ interface PeerPingWire {
   d?: Record<string, number>;
   /** Optional list of peer clientIds currently connected via server relay (omitted when all direct). */
   r?: string[];
+  /** Optional flag set to 1 when the sender's tab/document is currently hidden. */
+  h?: 1;
 }
 
 const DEFAULT_MAX_PEER_PING_BYTES = 900;
@@ -295,6 +300,10 @@ export interface LobbyClientConfig {
   maxReconnectAttempts?: number;
   reconnectStepTimeoutMs?: number;
   maxUnpersistedEvents?: number;
+  broadcasterConnectWatchdogMs?: number;
+  backgroundHandoffDelayMs?: number;
+  isDocumentHidden?: () => boolean;
+  onVisibilityChange?: (callback: () => void) => () => void;
   wsKeepaliveIntervalMs?: number;
   peerPingIntervalMs?: number;
   maxPeerPingBytes?: number;
@@ -427,6 +436,13 @@ export class LobbyRoom {
   #reconnectMaxDelayMs: number;
   #maxReconnectAttempts: number;
   #reconnectStepTimeoutMs: number;
+  #broadcasterConnectWatchdogMs: number;
+  #broadcasterWatchdogTimerId: number | null = null;
+  #backgroundHandoffDelayMs: number;
+  #backgroundHandoffTimerId: number | null = null;
+  #isDocumentHidden: () => boolean;
+  #unsubVisibilityChange: (() => void) | null = null;
+  #remoteHiddenPeers: Set<string> = new Set();
   #wsKeepaliveIntervalMs: number;
   #keepaliveTimerId: number | null = null;
   #keepaliveInFlight: boolean = false;
@@ -523,6 +539,10 @@ export class LobbyRoom {
     maxReconnectAttempts: number;
     reconnectStepTimeoutMs: number;
     maxUnpersistedEvents?: number;
+    broadcasterConnectWatchdogMs: number;
+    backgroundHandoffDelayMs: number;
+    isDocumentHidden?: () => boolean;
+    onVisibilityChange?: (callback: () => void) => () => void;
     wsKeepaliveIntervalMs: number;
     peerPingIntervalMs: number;
     maxPeerPingBytes: number;
@@ -585,6 +605,13 @@ export class LobbyRoom {
     this.#reconnectMaxDelayMs = params.reconnectMaxDelayMs;
     this.#maxReconnectAttempts = params.maxReconnectAttempts;
     this.#reconnectStepTimeoutMs = params.reconnectStepTimeoutMs;
+    this.#broadcasterConnectWatchdogMs = params.broadcasterConnectWatchdogMs;
+    this.#backgroundHandoffDelayMs = params.backgroundHandoffDelayMs;
+    this.#isDocumentHidden =
+      params.isDocumentHidden ??
+      (() =>
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden');
     this.#wsKeepaliveIntervalMs = params.wsKeepaliveIntervalMs;
     this.#peerPingIntervalMs = params.peerPingIntervalMs;
     this.#maxPeerPingBytes = params.maxPeerPingBytes;
@@ -775,6 +802,9 @@ export class LobbyRoom {
       ) {
         this.#setConnectionStatus('connected', undefined, 0);
       }
+      if (peer.clientId === this.#broadcasterClientId) {
+        this.#clearBroadcasterConnectWatchdog();
+      }
     });
 
     this.#mesh.onPeerLeft((leftClientId) => {
@@ -894,6 +924,26 @@ export class LobbyRoom {
       };
       window.addEventListener('online', this.#onWindowOnline);
     }
+
+    if (params.onVisibilityChange) {
+      this.#unsubVisibilityChange = params.onVisibilityChange(() => {
+        this.#handleVisibilityChange();
+      });
+    } else if (
+      typeof document !== 'undefined' &&
+      typeof document.addEventListener === 'function'
+    ) {
+      const onVis = () => {
+        this.#handleVisibilityChange();
+      };
+      document.addEventListener('visibilitychange', onVis);
+      this.#unsubVisibilityChange = () => {
+        document.removeEventListener('visibilitychange', onVis);
+      };
+    }
+
+    this.#startBroadcasterConnectWatchdog();
+    this.#scheduleBackgroundHandoffIfHidden();
 
     this.#logger.info('joined room', {
       roomId: this.#room.id,
@@ -1254,7 +1304,7 @@ export class LobbyRoom {
    */
   async transferBroadcaster(
     targetClientId: string,
-    reason: 'better-connectivity' | 'manual' = 'manual'
+    reason: 'better-connectivity' | 'manual' | 'backgrounded' = 'manual'
   ): Promise<void> {
     if (this.#left || !this.isBroadcaster) {
       throw new Error('Only the active broadcaster can transfer leadership');
@@ -1300,6 +1350,10 @@ export class LobbyRoom {
         }
         return this.getPairPing(a, b) !== null;
       },
+      isHidden: (id) =>
+        id === this.#clientId
+          ? this.#isDocumentHidden()
+          : this.#remoteHiddenPeers.has(id),
     };
   }
 
@@ -1458,7 +1512,202 @@ export class LobbyRoom {
     if (relayedPeers.length > 0) {
       result.r = relayedPeers;
     }
+    if (this.#isDocumentHidden()) {
+      result.h = 1;
+    }
     return result;
+  }
+
+  #clearBroadcasterConnectWatchdog(): void {
+    if (this.#broadcasterWatchdogTimerId !== null) {
+      this.#clock.clearTimeout(this.#broadcasterWatchdogTimerId);
+      this.#broadcasterWatchdogTimerId = null;
+    }
+  }
+
+  #startBroadcasterConnectWatchdog(): void {
+    this.#clearBroadcasterConnectWatchdog();
+    if (
+      this.#left ||
+      this.#broadcasterConnectWatchdogMs <= 0 ||
+      !this.#broadcasterClientId ||
+      this.isBroadcaster
+    ) {
+      return;
+    }
+    const targetId = this.#broadcasterClientId;
+    const targetEpoch = this.#epoch;
+    if (this.#mesh.isPeerReady(targetId)) {
+      return;
+    }
+
+    const delayMs = this.#broadcasterConnectWatchdogMs;
+    this.#broadcasterWatchdogTimerId = this.#clock.setTimeout(() => {
+      this.#broadcasterWatchdogTimerId = null;
+      if (
+        this.#left ||
+        this.isBroadcaster ||
+        this.#broadcasterClientId !== targetId
+      ) {
+        return;
+      }
+
+      // Only intervene when no SDP offer/answer has been received yet (where
+      // RTCPeerConnection stays in 'new' forever and will never fire 'failed').
+      // If remote SDP was already received ('negotiating'), let WebRTC ICE
+      // finish or reach its native 'failed' state cleanly.
+      const phase1State = this.#mesh.getPeerHandshakeState(targetId);
+      if (
+        phase1State === 'ready' ||
+        phase1State === 'relayed' ||
+        phase1State === 'negotiating'
+      ) {
+        return;
+      }
+
+      // Phase 1: retry WebRTC offer (handles silent broadcaster with lower clientId
+      // or lost offer/answer) and ask the server to run an app-level liveness probe.
+      this.#logger.warn(
+        'broadcaster WebRTC signaling stalled before SDP exchange; retrying offer and notifying server',
+        { targetId, epoch: targetEpoch, handshakeState: phase1State }
+      );
+      this.#mesh.reconnectPeer(targetId);
+      if (this.isServerWsConnected) {
+        this.#sendWs<BroadcasterUnresponsivePayload>({
+          v: PROTOCOL_VERSION,
+          type: 'broadcaster.unresponsive',
+          roomId: this.#room.id,
+          payload: {
+            broadcasterClientId: targetId,
+            epoch: targetEpoch,
+          },
+        });
+      }
+
+      // Phase 2: if STILL stuck without any SDP exchange after another interval,
+      // fall back to WS relay when permitted (broadcaster JS passed health.ping
+      // but WebRTC signaling is not answering).
+      this.#broadcasterWatchdogTimerId = this.#clock.setTimeout(() => {
+        this.#broadcasterWatchdogTimerId = null;
+        if (
+          this.#left ||
+          this.isBroadcaster ||
+          this.#broadcasterClientId !== targetId
+        ) {
+          return;
+        }
+        const phase2State = this.#mesh.getPeerHandshakeState(targetId);
+        if (
+          phase2State === 'ready' ||
+          phase2State === 'relayed' ||
+          phase2State === 'negotiating'
+        ) {
+          return;
+        }
+        if (this.#relayAllowed && this.isServerWsConnected) {
+          this.#mesh.fallbackToRelay(targetId);
+        } else if (this.isServerWsConnected) {
+          this.#sendWs<BroadcasterUnresponsivePayload>({
+            v: PROTOCOL_VERSION,
+            type: 'broadcaster.unresponsive',
+            roomId: this.#room.id,
+            payload: {
+              broadcasterClientId: targetId,
+              epoch: targetEpoch,
+            },
+          });
+        }
+      }, delayMs);
+    }, delayMs);
+  }
+
+  #clearBackgroundHandoffTimer(): void {
+    if (this.#backgroundHandoffTimerId !== null) {
+      this.#clock.clearTimeout(this.#backgroundHandoffTimerId);
+      this.#backgroundHandoffTimerId = null;
+    }
+  }
+
+  #handleVisibilityChange(): void {
+    if (this.#left) return;
+    this.sendPeerPing();
+    if (this.#isDocumentHidden()) {
+      this.#scheduleBackgroundHandoffIfHidden();
+    } else {
+      this.#clearBackgroundHandoffTimer();
+    }
+  }
+
+  #scheduleBackgroundHandoffIfHidden(): void {
+    if (
+      this.#left ||
+      this.#backgroundHandoffDelayMs <= 0 ||
+      !this.isBroadcaster ||
+      !this.#isDocumentHidden() ||
+      this.#backgroundHandoffTimerId !== null
+    ) {
+      return;
+    }
+    this.#backgroundHandoffTimerId = this.#clock.setTimeout(() => {
+      this.#backgroundHandoffTimerId = null;
+      this.#attemptBackgroundHandoff();
+    }, this.#backgroundHandoffDelayMs);
+  }
+
+  #selectBackgroundHandoffCandidate(): string | null {
+    const evaluation = evaluateBroadcasterElection(
+      this.#buildConnectivityGraph(),
+      this.#broadcasterClientId,
+      {
+        minRelativeRttImprovement: this.#broadcasterMinRttImprovementRatio,
+        minAbsoluteRttImprovementMs: this.#broadcasterMinRttImprovementMs,
+      }
+    );
+
+    // Only hand off if another peer actually outranks us after our hidden
+    // penalty is applied (so a well-connected background desktop host stays
+    // broadcaster over a relayed or much higher-latency foreground peer).
+    const top = evaluation.bestCandidateId;
+    if (!top || top === this.#clientId) {
+      return null;
+    }
+    return top;
+  }
+
+  #attemptBackgroundHandoff(): void {
+    if (
+      this.#left ||
+      !this.isBroadcaster ||
+      !this.#isDocumentHidden() ||
+      this.#reconnecting ||
+      this.#broadcasterTransferInFlight ||
+      !this.isServerWsConnected
+    ) {
+      return;
+    }
+    const candidateId = this.#selectBackgroundHandoffCandidate();
+    if (!candidateId) {
+      return;
+    }
+    this.#broadcasterTransferInFlight = true;
+    this.#logger.info(
+      'broadcaster tab hidden; transferring leadership to foreground peer',
+      {
+        fromClientId: this.#clientId,
+        toClientId: candidateId,
+        epoch: this.#epoch,
+      }
+    );
+    void this.transferBroadcaster(candidateId, 'backgrounded')
+      .catch((err) => {
+        this.#logger.debug('background broadcaster handoff skipped or rejected', {
+          toClientId: candidateId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        this.#broadcasterTransferInFlight = false;
+      });
   }
 
   #getRawDelta(fromClientId: string, toClientId: string): number | undefined {
@@ -1469,9 +1718,15 @@ export class LobbyRoom {
   }
 
   #handlePeerPingMessage(fromClientId: string, data: unknown): void {
-    const raw = data as { t?: unknown; d?: unknown; r?: unknown };
+    const raw = data as { t?: unknown; d?: unknown; r?: unknown; h?: unknown };
     if (typeof raw.t !== 'number' || !Number.isFinite(raw.t)) {
       return;
+    }
+
+    if (raw.h === 1) {
+      this.#remoteHiddenPeers.add(fromClientId);
+    } else {
+      this.#remoteHiddenPeers.delete(fromClientId);
     }
 
     if (Array.isArray(raw.r)) {
@@ -1557,6 +1812,7 @@ export class LobbyRoom {
     this.#localRawDeltas.delete(clientId);
     this.#remoteRawDeltas.delete(clientId);
     this.#remoteRelayedPeers.delete(clientId);
+    this.#remoteHiddenPeers.delete(clientId);
     for (const peerMap of this.#remoteRawDeltas.values()) {
       peerMap.delete(clientId);
     }
@@ -2373,6 +2629,12 @@ export class LobbyRoom {
             this.#reconnecting = false;
             this.#setConnectionStatus('connected', undefined, 0);
             this.#scheduleWsKeepalive();
+            this.#startBroadcasterConnectWatchdog();
+            if (this.isBroadcaster) {
+              this.#scheduleBackgroundHandoffIfHidden();
+            } else {
+              this.#clearBackgroundHandoffTimer();
+            }
 
             if (divergedEvent) {
               const fullEvent: RoomStateDivergedEvent = {
@@ -2656,6 +2918,12 @@ export class LobbyRoom {
       this.#statsTimerId = null;
     }
     this.#clearWsKeepalive();
+    this.#clearBroadcasterConnectWatchdog();
+    this.#clearBackgroundHandoffTimer();
+    if (this.#unsubVisibilityChange) {
+      this.#unsubVisibilityChange();
+      this.#unsubVisibilityChange = null;
+    }
     if (this.#peerPingTimerId !== null) {
       this.#clock.clearInterval(this.#peerPingTimerId);
       this.#peerPingTimerId = null;
@@ -2664,6 +2932,7 @@ export class LobbyRoom {
     this.#localRawDeltas.clear();
     this.#remoteRawDeltas.clear();
     this.#remoteRelayedPeers.clear();
+    this.#remoteHiddenPeers.clear();
     this.#peerPings.clear();
     this.#peerPingListeners.clear();
     this.#broadcasterCandidateStreak = null;
@@ -2803,6 +3072,15 @@ export class LobbyRoom {
     }
 
     switch (msg.type) {
+      case 'health.ping': {
+        const ping = (msg.payload || {}) as HealthPingPayload;
+        this.#sendWs<HealthPongPayload>({
+          v: PROTOCOL_VERSION,
+          type: 'health.pong',
+          payload: { probeId: ping.probeId },
+        });
+        return;
+      }
       case 'room.peer_joined': {
         const peer = msg.payload as PeerDirectoryEntry;
         this.#logger.debug('ws room.peer_joined', { clientId: peer.clientId });
@@ -2909,6 +3187,13 @@ export class LobbyRoom {
         ) {
           this.#setConnectionStatus('connected', undefined, 0);
         }
+        if (this.isBroadcaster) {
+          this.#clearBroadcasterConnectWatchdog();
+          this.#scheduleBackgroundHandoffIfHidden();
+        } else {
+          this.#clearBackgroundHandoffTimer();
+          this.#startBroadcasterConnectWatchdog();
+        }
         return;
       }
     }
@@ -2958,6 +3243,10 @@ export class LobbyClient {
   #maxReconnectAttempts: number;
   #reconnectStepTimeoutMs: number;
   #maxUnpersistedEvents?: number;
+  #broadcasterConnectWatchdogMs: number;
+  #backgroundHandoffDelayMs: number;
+  #isDocumentHidden?: () => boolean;
+  #onVisibilityChange?: (callback: () => void) => () => void;
   #wsKeepaliveIntervalMs: number;
   #peerPingIntervalMs: number;
   #maxPeerPingBytes: number;
@@ -3025,6 +3314,16 @@ export class LobbyClient {
       config.reconnectStepTimeoutMs ??
       (typeof window !== 'undefined' ? 8_000 : 0);
     this.#maxUnpersistedEvents = config.maxUnpersistedEvents;
+    this.#broadcasterConnectWatchdogMs =
+      config.broadcasterConnectWatchdogMs ??
+      (typeof window !== 'undefined' ? 5_000 : 0);
+    this.#backgroundHandoffDelayMs =
+      config.backgroundHandoffDelayMs ??
+      (typeof document !== 'undefined' || config.onVisibilityChange
+        ? 5_000
+        : 0);
+    this.#isDocumentHidden = config.isDocumentHidden;
+    this.#onVisibilityChange = config.onVisibilityChange;
     this.#wsKeepaliveIntervalMs =
       config.wsKeepaliveIntervalMs ??
       (typeof window !== 'undefined' ? 45_000 : 0);
@@ -3771,6 +4070,10 @@ export class LobbyClient {
       maxReconnectAttempts: this.#maxReconnectAttempts,
       reconnectStepTimeoutMs: this.#reconnectStepTimeoutMs,
       maxUnpersistedEvents: this.#maxUnpersistedEvents,
+      broadcasterConnectWatchdogMs: this.#broadcasterConnectWatchdogMs,
+      backgroundHandoffDelayMs: this.#backgroundHandoffDelayMs,
+      isDocumentHidden: this.#isDocumentHidden,
+      onVisibilityChange: this.#onVisibilityChange,
       wsKeepaliveIntervalMs: this.#wsKeepaliveIntervalMs,
       peerPingIntervalMs: this.#peerPingIntervalMs,
       maxPeerPingBytes: this.#maxPeerPingBytes,

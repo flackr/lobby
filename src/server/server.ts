@@ -101,6 +101,9 @@ interface ServerConfig {
   wsHeartbeatIntervalMs?: number;
   broadcasterSwitchCooldownMs?: number;
   broadcasterReconnectGraceMs?: number;
+  appLivenessIdleMs?: number;
+  appLivenessProbeTimeoutMs?: number;
+  appLivenessRecentThresholdMs?: number;
   iceServers?: RTCIceServer[];
   allowedOrigins?: string[];
   hostname?: string;
@@ -237,6 +240,9 @@ export class Server {
       wsHeartbeatIntervalMs: this.#config.wsHeartbeatIntervalMs,
       broadcasterSwitchCooldownMs: this.#config.broadcasterSwitchCooldownMs,
       broadcasterReconnectGraceMs: this.#config.broadcasterReconnectGraceMs,
+      appLivenessIdleMs: this.#config.appLivenessIdleMs,
+      appLivenessProbeTimeoutMs: this.#config.appLivenessProbeTimeoutMs,
+      appLivenessRecentThresholdMs: this.#config.appLivenessRecentThresholdMs,
     });
     this.#maintenanceHandler = new MaintenanceHandler({
       db: this.#config.db,

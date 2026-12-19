@@ -19,6 +19,14 @@ export interface PeerConnectivityGraph {
    * measured RTT availability.
    */
   hasDirectLink?: (a: string, b: string) => boolean;
+  /**
+   * Optional predicate indicating whether `clientId` is currently in a
+   * background/hidden tab. Backgrounded peers incur a scoring penalty rather
+   * than being strictly excluded, so foreground peers are preferred when
+   * connectivity is comparable while healthy background desktop peers can
+   * still serve as broadcaster.
+   */
+  isHidden?: (clientId: string) => boolean;
 }
 
 export interface RelayCandidateScore {
@@ -52,6 +60,8 @@ export interface BroadcasterCandidateScore {
   maxRttMs: number;
   /** Number of peers with a measured RTT sample from this candidate. */
   measuredCount: number;
+  /** True when this candidate's tab/document is currently hidden/backgrounded. */
+  isHidden: boolean;
   /** True when this candidate is the current broadcaster. */
   isCurrentBroadcaster: boolean;
 }
@@ -67,6 +77,11 @@ export interface BroadcasterElectionOptions {
    * broadcaster when reachability is equal (default 30ms).
    */
   minAbsoluteRttImprovementMs?: number;
+  /**
+   * Effective RTT penalty (ms) applied to hidden/backgrounded tabs when
+   * ranking broadcaster candidates (default 150ms).
+   */
+  hiddenPenaltyMs?: number;
   /**
    * Optional predicate restricting which peers are eligible to be elected as
    * broadcaster (e.g. peers currently connected to the signaling server).
@@ -89,6 +104,7 @@ export interface BroadcasterEvaluationResult {
 export const DEFAULT_RELAY_BROADCASTER_BONUS_MS = 25;
 export const DEFAULT_BROADCASTER_MIN_RELATIVE_RTT_IMPROVEMENT = 0.3;
 export const DEFAULT_BROADCASTER_MIN_ABSOLUTE_RTT_IMPROVEMENT_MS = 30;
+export const DEFAULT_BROADCASTER_HIDDEN_PENALTY_MS = 150;
 
 function validRtt(rtt: number | null | undefined): number | null {
   return typeof rtt === 'number' && Number.isFinite(rtt) && rtt >= 0
@@ -206,6 +222,12 @@ export function evaluateBroadcasterElection(
   const minAbsolute =
     options.minAbsoluteRttImprovementMs ??
     DEFAULT_BROADCASTER_MIN_ABSOLUTE_RTT_IMPROVEMENT_MS;
+  const hiddenPenaltyMs =
+    options.hiddenPenaltyMs ?? DEFAULT_BROADCASTER_HIDDEN_PENALTY_MS;
+  const effectiveRtt = (score: BroadcasterCandidateScore): number =>
+    Number.isFinite(score.avgRttMs)
+      ? score.avgRttMs + (score.isHidden ? hiddenPenaltyMs : 0)
+      : Infinity;
 
   const uniquePeers = Array.from(new Set(graph.peerIds)).filter(Boolean);
   const totalOtherPeers = Math.max(0, uniquePeers.length - 1);
@@ -237,6 +259,7 @@ export function evaluateBroadcasterElection(
 
     const avgRttMs = measuredCount > 0 ? sumRtt / measuredCount : Infinity;
     const maxRttMs = measuredCount > 0 ? maxRtt : Infinity;
+    const isHidden = Boolean(graph.isHidden?.(candidateId));
 
     scores.push({
       clientId: candidateId,
@@ -245,6 +268,7 @@ export function evaluateBroadcasterElection(
       avgRttMs,
       maxRttMs,
       measuredCount,
+      isHidden,
       isCurrentBroadcaster:
         currentBroadcasterId !== null && candidateId === currentBroadcasterId,
     });
@@ -260,12 +284,19 @@ export function evaluateBroadcasterElection(
       return aFinite ? -1 : 1;
     }
     if (aFinite && bFinite) {
+      const effA = effectiveRtt(a);
+      const effB = effectiveRtt(b);
+      if (effA !== effB) {
+        return effA - effB;
+      }
       if (a.avgRttMs !== b.avgRttMs) {
         return a.avgRttMs - b.avgRttMs;
       }
       if (a.maxRttMs !== b.maxRttMs) {
         return a.maxRttMs - b.maxRttMs;
       }
+    } else if (a.isHidden !== b.isHidden) {
+      return a.isHidden ? 1 : -1;
     }
     if (a.isCurrentBroadcaster !== b.isCurrentBroadcaster) {
       return a.isCurrentBroadcaster ? -1 : 1;
@@ -329,8 +360,9 @@ export function evaluateBroadcasterElection(
     };
   }
 
-  // Case 2: Equal full reachability — only switch if candidate's average RTT
-  // beats the incumbent by BOTH the relative and absolute hysteresis thresholds.
+  // Case 2: Equal full reachability — only switch if candidate's effective RTT
+  // (including any hidden-tab penalty) beats the incumbent by BOTH the relative
+  // and absolute hysteresis thresholds.
   if (
     best.reachableCount === incumbent.reachableCount &&
     best.measuredCount === totalOtherPeers &&
@@ -338,9 +370,11 @@ export function evaluateBroadcasterElection(
     Number.isFinite(best.avgRttMs) &&
     Number.isFinite(incumbent.avgRttMs)
   ) {
-    const improvementMs = incumbent.avgRttMs - best.avgRttMs;
+    const bestEff = effectiveRtt(best);
+    const incumbentEff = effectiveRtt(incumbent);
+    const improvementMs = incumbentEff - bestEff;
     const relativeImprovement =
-      incumbent.avgRttMs > 0 ? improvementMs / incumbent.avgRttMs : 0;
+      incumbentEff > 0 ? improvementMs / incumbentEff : 0;
     if (improvementMs >= minAbsolute && relativeImprovement >= minRelative) {
       return {
         scores,

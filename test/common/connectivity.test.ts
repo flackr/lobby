@@ -138,4 +138,51 @@ describe('connectivity scoring (relay selection & broadcaster election)', () => 
     const result = evaluateBroadcasterElection(graph, 'a');
     expect(result.recommendedBroadcasterId).toBeNull();
   });
+
+  test('evaluateBroadcasterElection penalizes hidden peers without ruling them out', () => {
+    // Comparable connectivity: foreground 'b' (40ms) beats hidden 'a' (20ms + 150ms penalty = 170ms).
+    const baseGraph = makeGraph(['a', 'b', 'c'], {
+      'a|b': 20,
+      'a|c': 20,
+      'b|c': 60,
+    });
+    const preferFg = evaluateBroadcasterElection(
+      { ...baseGraph, isHidden: (id) => id === 'a' },
+      'a'
+    );
+    expect(preferFg.bestCandidateId).toBe('b');
+    expect(preferFg.recommendedBroadcasterId).toBe('b');
+
+    // Dramatically better background desktop peer ('c' at avg 20ms + 150ms penalty = 170ms)
+    // STILL beats high-latency foreground peers ('a', 'b', 'd' at avg 273ms)!
+    const highLatencyFg = makeGraph(['a', 'b', 'c', 'd'], {
+      'a|b': 400,
+      'a|d': 400,
+      'b|d': 400,
+      'a|c': 20,
+      'b|c': 20,
+      'c|d': 20,
+    });
+    const bgStillWinsRtt = evaluateBroadcasterElection(
+      { ...highLatencyFg, isHidden: (id) => id === 'c' },
+      'a'
+    );
+    expect(bgStillWinsRtt.bestCandidateId).toBe('c');
+    expect(bgStillWinsRtt.recommendedBroadcasterId).toBe('c');
+
+    // Background peer with full direct reachability STILL beats a foreground peer
+    // with missing direct links!
+    const betterReachBg = makeGraph(
+      ['a', 'b', 'c'],
+      { 'a|c': 20, 'b|c': 25 },
+      new Set(['a|b'])
+    );
+    const bgStillWinsReach = evaluateBroadcasterElection(
+      { ...betterReachBg, isHidden: (id) => id === 'c' },
+      'a'
+    );
+    expect(bgStillWinsReach.bestCandidateId).toBe('c');
+    expect(bgStillWinsReach.recommendedBroadcasterId).toBe('c');
+    expect(bgStillWinsReach.reason).toBe('better-reachability');
+  });
 });
