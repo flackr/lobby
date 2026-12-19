@@ -15,6 +15,7 @@ import {
   LobbyClient,
   type LogLevel,
   type RoomConnectionEvent,
+  type RoomStateDivergedEvent,
 } from '../../src/library/index.ts';
 import { MockClock } from '../mock/clock.ts';
 import { MockEnvironment } from '../mock/environment.ts';
@@ -91,7 +92,20 @@ async function createPlayer(
     latency?: number;
     broadcasterOnlyWs?: boolean;
     reconnectBaseDelayMs?: number;
+    reconnectMaxDelayMs?: number;
     maxReconnectAttempts?: number;
+    maxUnpersistedEvents?: number;
+    snapshotEventThreshold?: number;
+    clock?: MockClock;
+    wrapWebSocket?: (
+      BaseWs: new (
+        url: string,
+        protocols?: string | string[]
+      ) => import('../../src/common/interfaces.ts').WebSocketInterface
+    ) => new (
+      url: string,
+      protocols?: string | string[]
+    ) => import('../../src/common/interfaces.ts').WebSocketInterface;
   } = {}
 ) {
   const uiClient = world.createClient({ latency: options.latency ?? 10 });
@@ -112,15 +126,22 @@ async function createPlayer(
   });
   expect(regResp.status).toBe(200);
 
+  const WebSocketCtor = options.wrapWebSocket
+    ? options.wrapWebSocket(netClient.WebSocket)
+    : netClient.WebSocket;
+
   const sdk = new LobbyClient({
     serverUrl: address,
     fetch: netClient.fetch.bind(netClient),
-    WebSocket: netClient.WebSocket,
+    WebSocket: WebSocketCtor,
     RTCPeerConnection: netClient.RTCPeerConnection,
-    clock: world.clock.api(),
+    clock: (options.clock ?? world.clock).api(),
     broadcasterOnlyWs: options.broadcasterOnlyWs,
     reconnectBaseDelayMs: options.reconnectBaseDelayMs ?? 100,
+    reconnectMaxDelayMs: options.reconnectMaxDelayMs,
     maxReconnectAttempts: options.maxReconnectAttempts ?? 5,
+    maxUnpersistedEvents: options.maxUnpersistedEvents,
+    snapshotEventThreshold: options.snapshotEventThreshold,
     getUserMedia: async () => createMockAudioStream(`mic-${username}`),
     createAudioContext: () => new SimpleAudioContext(),
   });
@@ -1316,5 +1337,1094 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
 
     await bobRoom.leave();
     await server.close();
+  });
+
+  test('broadcaster buffers P2P ordered events while Lobby server is down and syncs them back on server restart', async () => {
+    const world = new MockEnvironment(clock);
+    const timerClock = new MockClock({ autoAdvance: false });
+    const serverOpts = {
+      defaultBaseUrlApproval: 'persisted' as const,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    };
+    const { server } = createLobbyServer(world, serverOpts);
+    const address = await server.listen();
+    const baseUrl = 'https://recover-restart.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'restart-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: timerClock,
+        reconnectBaseDelayMs: 1_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'restart-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: timerClock,
+        reconnectBaseDelayMs: 2_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Server Restart Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    const bobState = bobRoom.defineState(roomDefaults);
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    await aliceState.ordered.log.push('before-outage');
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.persistedSeq).toBe(1);
+    expect(bobState.persistedSeq).toBe(1);
+
+    // Shut down the Lobby server completely while P2P mesh stays alive.
+    await server.close();
+    await clock.advanceUntilIdle();
+    expect(aliceRoom.isServerWsConnected).toBe(false);
+    expect(bobRoom.isServerWsConnected).toBe(false);
+    expect(aliceRoom.mesh.isPeerReady(bobRoom.clientId)).toBe(true);
+
+    // Players keep playing over P2P while Lobby is down!
+    let aliceOfflinePersisted = false;
+    let bobOfflinePersisted = false;
+    const pAlice = aliceState.ordered.log.push('alice-offline').then(() => {
+      aliceOfflinePersisted = true;
+    });
+    await aliceState.flush();
+    await clock.advanceUntilIdle();
+    const pBob = bobState.ordered.log.push('bob-offline').then(() => {
+      bobOfflinePersisted = true;
+    });
+    await bobState.topic.set('offline-topic');
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+
+    // Both peers immediately see the P2P ordered & eventual updates locally,
+    // while persistence promises wait for the server to return.
+    expect(aliceState.log.get()).toEqual([
+      'before-outage',
+      'alice-offline',
+      'bob-offline',
+    ]);
+    expect(bobState.log.get()).toEqual([
+      'before-outage',
+      'alice-offline',
+      'bob-offline',
+    ]);
+    expect(aliceState.topic.get()).toBe('offline-topic');
+    expect(aliceState.lastSeq).toBe(3);
+    expect(aliceState.persistedSeq).toBe(1);
+    expect(aliceOfflinePersisted).toBe(false);
+    expect(bobOfflinePersisted).toBe(false);
+
+    // Bring a brand new Lobby server instance up backed by the same DB.
+    const { server: server2 } = createLobbyServer(world, serverOpts);
+    await server2.listen();
+
+    const aliceReconnected = new Promise<void>((resolve) => {
+      aliceRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+    const bobReconnected = new Promise<void>((resolve) => {
+      bobRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+
+    // Advance reconnect timers so Alice (1s) and Bob (2s) reconnect to server2.
+    await timerClock.advanceBy(1_000);
+    await aliceReconnected;
+    await timerClock.advanceBy(1_000);
+    await bobReconnected;
+
+    // Buffered events flush to server2, resolving both persistence promises!
+    await Promise.all([pAlice, pBob]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+
+    expect(aliceOfflinePersisted).toBe(true);
+    expect(bobOfflinePersisted).toBe(true);
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    expect(aliceRoom.epoch).toBeGreaterThanOrEqual(2);
+    expect(aliceState.persistedSeq).toBe(3);
+    expect(bobState.persistedSeq).toBe(3);
+
+    // Verify PostgreSQL actually persisted the buffered events by joining a fresh peer.
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'restart-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+    const cathyState = cathyRoom.defineState(roomDefaults);
+    await cathyState.ready;
+    expect(cathyState.log.get()).toEqual([
+      'before-outage',
+      'alice-offline',
+      'bob-offline',
+    ]);
+    expect(cathyState.persistedSeq).toBe(3);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave(), cathyRoom.leave()]);
+    await server2.close();
+  });
+
+  test('non-broadcaster peer reconnecting first after server restart persists P2P events cleanly without false divergence', async () => {
+    const world = new MockEnvironment(clock);
+    const timerClock = new MockClock({ autoAdvance: false });
+    const serverOpts = {
+      defaultBaseUrlApproval: 'persisted' as const,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    };
+    const { server } = createLobbyServer(world, serverOpts);
+    const address = await server.listen();
+    const baseUrl = 'https://recover-peer-first.example';
+
+    // Alice (original broadcaster) has a SLOWER reconnect timer than Bob!
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'peerfirst-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: timerClock,
+        reconnectBaseDelayMs: 3_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'peerfirst-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: timerClock,
+        reconnectBaseDelayMs: 1_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Peer First Restart Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    const bobState = bobRoom.defineState(roomDefaults);
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    await aliceState.ordered.log.push('initial');
+    await clock.advanceUntilIdle();
+
+    // Shut down Lobby server; exchange P2P ordered events from both players.
+    await server.close();
+    await clock.advanceUntilIdle();
+
+    const pAlice = aliceState.ordered.log.push('from-alice');
+    const pBob = bobState.ordered.log.push('from-bob');
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(bobState.log.get()).toEqual(['initial', 'from-alice', 'from-bob']);
+
+    // Restart server (grace disabled so Bob immediately takes over on reconnect at 1s).
+    const { server: server2 } = createLobbyServer(world, {
+      ...serverOpts,
+      broadcasterReconnectGraceMs: 0,
+    });
+    await server2.listen();
+
+    const bobReconnected = new Promise<void>((resolve) => {
+      bobRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+    const aliceReconnected = new Promise<void>((resolve) => {
+      aliceRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+
+    await timerClock.advanceBy(1_000);
+    await bobReconnected;
+    await bobState.flush();
+    await clock.advanceUntilIdle();
+
+    // Bob promoted to broadcaster and persisted Alice's & Bob's signed events!
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(bobState.persistedSeq).toBe(3);
+
+    // Alice reconnects at 3s -> matches server opIds cleanly (NO false divergence!).
+    await timerClock.advanceBy(2_000);
+    await aliceReconnected;
+    await Promise.all([pAlice, pBob]);
+    await clock.advanceUntilIdle();
+
+    expect(aliceRoom.broadcasterClientId).toBe(bobRoom.clientId);
+    expect(aliceState.log.get()).toEqual(['initial', 'from-alice', 'from-bob']);
+    expect(aliceState.persistedSeq).toBe(3);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server2.close();
+  });
+
+  test('broadcaster discovers server has newer events on reconnect (split-brain) and adopts authoritative server state', async () => {
+    const world = new MockEnvironment(clock);
+    const aliceTimerClock = new MockClock({ autoAdvance: false });
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://recover-splitbrain.example';
+
+    let blockAliceWs = false;
+    let closeAliceActiveWs: (() => void) | null = null;
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'split-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: aliceTimerClock,
+        reconnectBaseDelayMs: 500,
+        maxReconnectAttempts: 6,
+        wrapWebSocket: (BaseWs) =>
+          class PartitionableWs extends BaseWs {
+            constructor(url: string, protocols?: string | string[]) {
+              if (blockAliceWs) {
+                throw new Error('Simulated network partition');
+              }
+              super(url, protocols);
+              closeAliceActiveWs = () => this.close(1006, 'Network partition');
+            }
+          },
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'split-bob',
+      'bob',
+      { latency: 10 }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Split Brain Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    const bobState = bobRoom.defineState(roomDefaults);
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    await aliceState.ordered.log.push('shared-initial');
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(aliceState.persistedSeq).toBe(1);
+    expect(bobState.persistedSeq).toBe(1);
+
+    const bobPromoted = new Promise<void>((resolve) => {
+      bobRoom.onBroadcasterChange((id) => {
+        if (id === bobRoom.clientId) resolve();
+      });
+    });
+
+    // Partition Alice from BOTH Lobby WS and Bob's WebRTC while Bob stays on Lobby.
+    blockAliceWs = true;
+    world.blockWebRTC(alice.netClient, bob.netClient, true);
+    world.dropWebRTC(alice.netClient, bob.netClient, 'failed', 'all');
+    closeAliceActiveWs!();
+    await bobPromoted;
+    await clock.advanceUntilIdle();
+
+    // Bob is promoted to broadcaster (epoch 2) and commits authoritative events to Lobby!
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(bobRoom.epoch).toBe(2);
+    await bobState.ordered.log.push('bob-authoritative-1');
+    await bobState.ordered.log.push('bob-authoritative-2');
+    await clock.advanceUntilIdle();
+    expect(bobState.persistedSeq).toBe(3);
+
+    // Meanwhile, isolated Alice writes stale ordered events locally (unpersisted seq 2 & 3).
+    const staleLogPromise = aliceState.ordered.log.push('alice-stale');
+    const staleTopicPromise = aliceState.ordered.topic.set('alice-stale-topic');
+    // Attach rejection handlers immediately so Jest never sees unhandled rejections.
+    const staleLogResult = staleLogPromise.then(
+      () => 'resolved',
+      (err: Error) => err.message
+    );
+    const staleTopicResult = staleTopicPromise.then(
+      () => 'resolved',
+      (err: Error) => err.message
+    );
+    await aliceState.flush();
+    await clock.advanceUntilIdle();
+    await aliceState.flush();
+
+    // Locally Alice tentatively sees her stale unpersisted edits before reconnecting.
+    expect(aliceState.log.get()).toEqual(['shared-initial', 'alice-stale']);
+    expect(aliceState.topic.get()).toBe('alice-stale-topic');
+    expect(aliceState.persistedSeq).toBe(1);
+
+    // Even if Bob leaves right before Alice reconnects (so Alice becomes broadcaster again!),
+    // Alice MUST detect the server has newer events and discard her stale state.
+    await bobRoom.leave();
+    await clock.advanceUntilIdle();
+
+    // Heal Alice's network partition and let her reconnect to Lobby.
+    blockAliceWs = false;
+    world.blockWebRTC(alice.netClient, bob.netClient, false);
+    const divergedEvents: RoomStateDivergedEvent[] = [];
+    aliceRoom.onStateDiverged((ev) => divergedEvents.push(ev));
+    const aliceReconnected = new Promise<void>((resolve) => {
+      aliceRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+
+    await aliceTimerClock.advanceBy(500);
+    await aliceReconnected;
+    await clock.advanceUntilIdle();
+    await aliceState.flush();
+
+    // Application received explicit onStateDiverged notification so it can reload/resync!
+    expect(divergedEvents).toEqual([
+      {
+        localLastSeq: 3,
+        previousPersistedSeq: 1,
+        serverLastSeq: 3,
+        broadcasterClientId: aliceRoom.clientId,
+        epoch: 3,
+      },
+    ]);
+
+    // Alice's stale unpersisted promises were rejected due to divergence!
+    expect(await staleLogResult).toMatch(/diverged/i);
+    expect(await staleTopicResult).toMatch(/diverged/i);
+
+    // Alice adopted the authoritative server state with ZERO phantom stale edits!
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    expect(aliceState.persistedSeq).toBe(3);
+    expect(aliceState.lastSeq).toBe(3);
+    expect(aliceState.log.get()).toEqual([
+      'shared-initial',
+      'bob-authoritative-1',
+      'bob-authoritative-2',
+    ]);
+    expect(aliceState.topic.get()).toBe('initial');
+
+    // Subsequent writes by Alice cleanly append at seq 4 and persist!
+    await aliceState.ordered.log.push('alice-after-resync');
+    await clock.advanceUntilIdle();
+    expect(aliceState.persistedSeq).toBe(4);
+
+    // Verify PostgreSQL holds the authoritative history (never overwritten by alice-stale).
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'split-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+    const cathyState = cathyRoom.defineState(roomDefaults);
+    await cathyState.ready;
+    expect(cathyState.log.get()).toEqual([
+      'shared-initial',
+      'bob-authoritative-1',
+      'bob-authoritative-2',
+      'alice-after-resync',
+    ]);
+    expect(cathyState.topic.get()).toBe('initial');
+
+    await Promise.all([aliceRoom.leave(), cathyRoom.leave()]);
+    await server.close();
+  });
+
+  test('broadcaster falls back to snapshot commit on server restart when unpersisted outbox overflows', async () => {
+    const world = new MockEnvironment(clock);
+    const timerClock = new MockClock({ autoAdvance: false });
+    const serverOpts = {
+      defaultBaseUrlApproval: 'persisted' as const,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    };
+    const { server } = createLobbyServer(world, serverOpts);
+    const address = await server.listen();
+    const baseUrl = 'https://recover-overflow.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'overflow-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: timerClock,
+        reconnectBaseDelayMs: 500,
+        maxReconnectAttempts: 5,
+        maxUnpersistedEvents: 2,
+        snapshotEventThreshold: 100,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Overflow Snapshot Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    await aliceState.ready;
+
+    await aliceState.ordered.log.push('ev-1');
+    expect(aliceState.persistedSeq).toBe(1);
+
+    // Shut down Lobby server and emit 4 events (exceeding maxUnpersistedEvents=2).
+    await server.close();
+    await clock.advanceUntilIdle();
+
+    const pending = [
+      aliceState.ordered.log.push('ev-2'),
+      aliceState.ordered.log.push('ev-3'),
+      aliceState.ordered.log.push('ev-4'),
+      aliceState.ordered.log.push('ev-5'),
+    ];
+    await aliceState.flush();
+    await clock.advanceUntilIdle();
+    await aliceState.flush();
+    expect(aliceState.lastSeq).toBe(5);
+    expect(aliceState.persistedSeq).toBe(1);
+
+    // Restart Lobby server -> Alice reconnects and syncs full state via snapshot.commit!
+    const { server: server2 } = createLobbyServer(world, serverOpts);
+    await server2.listen();
+
+    const reconnected = new Promise<void>((resolve) => {
+      aliceRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+
+    await timerClock.advanceBy(500);
+    await reconnected;
+    await Promise.all(pending);
+    await clock.advanceUntilIdle();
+    await aliceState.flush();
+
+    expect(aliceState.persistedSeq).toBe(5);
+
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'overflow-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+    const cathyState = cathyRoom.defineState(roomDefaults);
+    await cathyState.ready;
+    expect(cathyState.log.get()).toEqual([
+      'ev-1',
+      'ev-2',
+      'ev-3',
+      'ev-4',
+      'ev-5',
+    ]);
+    expect(cathyState.persistedSeq).toBe(5);
+
+    await Promise.all([aliceRoom.leave(), cathyRoom.leave()]);
+    await server2.close();
+  });
+
+  test('server restart grace period waits for previous broadcaster while new and existing players stay in connecting state', async () => {
+    const world = new MockEnvironment(clock);
+    const clientTimerClock = new MockClock({ autoAdvance: false });
+    const serverGraceClock = new MockClock({ autoAdvance: false });
+    const serverOpts = {
+      defaultBaseUrlApproval: 'persisted' as const,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      broadcasterReconnectGraceMs: 5_000,
+    };
+    const { server } = createLobbyServer(world, serverOpts);
+    const address = await server.listen();
+    const baseUrl = 'https://recover-grace-return.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'grace-ret-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: clientTimerClock,
+        reconnectBaseDelayMs: 3_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'grace-ret-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: clientTimerClock,
+        reconnectBaseDelayMs: 1_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Grace Return Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    const bobState = bobRoom.defineState(roomDefaults);
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    await aliceState.ordered.log.push('before-restart');
+    await clock.advanceUntilIdle();
+
+    // Shut down server -> preserves rooms.broadcaster_client_id = aliceRoom.clientId.
+    await server.close();
+    await clock.advanceUntilIdle();
+
+    // Keep playing P2P while server is down.
+    const pOffline = aliceState.ordered.log.push('during-outage');
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+
+    // Start restarted server with manual grace clock (5s grace period).
+    const { server: server2 } = createLobbyServer(world, {
+      ...serverOpts,
+      clock: serverGraceClock.api(),
+    });
+    await server2.listen();
+
+    // Brand new player Cathy joins BEFORE Alice reconnects!
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'grace-ret-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+    const cathyState = cathyRoom.defineState(roomDefaults);
+
+    let cathyBroadcasterReady = false;
+    let cathyStateReady = false;
+    const cathyWaitBc = cathyRoom.waitForBroadcaster().then(() => {
+      cathyBroadcasterReady = true;
+    });
+    const cathyWaitState = cathyState.ready.then(() => {
+      cathyStateReady = true;
+    });
+
+    // Bob also reconnects at t=1s BEFORE Alice (t=3s).
+    const bobConnected = new Promise<void>((resolve) => {
+      bobRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+    await clientTimerClock.advanceBy(1_000);
+    // Let Bob's async DB-backed room.join complete on server2.
+    for (let i = 0; i < 10 && bobRoom.broadcasterClientId !== null; i++) {
+      await new Promise((r) => setImmediate(r));
+      await clock.advanceUntilIdle();
+    }
+
+    // Even 3s into the 5s grace period, neither Cathy nor Bob is prematurely elected!
+    await serverGraceClock.advanceBy(3_000);
+    await clock.advanceUntilIdle();
+    expect(cathyRoom.broadcasterClientId).toBeNull();
+    expect(cathyRoom.isBroadcaster).toBe(false);
+    expect(cathyRoom.connectionStatus).toBe('reconnecting');
+    expect(cathyBroadcasterReady).toBe(false);
+    expect(cathyStateReady).toBe(false);
+    expect(bobRoom.broadcasterClientId).toBeNull();
+    expect(bobRoom.isBroadcaster).toBe(false);
+    expect(bobRoom.connectionStatus).toBe('reconnecting');
+
+    // Now Alice (previous broadcaster) reconnects at t=3s (before the 5s grace timeout)!
+    const aliceConnected = new Promise<void>((resolve) => {
+      aliceRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+    await clientTimerClock.advanceBy(2_000);
+    await Promise.all([aliceConnected, bobConnected, cathyWaitBc, cathyWaitState]);
+    await pOffline;
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceState.flush(),
+      bobState.flush(),
+      cathyState.flush(),
+    ]);
+
+    // Alice was restored as broadcaster, Bob and Cathy connected to Alice, and all state synced!
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    expect(bobRoom.broadcasterClientId).toBe(aliceRoom.clientId);
+    expect(cathyRoom.broadcasterClientId).toBe(aliceRoom.clientId);
+    expect(cathyRoom.connectionStatus).toBe('connected');
+    expect(cathyBroadcasterReady).toBe(true);
+    expect(cathyStateReady).toBe(true);
+    expect(aliceState.persistedSeq).toBe(2);
+    expect(cathyState.log.get()).toEqual(['before-restart', 'during-outage']);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave(), cathyRoom.leave()]);
+    await server2.close();
+  });
+
+  test('server restart grace period elects waiting peer as broadcaster after grace timeout expires', async () => {
+    const world = new MockEnvironment(clock);
+    const clientTimerClock = new MockClock({ autoAdvance: false });
+    const serverGraceClock = new MockClock({ autoAdvance: false });
+    const serverOpts = {
+      defaultBaseUrlApproval: 'persisted' as const,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      broadcasterReconnectGraceMs: 5_000,
+    };
+    const { server } = createLobbyServer(world, serverOpts);
+    const address = await server.listen();
+    const baseUrl = 'https://recover-grace-timeout.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'grace-to-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: clientTimerClock,
+        reconnectBaseDelayMs: 60_000,
+        maxReconnectAttempts: 3,
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'grace-to-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: clientTimerClock,
+        reconnectBaseDelayMs: 1_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Grace Timeout Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    const bobState = bobRoom.defineState(roomDefaults);
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    await aliceState.ordered.log.push('before-restart');
+    await clock.advanceUntilIdle();
+
+    // Shut down server, exchange an event over P2P, then Alice disappears permanently!
+    await server.close();
+    await clock.advanceUntilIdle();
+
+    aliceState.ordered.log.push('survived-grace-timeout').catch(() => {});
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    expect(bobState.log.get()).toEqual([
+      'before-restart',
+      'survived-grace-timeout',
+    ]);
+
+    // Alice never comes back (leaves locally while server is down).
+    await aliceRoom.leave();
+
+    // Restart server with 5s grace window.
+    const { server: server2 } = createLobbyServer(world, {
+      ...serverOpts,
+      clock: serverGraceClock.api(),
+    });
+    await server2.listen();
+
+    const bobConnected = new Promise<void>((resolve) => {
+      bobRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+
+    // Bob reconnects at t=1s, followed by a new player Cathy joining.
+    await clientTimerClock.advanceBy(1_000);
+    await clock.advanceUntilIdle();
+
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'grace-to-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+    const cathyState = cathyRoom.defineState(roomDefaults);
+    const cathyWaitBc = cathyRoom.waitForBroadcaster();
+    const cathyWaitState = cathyState.ready;
+
+    // At 4,999ms into the grace window, both are still waiting for Alice.
+    await serverGraceClock.advanceBy(4_999);
+    await clock.advanceUntilIdle();
+    expect(bobRoom.broadcasterClientId).toBeNull();
+    expect(cathyRoom.broadcasterClientId).toBeNull();
+
+    // At 5,000ms the grace period expires -> Bob is elected broadcaster and flushes P2P events!
+    await serverGraceClock.advanceBy(1);
+    await Promise.all([bobConnected, cathyWaitBc, cathyWaitState]);
+    await clock.advanceUntilIdle();
+    await Promise.all([bobState.flush(), cathyState.flush()]);
+
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(bobState.persistedSeq).toBe(2);
+    expect(cathyRoom.broadcasterClientId).toBe(bobRoom.clientId);
+    expect(cathyRoom.connectionStatus).toBe('connected');
+    expect(cathyState.log.get()).toEqual([
+      'before-restart',
+      'survived-grace-timeout',
+    ]);
+
+    await Promise.all([bobRoom.leave(), cathyRoom.leave()]);
+    await server2.close();
+  });
+
+  test('p2p_only room keeps playing through server restart, preserves monotonic room.now(), and accepts new players once reconnected', async () => {
+    const world = new MockEnvironment(clock);
+    const clientTimerClock = new MockClock({ autoAdvance: false });
+    const serverGraceClock = new MockClock({ autoAdvance: false });
+    const serverOpts = {
+      defaultBaseUrlApproval: 'p2p_only' as const,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      broadcasterReconnectGraceMs: 20_000,
+    };
+    const { server } = createLobbyServer(world, serverOpts);
+    const address = await server.listen();
+    const baseUrl = 'https://recover-p2p-restart.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'p2prestart-alice',
+      'alice',
+      {
+        latency: 10,
+        clock: clientTimerClock,
+        reconnectBaseDelayMs: 4_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'p2prestart-bob',
+      'bob',
+      {
+        latency: 10,
+        clock: clientTimerClock,
+        reconnectBaseDelayMs: 4_000,
+        maxReconnectAttempts: 6,
+      }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'P2P Restart Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState(roomDefaults);
+    const bobState = bobRoom.defineState(roomDefaults);
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    await aliceState.ordered.log.push('p2p-initial');
+    await aliceRoom.description.set('Level 1');
+    await clock.advanceUntilIdle();
+
+    // Advance play time by 60 seconds before the server restarts.
+    await clock.advanceBy(60_000);
+    await clientTimerClock.advanceBy(60_000);
+    const timeBeforeRestart = aliceRoom.now();
+    expect(timeBeforeRestart).toBeGreaterThanOrEqual(60_000);
+
+    // Shut down Lobby server while Alice & Bob keep playing over P2P.
+    await server.close();
+    await clock.advanceUntilIdle();
+    expect(aliceRoom.isServerWsConnected).toBe(false);
+    expect(bobRoom.isServerWsConnected).toBe(false);
+
+    // Raw P2P mesh messages, SharedState, and room.description all keep working offline!
+    const bobReceivedRaw: unknown[] = [];
+    bobRoom.mesh.onMessage((_from, channel, data) => {
+      if (channel === 'ordered' && data && typeof data === 'object' && 'frame' in data) {
+        bobReceivedRaw.push(data);
+      }
+    });
+    aliceRoom.mesh.broadcast('ordered', { frame: 42 });
+    await aliceState.ordered.log.push('p2p-during-outage');
+    await bobState.topic.set('p2p-offline-topic');
+    const descSyncPromise = aliceRoom.description.set('Level 5');
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+
+    expect(bobReceivedRaw).toEqual([{ frame: 42 }]);
+    expect(bobState.log.get()).toEqual(['p2p-initial', 'p2p-during-outage']);
+    expect(aliceState.topic.get()).toBe('p2p-offline-topic');
+    expect(bobRoom.description.get()).toBe('Level 5');
+
+    // Restart Lobby server (20s startup-anchored grace window).
+    const { server: server2 } = createLobbyServer(world, {
+      ...serverOpts,
+      clock: serverGraceClock.api(),
+    });
+    await server2.listen();
+
+    // 2s after server2 starts, new player Cathy joins -> waits for Alice!
+    await serverGraceClock.advanceBy(2_000);
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'p2prestart-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+    const cathyState = cathyRoom.defineState(roomDefaults);
+    let cathyReady = false;
+    const cathyWaitAll = Promise.all([
+      cathyRoom.waitForBroadcaster(),
+      cathyState.ready,
+    ]).then(() => {
+      cathyReady = true;
+    });
+
+    await clock.advanceUntilIdle();
+    expect(cathyRoom.broadcasterClientId).toBeNull();
+    expect(cathyReady).toBe(false);
+
+    // At t+4s, Alice & Bob reconnect to server2 -> Alice is restored, Cathy connects to full mesh!
+    const aliceReconnected = new Promise<void>((resolve) => {
+      aliceRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+    const bobReconnected = new Promise<void>((resolve) => {
+      bobRoom.onConnectionChange((ev) => {
+        if (ev.status === 'connected') resolve();
+      });
+    });
+
+    await clientTimerClock.advanceBy(4_000);
+    await Promise.all([aliceReconnected, bobReconnected, cathyWaitAll, descSyncPromise]);
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId, cathyRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId, cathyRoom.clientId]),
+      cathyRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId, cathyRoom.clientId]),
+    ]);
+
+    // Cathy received live p2p_only state, room.description synced, and room.now() stayed monotonic!
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    expect(cathyRoom.broadcasterClientId).toBe(aliceRoom.clientId);
+    expect(cathyState.log.get()).toEqual(['p2p-initial', 'p2p-during-outage']);
+    expect(cathyState.topic.get()).toBe('p2p-offline-topic');
+    expect(aliceRoom.now()).toBeGreaterThanOrEqual(timeBeforeRestart);
+    expect(bobRoom.now()).toBeGreaterThanOrEqual(timeBeforeRestart);
+    expect(cathyRoom.now()).toBeGreaterThanOrEqual(timeBeforeRestart);
+
+    // Raw P2P messages work seamlessly between all 3 players including Cathy!
+    const cathyReceivedRaw: unknown[] = [];
+    const gotFromAlice = new Promise<void>((resolve) => {
+      cathyRoom.mesh.onMessage((_from, channel, data) => {
+        if (channel === 'ordered' && data && typeof data === 'object' && 'frame' in data) {
+          cathyReceivedRaw.push(data);
+          resolve();
+        }
+      });
+    });
+    aliceRoom.mesh.broadcast('ordered', { frame: 99 });
+    await gotFromAlice;
+    expect(cathyReceivedRaw).toEqual([{ frame: 99 }]);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave(), cathyRoom.leave()]);
+    await server2.close();
+  });
+
+  test('server restart grace period is measured from server startup rather than new client join time', async () => {
+    const world = new MockEnvironment(clock);
+    const serverGraceClock = new MockClock({ autoAdvance: false });
+    const serverOpts = {
+      defaultBaseUrlApproval: 'p2p_only' as const,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+      broadcasterReconnectGraceMs: 5_000,
+    };
+    const { server } = createLobbyServer(world, serverOpts);
+    const address = await server.listen();
+    const baseUrl = 'https://recover-grace-startup.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'gracestart-alice',
+      'alice',
+      { latency: 10 }
+    );
+    const roomA = await alice.sdk.createRoom({
+      name: 'Grace Startup Room A',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const roomB = await alice.sdk.createRoom({
+      name: 'Grace Startup Room B',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoomA = await alice.sdk.joinRoom({ roomId: roomA.id });
+    const aliceRoomB = await alice.sdk.joinRoom({ roomId: roomB.id });
+
+    // Shut down server (preserving broadcaster_client_id for both rooms) and drop Alice locally.
+    await server.close();
+    await aliceRoomA.leave();
+    await aliceRoomB.leave();
+
+    // Start restarted server with 5s grace window anchored to startup.
+    const { server: server2 } = createLobbyServer(world, {
+      ...serverOpts,
+      clock: serverGraceClock.api(),
+    });
+    await server2.listen();
+
+    // Advance 2s since startup BEFORE Bob joins roomA -> Bob must only wait 3s (not 5s)!
+    await serverGraceClock.advanceBy(2_000);
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'gracestart-bob',
+      'bob',
+      { latency: 10 }
+    );
+    const bobRoomA = await bob.sdk.joinRoom({ roomId: roomA.id });
+    const bobPromoted = new Promise<void>((resolve) => {
+      bobRoomA.onBroadcasterChange((id) => {
+        if (id === bobRoomA.clientId) resolve();
+      });
+    });
+
+    // At 4,999ms since startup (2,999ms after Bob joined): still waiting.
+    await serverGraceClock.advanceBy(2_999);
+    await clock.advanceUntilIdle();
+    expect(bobRoomA.broadcasterClientId).toBeNull();
+
+    // At 5,000ms since startup (3,000ms after Bob joined): grace window expires -> Bob promoted!
+    await serverGraceClock.advanceBy(1);
+    await bobPromoted;
+    expect(bobRoomA.isBroadcaster).toBe(true);
+
+    // Joining roomB AFTER the 5s startup window already elapsed -> immediate election, ZERO wait!
+    const bobRoomB = await bob.sdk.joinRoom({ roomId: roomB.id });
+    expect(bobRoomB.isBroadcaster).toBe(true);
+    expect(bobRoomB.connectionStatus).toBe('connected');
+
+    await Promise.all([bobRoomA.leave(), bobRoomB.leave()]);
+    await server2.close();
   });
 });

@@ -282,6 +282,16 @@ export const migrations: Migration[] = [
       `);
     },
   },
+  {
+    version: 9,
+    description:
+      'Add broadcaster_client_id column on rooms for server restart reconnect grace period',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN broadcaster_client_id TEXT NULL;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {

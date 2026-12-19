@@ -64,6 +64,13 @@ export interface SignalingHandlerConfig {
   wsHeartbeatIntervalMs?: number;
   /** Minimum cooldown (ms) between non-manual broadcaster transfers (default 60000). */
   broadcasterSwitchCooldownMs?: number;
+  /**
+   * Grace period (ms) since server startup to wait for a room's previous
+   * broadcaster to reconnect before electing another peer (default 20000).
+   * Should be at least as long as the client's `reconnectMaxDelayMs` (15000).
+   * Set to 0 to immediately elect the first reconnecting peer.
+   */
+  broadcasterReconnectGraceMs?: number;
 }
 
 interface TrafficSample {
@@ -115,6 +122,8 @@ interface RoomRuntimeState {
   relayAllowed: boolean;
   peers: Map<string, ConnectedClient>;
   broadcasterClientId: string | null;
+  expectedBroadcasterClientId: string | null;
+  broadcasterGraceTimerId: number | null;
   epoch: number;
   lastSeq: number;
   reportedPeerCount: number;
@@ -183,6 +192,8 @@ export class SignalingHandler {
   #statsRateWindowMs: number;
   #wsHeartbeatIntervalMs: number;
   #broadcasterSwitchCooldownMs: number;
+  #broadcasterReconnectGraceMs: number;
+  #shuttingDown: boolean = false;
   #clients: Map<string, ConnectedClient> = new Map();
   #rooms: Map<number, RoomRuntimeState> = new Map();
   #lastKnownPlayTimeMs: Map<number, number> = new Map();
@@ -216,6 +227,8 @@ export class SignalingHandler {
     this.#wsHeartbeatIntervalMs = config.wsHeartbeatIntervalMs ?? 0;
     this.#broadcasterSwitchCooldownMs =
       config.broadcasterSwitchCooldownMs ?? 60_000;
+    this.#broadcasterReconnectGraceMs =
+      config.broadcasterReconnectGraceMs ?? 20_000;
   }
 
   attach(wss: WebSocketServerInterface): void {
@@ -252,11 +265,34 @@ export class SignalingHandler {
     }
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    this.#shuttingDown = true;
     this.#stopStatsStreamTimer();
     if (this.#heartbeatTimerId !== null) {
       this.#clock.clearInterval(this.#heartbeatTimerId);
       this.#heartbeatTimerId = null;
+    }
+    const playTimeUpdates: Promise<unknown>[] = [];
+    for (const roomState of this.#rooms.values()) {
+      if (roomState.broadcasterGraceTimerId !== null) {
+        this.#clock.clearTimeout(roomState.broadcasterGraceTimerId);
+        roomState.broadcasterGraceTimerId = null;
+      }
+      const frozenPlayTimeMs = this.#getRoomPlayTime(roomState);
+      roomState.accumulatedPlayTimeMs = frozenPlayTimeMs;
+      roomState.activeClockStartMs = null;
+      if (frozenPlayTimeMs > 0) {
+        playTimeUpdates.push(
+          this.#config.db
+            .query(
+              `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1) WHERE id = $2;`,
+              [frozenPlayTimeMs, roomState.roomId]
+            )
+            .catch(() => {
+              // Ignore DB errors during shutdown.
+            })
+        );
+      }
     }
     for (const sub of Array.from(this.#statsSubscribers)) {
       if (sub.readyState === 1) {
@@ -270,6 +306,9 @@ export class SignalingHandler {
       }
     }
     this.#serverStatsSubscribers.clear();
+    if (playTimeUpdates.length > 0) {
+      await Promise.all(playTimeUpdates);
+    }
   }
 
   getActivePlayerCount(roomId: number): number {
@@ -1119,6 +1158,24 @@ export class SignalingHandler {
     };
   }
 
+  async #loadRoomBootstrap(
+    roomId: number,
+    loadLastSeq: boolean
+  ): Promise<{ lastSeq: number; previousBroadcasterClientId: string | null }> {
+    const [lastSeq, bcRes] = await Promise.all([
+      loadLastSeq ? this.#loadRoomLastSeq(roomId) : Promise.resolve(0),
+      this.#config.db.query<{ broadcaster_client_id: string | null }>(
+        `SELECT broadcaster_client_id FROM rooms WHERE id = $1;`,
+        [roomId]
+      ),
+    ]);
+    return {
+      lastSeq,
+      previousBroadcasterClientId:
+        bcRes.rows[0]?.broadcaster_client_id ?? null,
+    };
+  }
+
   async #loadRoomLastSeq(roomId: number): Promise<number> {
     const res = await this.#config.db.query<{ max_seq: number | null }>(
       `SELECT MAX(
@@ -1544,19 +1601,41 @@ export class SignalingHandler {
     const relayAllowed =
       effectiveApproval === 'relayed' || effectiveApproval === 'persisted';
     const persistenceAllowed = effectiveApproval === 'persisted';
-    const initialLastSeq =
-      !this.#rooms.has(room.id) && room.persistence_mode === 'persisted'
-        ? await this.#loadRoomLastSeq(room.id)
+    const bootstrap = !this.#rooms.has(room.id)
+      ? await this.#loadRoomBootstrap(
+          room.id,
+          room.persistence_mode === 'persisted'
+        )
+      : null;
+
+    const reportedRoomTime =
+      typeof joinPayload.roomTime === 'number' &&
+      Number.isFinite(joinPayload.roomTime) &&
+      joinPayload.roomTime > 0
+        ? Math.floor(joinPayload.roomTime)
         : 0;
 
     // Synchronously acquire or initialize room runtime state after all awaits
     // to prevent split-brain when multiple peers join or reconnect concurrently.
     let roomState = this.#rooms.get(room.id);
+    const nowMs = this.#clock.performance.now();
+    const graceRemainingMs = Math.max(
+      0,
+      this.#broadcasterReconnectGraceMs - Math.max(0, nowMs - this.#startedAtMs)
+    );
     if (!roomState) {
+      const hadPreviousBroadcaster = Boolean(
+        bootstrap?.previousBroadcasterClientId
+      );
       const initialPlayTimeMs = Math.max(
         Number(room.play_time_ms ?? 0),
-        this.#lastKnownPlayTimeMs.get(room.id) ?? 0
+        this.#lastKnownPlayTimeMs.get(room.id) ?? 0,
+        hadPreviousBroadcaster ? reportedRoomTime : 0
       );
+      const expectedBroadcasterClientId =
+        graceRemainingMs > 0
+          ? (bootstrap?.previousBroadcasterClientId ?? null)
+          : null;
       roomState = {
         roomId: room.id,
         baseUrl: room.base_url || '(direct)',
@@ -1565,12 +1644,14 @@ export class SignalingHandler {
         relayAllowed,
         peers: new Map(),
         broadcasterClientId: null,
+        expectedBroadcasterClientId,
+        broadcasterGraceTimerId: null,
         epoch: room.broadcaster_epoch,
-        lastSeq: initialLastSeq,
+        lastSeq: bootstrap?.lastSeq ?? 0,
         reportedPeerCount: 0,
         accumulatedPlayTimeMs: initialPlayTimeMs,
-        activeClockStartMs: this.#clock.performance.now(),
-        lastBroadcasterChangeAtMs: this.#clock.performance.now(),
+        activeClockStartMs: nowMs,
+        lastBroadcasterChangeAtMs: nowMs,
         rankedPeers: [],
       };
       this.#rooms.set(room.id, roomState);
@@ -1578,7 +1659,7 @@ export class SignalingHandler {
       roomState.relayAllowed = relayAllowed;
       roomState.persistenceAllowed = persistenceAllowed;
       if (roomState.activeClockStartMs === null) {
-        roomState.activeClockStartMs = this.#clock.performance.now();
+        roomState.activeClockStartMs = nowMs;
       }
     }
 
@@ -1590,26 +1671,61 @@ export class SignalingHandler {
     );
     client.rooms.add(room.id);
 
-    // Nominate broadcaster synchronously if the room currently has none.
+    // Nominate broadcaster synchronously if the room currently has none,
+    // respecting any post-restart grace window remaining since server startup.
     let promotedBroadcaster = false;
+    let notifyWaitingPeersOfBroadcaster = false;
     if (!roomState.broadcasterClientId) {
-      roomState.epoch += 1;
-      roomState.broadcasterClientId = client.clientId;
-      roomState.lastBroadcasterChangeAtMs = this.#clock.performance.now();
-      promotedBroadcaster = true;
+      if (
+        roomState.expectedBroadcasterClientId &&
+        roomState.expectedBroadcasterClientId !== client.clientId &&
+        graceRemainingMs > 0
+      ) {
+        if (roomState.broadcasterGraceTimerId === null) {
+          roomState.broadcasterGraceTimerId = this.#clock.setTimeout(() => {
+            void this.#handleBroadcasterGraceTimeout(room.id);
+          }, graceRemainingMs);
+        }
+      } else {
+        if (roomState.broadcasterGraceTimerId !== null) {
+          this.#clock.clearTimeout(roomState.broadcasterGraceTimerId);
+          roomState.broadcasterGraceTimerId = null;
+        }
+        const wasWaitingForPrevious =
+          roomState.expectedBroadcasterClientId === client.clientId;
+        if (wasWaitingForPrevious && reportedRoomTime > 0) {
+          const currentPlayTime = this.#getRoomPlayTime(roomState);
+          if (reportedRoomTime > currentPlayTime) {
+            roomState.accumulatedPlayTimeMs = reportedRoomTime;
+            roomState.activeClockStartMs = nowMs;
+          }
+        }
+        roomState.expectedBroadcasterClientId = null;
+        roomState.epoch += 1;
+        roomState.broadcasterClientId = client.clientId;
+        roomState.lastBroadcasterChangeAtMs = nowMs;
+        promotedBroadcaster = true;
+        notifyWaitingPeersOfBroadcaster =
+          wasWaitingForPrevious && roomState.peers.size > 1;
+      }
     }
     const assignedEpoch = roomState.epoch;
+    const roomTime = this.#getRoomPlayTime(roomState);
     if (promotedBroadcaster) {
       await this.#config.db.query(
-        `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
-        [assignedEpoch, room.id]
+        `UPDATE rooms
+         SET broadcaster_epoch = $1,
+             broadcaster_client_id = $2,
+             play_time_ms = GREATEST(play_time_ms, $3),
+             updated_at = now()
+         WHERE id = $4;`,
+        [assignedEpoch, roomState.broadcasterClientId, roomTime, room.id]
       );
     }
 
     const peers = Array.from(roomState.peers.values()).map((peer) =>
       this.#toPeerDirectoryEntry(peer)
     );
-    const roomTime = this.#getRoomPlayTime(roomState);
 
     this.#send<RoomJoinedPayload>(client.socket, {
       v: PROTOCOL_VERSION,
@@ -1646,7 +1762,63 @@ export class SignalingHandler {
         });
       }
     }
+    if (notifyWaitingPeersOfBroadcaster) {
+      const assignedPayload: BroadcasterAssignedPayload = {
+        broadcasterClientId: roomState.broadcasterClientId,
+        epoch: roomState.epoch,
+        roomTime,
+      };
+      for (const [peerClientId, peer] of roomState.peers) {
+        if (peerClientId === client.clientId) continue;
+        this.#send<BroadcasterAssignedPayload>(peer.socket, {
+          v: PROTOCOL_VERSION,
+          type: 'broadcaster.assigned',
+          roomId: room.id,
+          payload: assignedPayload,
+        });
+      }
+    }
     this.#broadcastStatsUpdate();
+  }
+
+  async #handleBroadcasterGraceTimeout(roomId: number): Promise<void> {
+    if (this.#shuttingDown) {
+      return;
+    }
+    const roomState = this.#rooms.get(roomId);
+    if (!roomState) {
+      return;
+    }
+    roomState.broadcasterGraceTimerId = null;
+    roomState.expectedBroadcasterClientId = null;
+    if (roomState.broadcasterClientId !== null) {
+      return;
+    }
+    const nextPeer = roomState.peers.values().next().value as
+      | ConnectedClient
+      | undefined;
+    if (nextPeer) {
+      roomState.epoch += 1;
+      roomState.broadcasterClientId = nextPeer.clientId;
+      roomState.lastBroadcasterChangeAtMs = this.#clock.performance.now();
+      await this.#config.db.query(
+        `UPDATE rooms
+         SET broadcaster_epoch = $1,
+             broadcaster_client_id = $2,
+             updated_at = now()
+         WHERE id = $3;`,
+        [roomState.epoch, roomState.broadcasterClientId, roomId]
+      );
+      this.#broadcastBroadcasterAssigned(roomState);
+    } else {
+      await this.#config.db.query(
+        `UPDATE rooms SET broadcaster_client_id = NULL WHERE id = $1;`,
+        [roomId]
+      );
+      if (roomState.peers.size === 0) {
+        this.#rooms.delete(roomId);
+      }
+    }
   }
 
   #handleSignal(client: ConnectedClient, msg: WireMessage): void {
@@ -1761,6 +1933,19 @@ export class SignalingHandler {
       return;
     }
     if (
+      roomState.expectedBroadcasterClientId &&
+      roomState.expectedBroadcasterClientId !== client.clientId
+    ) {
+      this.#sendError(
+        client.socket,
+        409,
+        'Waiting for previous broadcaster to reconnect',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    if (
       roomState.broadcasterClientId &&
       roomState.peers.has(roomState.broadcasterClientId) &&
       roomState.broadcasterClientId !== client.clientId
@@ -1774,12 +1959,21 @@ export class SignalingHandler {
       );
       return;
     }
+    if (roomState.broadcasterGraceTimerId !== null) {
+      this.#clock.clearTimeout(roomState.broadcasterGraceTimerId);
+      roomState.broadcasterGraceTimerId = null;
+    }
+    roomState.expectedBroadcasterClientId = null;
     roomState.epoch += 1;
     roomState.broadcasterClientId = client.clientId;
     roomState.lastBroadcasterChangeAtMs = this.#clock.performance.now();
     await this.#config.db.query(
-      `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
-      [roomState.epoch, roomState.roomId]
+      `UPDATE rooms
+       SET broadcaster_epoch = $1,
+           broadcaster_client_id = $2,
+           updated_at = now()
+       WHERE id = $3;`,
+      [roomState.epoch, roomState.broadcasterClientId, roomState.roomId]
     );
     this.#broadcastBroadcasterAssigned(roomState);
   }
@@ -1854,8 +2048,12 @@ export class SignalingHandler {
     roomState.broadcasterClientId = targetClientId;
     roomState.lastBroadcasterChangeAtMs = now;
     await this.#config.db.query(
-      `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
-      [roomState.epoch, roomState.roomId]
+      `UPDATE rooms
+       SET broadcaster_epoch = $1,
+           broadcaster_client_id = $2,
+           updated_at = now()
+       WHERE id = $3;`,
+      [roomState.epoch, roomState.broadcasterClientId, roomState.roomId]
     );
     if (msg.id) {
       this.#send<BroadcasterAssignedPayload>(client.socket, {
@@ -1876,6 +2074,7 @@ export class SignalingHandler {
     const payload: BroadcasterAssignedPayload = {
       broadcasterClientId: roomState.broadcasterClientId,
       epoch: roomState.epoch,
+      roomTime: this.#getRoomPlayTime(roomState),
     };
     for (const peer of roomState.peers.values()) {
       this.#send<BroadcasterAssignedPayload>(peer.socket, {
@@ -2279,8 +2478,12 @@ export class SignalingHandler {
         roomState.broadcasterClientId = nextPeer.clientId;
         roomState.lastBroadcasterChangeAtMs = this.#clock.performance.now();
         await this.#config.db.query(
-          `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
-          [roomState.epoch, roomId]
+          `UPDATE rooms
+           SET broadcaster_epoch = $1,
+               broadcaster_client_id = $2,
+               updated_at = now()
+           WHERE id = $3;`,
+          [roomState.epoch, roomState.broadcasterClientId, roomId]
         );
         this.#broadcastBroadcasterAssigned(roomState);
       } else {
@@ -2293,7 +2496,10 @@ export class SignalingHandler {
           Math.max(this.#lastKnownPlayTimeMs.get(roomId) ?? 0, frozenPlayTimeMs)
         );
         await this.#config.db.query(
-          `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1) WHERE id = $2;`,
+          `UPDATE rooms
+           SET play_time_ms = GREATEST(play_time_ms, $1),
+               broadcaster_client_id = NULL
+           WHERE id = $2;`,
           [frozenPlayTimeMs, roomId]
         );
         if (roomState.peers.size === 0) {
@@ -2308,12 +2514,24 @@ export class SignalingHandler {
         roomId,
         Math.max(this.#lastKnownPlayTimeMs.get(roomId) ?? 0, frozenPlayTimeMs)
       );
-      await this.#config.db.query(
-        `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1) WHERE id = $2;`,
-        [frozenPlayTimeMs, roomId]
-      );
-      if (roomState.peers.size === 0) {
-        this.#rooms.delete(roomId);
+      if (roomState.expectedBroadcasterClientId !== null) {
+        // Still waiting in post-restart grace period for the previous broadcaster;
+        // preserve broadcaster_client_id until the grace timer expires.
+        await this.#config.db.query(
+          `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1) WHERE id = $2;`,
+          [frozenPlayTimeMs, roomId]
+        );
+      } else {
+        await this.#config.db.query(
+          `UPDATE rooms
+           SET play_time_ms = GREATEST(play_time_ms, $1),
+               broadcaster_client_id = NULL
+           WHERE id = $2;`,
+          [frozenPlayTimeMs, roomId]
+        );
+        if (roomState.peers.size === 0) {
+          this.#rooms.delete(roomId);
+        }
       }
     }
     this.#broadcastStatsUpdate();
@@ -2325,6 +2543,13 @@ export class SignalingHandler {
     }
     client.closed = true;
     this.#clients.delete(client.clientId);
+    if (this.#shuttingDown) {
+      // Preserve rooms.broadcaster_client_id and broadcaster_epoch across
+      // graceful server restarts so the restarted instance can wait for the
+      // previous broadcaster to reconnect.
+      client.rooms.clear();
+      return;
+    }
     const joinedRooms = Array.from(client.rooms);
     for (const roomId of joinedRooms) {
       await this.#removeClientFromRoom(client, roomId, false);

@@ -100,6 +100,7 @@ interface ServerConfig {
   statsRateWindowMs?: number;
   wsHeartbeatIntervalMs?: number;
   broadcasterSwitchCooldownMs?: number;
+  broadcasterReconnectGraceMs?: number;
   iceServers?: RTCIceServer[];
   allowedOrigins?: string[];
   hostname?: string;
@@ -235,6 +236,7 @@ export class Server {
       statsRateWindowMs: this.#config.statsRateWindowMs,
       wsHeartbeatIntervalMs: this.#config.wsHeartbeatIntervalMs,
       broadcasterSwitchCooldownMs: this.#config.broadcasterSwitchCooldownMs,
+      broadcasterReconnectGraceMs: this.#config.broadcasterReconnectGraceMs,
     });
     this.#maintenanceHandler = new MaintenanceHandler({
       db: this.#config.db,
@@ -278,9 +280,9 @@ export class Server {
     });
   }
 
-  close(): Promise<Error> {
+  async close(): Promise<Error> {
     this.#maintenanceHandler.stop();
-    this.#signalingHandler.stop();
+    await this.#signalingHandler.stop();
     return new Promise((resolve) => {
       const closeHttp = () => {
         this.#server.close(resolve);

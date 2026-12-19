@@ -205,6 +205,19 @@ export interface RoomConnectionEvent {
   attempt: number;
 }
 
+export interface RoomStateDivergedEvent {
+  /** Highest ordered sequence number tentatively applied locally before divergence. */
+  localLastSeq: number;
+  /** Highest sequence number confirmed persisted before the disconnect. */
+  previousPersistedSeq: number;
+  /** Authoritative sequence number currently persisted on the server. */
+  serverLastSeq: number;
+  /** Current authoritative broadcaster clientId. */
+  broadcasterClientId: string | null;
+  /** Current authoritative broadcaster epoch. */
+  epoch: number;
+}
+
 export interface PeerPingUpdateEvent {
   clientId: string;
   userId?: number;
@@ -278,8 +291,10 @@ export interface LobbyClientConfig {
   autoStatsReporting?: boolean;
   broadcasterOnlyWs?: boolean;
   reconnectBaseDelayMs?: number;
+  reconnectMaxDelayMs?: number;
   maxReconnectAttempts?: number;
   reconnectStepTimeoutMs?: number;
+  maxUnpersistedEvents?: number;
   wsKeepaliveIntervalMs?: number;
   peerPingIntervalMs?: number;
   maxPeerPingBytes?: number;
@@ -409,6 +424,7 @@ export class LobbyRoom {
   #reconnecting: boolean = false;
   #connectionStatus: RoomConnectionStatus = 'connected';
   #reconnectBaseDelayMs: number;
+  #reconnectMaxDelayMs: number;
   #maxReconnectAttempts: number;
   #reconnectStepTimeoutMs: number;
   #wsKeepaliveIntervalMs: number;
@@ -452,6 +468,9 @@ export class LobbyRoom {
     (broadcasterClientId: string | null, epoch: number) => void
   > = new Set();
   #connectionListeners: Set<(event: RoomConnectionEvent) => void> = new Set();
+  #stateDivergedListeners: Set<(event: RoomStateDivergedEvent) => void> =
+    new Set();
+  #broadcasterAssignWaiter: ((clientId: string | null) => void) | null = null;
   #leaveListeners: Set<() => void> = new Set();
   #descriptionValue: string | null = null;
   #descriptionPersistedValue: string | null = null;
@@ -500,8 +519,10 @@ export class LobbyRoom {
     autoStatsReporting: boolean;
     broadcasterOnlyWs: boolean;
     reconnectBaseDelayMs: number;
+    reconnectMaxDelayMs: number;
     maxReconnectAttempts: number;
     reconnectStepTimeoutMs: number;
+    maxUnpersistedEvents?: number;
     wsKeepaliveIntervalMs: number;
     peerPingIntervalMs: number;
     maxPeerPingBytes: number;
@@ -554,9 +575,14 @@ export class LobbyRoom {
     this.#hlc = new HybridLogicalClock(this.#clientId, this.#timeSync);
     this.#broadcasterClientId = params.joined.broadcasterClientId;
     this.#epoch = params.joined.epoch;
+    if (this.#broadcasterClientId === null) {
+      // Server is in post-restart grace period waiting for the previous broadcaster.
+      this.#connectionStatus = 'reconnecting';
+    }
     this.#relayAllowed = params.joined.relayAllowed ?? true;
     this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
     this.#reconnectBaseDelayMs = params.reconnectBaseDelayMs;
+    this.#reconnectMaxDelayMs = params.reconnectMaxDelayMs;
     this.#maxReconnectAttempts = params.maxReconnectAttempts;
     this.#reconnectStepTimeoutMs = params.reconnectStepTimeoutMs;
     this.#wsKeepaliveIntervalMs = params.wsKeepaliveIntervalMs;
@@ -742,6 +768,13 @@ export class LobbyRoom {
       ) {
         this.#onDescriptionBroadcasterSync();
       }
+      if (
+        !this.#reconnecting &&
+        this.#connectionStatus !== 'connected' &&
+        peer.clientId === this.#broadcasterClientId
+      ) {
+        this.#setConnectionStatus('connected', undefined, 0);
+      }
     });
 
     this.#mesh.onPeerLeft((leftClientId) => {
@@ -803,6 +836,16 @@ export class LobbyRoom {
           this.#commitEventsToServer(epoch, events),
         commitSnapshotToServer: (epoch, lastSeq, serialized, watermark) =>
           this.#commitSnapshotToServer(epoch, lastSeq, serialized, watermark),
+        isServerWsConnected: () => this.isServerWsConnected,
+        onPersistenceDesync: () => {
+          if (!this.#left && !this.#reconnecting) {
+            this.#logger.warn(
+              'server event sequence mismatch during commit; rejoining room to resync'
+            );
+            void this.#recoverBroadcasterConnection('server-ws-lost');
+          }
+        },
+        maxUnpersistedEvents: params.maxUnpersistedEvents,
         snapshotIntervalMs: params.snapshotIntervalMs,
         snapshotEventThreshold: params.snapshotEventThreshold,
         autoSnapshotTimer: params.autoSnapshotTimer,
@@ -903,6 +946,11 @@ export class LobbyRoom {
       this.#clearWsKeepalive();
       this.#ws = null;
       this.#rejectAllPendingRequests('Server WebSocket disconnected');
+      if (this.#broadcasterAssignWaiter) {
+        const resolveWaiter = this.#broadcasterAssignWaiter;
+        this.#broadcasterAssignWaiter = null;
+        resolveWaiter(null);
+      }
       if (this.#left || this.#detached) {
         return;
       }
@@ -1806,6 +1854,32 @@ export class LobbyRoom {
     return () => this.#connectionListeners.delete(listener);
   }
 
+  /**
+   * Subscribes to state divergence notifications fired when this client held
+   * unpersisted local ordered events during a disconnect and discovered upon
+   * reconnecting that the server already persisted newer/conflicting history.
+   * `SharedState` resets to the authoritative server state automatically; apps
+   * with extra local simulation state can use this event to reload/re-sync.
+   */
+  onStateDiverged(
+    listener: (event: RoomStateDivergedEvent) => void
+  ): () => void {
+    this.#stateDivergedListeners.add(listener);
+    return () => this.#stateDivergedListeners.delete(listener);
+  }
+
+  #waitForBroadcasterAssignment(): Promise<string | null> {
+    if (this.#left || !this.#ws || this.#ws.readyState !== 1) {
+      return Promise.resolve(null);
+    }
+    if (this.#broadcasterClientId) {
+      return Promise.resolve(this.#broadcasterClientId);
+    }
+    return new Promise<string | null>((resolve) => {
+      this.#broadcasterAssignWaiter = resolve;
+    });
+  }
+
   #setConnectionStatus(
     status: RoomConnectionStatus,
     reason?: RoomReconnectReason,
@@ -2081,12 +2155,22 @@ export class LobbyRoom {
         reason,
       });
       this.#pendingRecoveryReason = reason;
+      if (reason !== 'server-ws-lost') {
+        this.#state.setReconnecting(true);
+      }
       return;
     }
 
     this.#reconnecting = true;
     this.#pendingRecoveryReason = null;
-    this.#state.setReconnecting(true);
+    const p2pBroadcasterHealthy =
+      reason === 'server-ws-lost' &&
+      (this.isBroadcaster ||
+        (this.#broadcasterClientId !== null &&
+          this.#mesh.isPeerReady(this.#broadcasterClientId)));
+    if (!p2pBroadcasterHealthy) {
+      this.#state.setReconnecting(true);
+    }
     let currentReason: RoomReconnectReason = reason;
     const stepTimeout = this.#reconnectStepTimeoutMs;
 
@@ -2122,7 +2206,10 @@ export class LobbyRoom {
                 v: PROTOCOL_VERSION,
                 type: 'room.join',
                 roomId: this.#room.id,
-                payload: this.#roomCode ? { code: this.#roomCode } : {},
+                payload: {
+                  ...(this.#roomCode ? { code: this.#roomCode } : {}),
+                  roomTime: Math.max(0, this.now()),
+                },
               },
               stepTimeout
             );
@@ -2151,8 +2238,9 @@ export class LobbyRoom {
             this.#relayAllowed = joined.relayAllowed;
           }
           if (typeof joined.roomTime === 'number') {
+            const targetRoomTime = Math.max(joined.roomTime, this.now());
             this.#timeSync.reset();
-            this.#timeSync.seed(joined.roomTime);
+            this.#timeSync.seed(targetRoomTime);
           }
           this.#logger.info('server room.joined during recovery', {
             attempt,
@@ -2163,16 +2251,61 @@ export class LobbyRoom {
             peers: joined.peers.map((p) => p.clientId),
           });
 
+          let targetBroadcaster = this.#broadcasterClientId;
+          const meshToBroadcasterReady =
+            targetBroadcaster === this.#clientId ||
+            (targetBroadcaster !== null &&
+              this.#mesh.isPeerReady(targetBroadcaster));
+
+          let divergedEvent: Omit<
+            RoomStateDivergedEvent,
+            'broadcasterClientId' | 'epoch'
+          > | null = null;
+          if (this.#room.persistence_mode === 'persisted') {
+            const hydration = this.#state.applyServerHydration(
+              joined.snapshot,
+              joined.events,
+              joined.lastSeq,
+              {
+                broadcasterClientId: targetBroadcaster,
+                meshToBroadcasterReady,
+              }
+            );
+            if (hydration.diverged) {
+              divergedEvent = {
+                localLastSeq: hydration.localLastSeq,
+                previousPersistedSeq: hydration.previousPersistedSeq,
+                serverLastSeq: hydration.serverLastSeq,
+              };
+              this.#logger.warn(
+                'state diverged from server during disconnect; adopted server state',
+                {
+                  localLastSeq: hydration.localLastSeq,
+                  previousPersistedSeq: hydration.previousPersistedSeq,
+                  serverLastSeq: hydration.serverLastSeq,
+                  broadcasterClientId: targetBroadcaster,
+                  epoch: this.#epoch,
+                }
+              );
+            }
+          }
+
           // Ensure all active server peers are in the mesh directory.
           for (const peer of joined.peers) {
             this.#mesh.addPeer(peer);
           }
 
-          if (this.#room.persistence_mode === 'persisted') {
-            this.#state.applyServerHydration(joined.snapshot, joined.events);
+          if (!targetBroadcaster) {
+            // Server is in post-restart grace period waiting for the previous
+            // broadcaster to reconnect. Stay in connecting/reconnecting state
+            // until broadcaster.assigned arrives (or the WS closes).
+            this.#logger.info(
+              'waiting for server to assign broadcaster after restart',
+              { attempt }
+            );
+            targetBroadcaster = await this.#waitForBroadcasterAssignment();
           }
 
-          const targetBroadcaster = this.#broadcasterClientId;
           let recovered = true;
 
           if (targetBroadcaster && targetBroadcaster !== this.#clientId) {
@@ -2241,6 +2374,17 @@ export class LobbyRoom {
             this.#setConnectionStatus('connected', undefined, 0);
             this.#scheduleWsKeepalive();
 
+            if (divergedEvent) {
+              const fullEvent: RoomStateDivergedEvent = {
+                ...divergedEvent,
+                broadcasterClientId: this.#broadcasterClientId,
+                epoch: this.#epoch,
+              };
+              for (const listener of Array.from(this.#stateDivergedListeners)) {
+                listener(fullEvent);
+              }
+            }
+
             const queuedReason = this.#pendingRecoveryReason;
             this.#pendingRecoveryReason = null;
             if (queuedReason && this.#broadcasterClientId !== this.#clientId) {
@@ -2275,7 +2419,10 @@ export class LobbyRoom {
             currentReason = this.#pendingRecoveryReason;
             this.#pendingRecoveryReason = null;
           }
-          const delayMs = this.#reconnectBaseDelayMs * Math.min(attempt, 4);
+          const delayMs = Math.min(
+            this.#reconnectMaxDelayMs,
+            this.#reconnectBaseDelayMs * Math.pow(2, attempt - 1)
+          );
           this.#logger.debug('waiting before next recovery attempt', {
             nextAttempt: attempt + 1,
             delayMs,
@@ -2534,6 +2681,11 @@ export class LobbyRoom {
       this.#clock.clearTimeout(this.#reconnectTimerId);
       this.#reconnectTimerId = null;
     }
+    if (this.#broadcasterAssignWaiter) {
+      const resolveWaiter = this.#broadcasterAssignWaiter;
+      this.#broadcasterAssignWaiter = null;
+      resolveWaiter(null);
+    }
     this.#setConnectionStatus('disconnected', undefined, 0);
     for (const listener of Array.from(this.#leaveListeners)) {
       listener();
@@ -2714,6 +2866,13 @@ export class LobbyRoom {
         this.#broadcasterClientId = assigned.broadcasterClientId;
         this.#epoch = assigned.epoch;
         if (
+          typeof assigned.roomTime === 'number' &&
+          assigned.roomTime > this.now()
+        ) {
+          this.#timeSync.reset();
+          this.#timeSync.seed(assigned.roomTime);
+        }
+        if (
           prevBroadcaster !== this.#broadcasterClientId ||
           prevEpoch !== this.#epoch
         ) {
@@ -2722,6 +2881,12 @@ export class LobbyRoom {
         }
         if (!assigned.broadcasterClientId) {
           void this.#recoverBroadcasterConnection('broadcaster-changed');
+          return;
+        }
+        if (this.#broadcasterAssignWaiter) {
+          const resolveWaiter = this.#broadcasterAssignWaiter;
+          this.#broadcasterAssignWaiter = null;
+          resolveWaiter(assigned.broadcasterClientId);
           return;
         }
         if (this.#state && !this.#reconnecting) {
@@ -2735,6 +2900,14 @@ export class LobbyRoom {
           for (const listener of this.#broadcasterListeners) {
             listener(this.#broadcasterClientId, this.#epoch);
           }
+        }
+        if (
+          !this.#reconnecting &&
+          this.#connectionStatus !== 'connected' &&
+          (this.isBroadcaster ||
+            this.#mesh.isPeerReady(this.#broadcasterClientId))
+        ) {
+          this.#setConnectionStatus('connected', undefined, 0);
         }
         return;
       }
@@ -2781,8 +2954,10 @@ export class LobbyClient {
   #autoStatsReporting: boolean;
   #broadcasterOnlyWs: boolean;
   #reconnectBaseDelayMs: number;
+  #reconnectMaxDelayMs: number;
   #maxReconnectAttempts: number;
   #reconnectStepTimeoutMs: number;
+  #maxUnpersistedEvents?: number;
   #wsKeepaliveIntervalMs: number;
   #peerPingIntervalMs: number;
   #maxPeerPingBytes: number;
@@ -2844,10 +3019,12 @@ export class LobbyClient {
       config.autoStatsReporting ?? typeof window !== 'undefined';
     this.#broadcasterOnlyWs = config.broadcasterOnlyWs ?? false;
     this.#reconnectBaseDelayMs = config.reconnectBaseDelayMs ?? 1_000;
-    this.#maxReconnectAttempts = config.maxReconnectAttempts ?? 8;
+    this.#reconnectMaxDelayMs = config.reconnectMaxDelayMs ?? 15_000;
+    this.#maxReconnectAttempts = config.maxReconnectAttempts ?? 16;
     this.#reconnectStepTimeoutMs =
       config.reconnectStepTimeoutMs ??
       (typeof window !== 'undefined' ? 8_000 : 0);
+    this.#maxUnpersistedEvents = config.maxUnpersistedEvents;
     this.#wsKeepaliveIntervalMs =
       config.wsKeepaliveIntervalMs ??
       (typeof window !== 'undefined' ? 45_000 : 0);
@@ -3590,8 +3767,10 @@ export class LobbyClient {
       autoStatsReporting: this.#autoStatsReporting,
       broadcasterOnlyWs: this.#broadcasterOnlyWs,
       reconnectBaseDelayMs: this.#reconnectBaseDelayMs,
+      reconnectMaxDelayMs: this.#reconnectMaxDelayMs,
       maxReconnectAttempts: this.#maxReconnectAttempts,
       reconnectStepTimeoutMs: this.#reconnectStepTimeoutMs,
+      maxUnpersistedEvents: this.#maxUnpersistedEvents,
       wsKeepaliveIntervalMs: this.#wsKeepaliveIntervalMs,
       peerPingIntervalMs: this.#peerPingIntervalMs,
       maxPeerPingBytes: this.#maxPeerPingBytes,

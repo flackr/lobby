@@ -294,6 +294,9 @@ export interface SharedStateHost {
     state: SerializedSharedState,
     hlcWatermark: HlcTimestamp
   ) => Promise<{ epoch: number; lastSeq: number }>;
+  isServerWsConnected?: () => boolean;
+  onPersistenceDesync?: () => void;
+  maxUnpersistedEvents?: number;
   snapshotIntervalMs?: number;
   snapshotEventThreshold?: number;
   autoSnapshotTimer?: boolean;
@@ -1057,6 +1060,11 @@ export class SharedState {
   #opCounter: number = 0;
   #appliedOrderedOps: Set<string> = new Set();
   #committedOrderedEvents: Map<string, OrderedEventWire> = new Map();
+  #unpersistedEvents: Map<number, OrderedEventWire> = new Map();
+  #unpersistedOverflowed: boolean = false;
+  #maxUnpersistedEvents: number = 500;
+  #persistenceBlocked: boolean = false;
+  #flushScheduled: boolean = false;
   #appliedEventualOps: Set<string> = new Set();
   #pendingConfirmations: Map<string, PendingOrderedConfirmation> = new Map();
   #pendingEventualOps: EventualOpWire[] = [];
@@ -1089,6 +1097,7 @@ export class SharedState {
     defaults?: Record<string, unknown>
   ) {
     this.#host = host;
+    this.#maxUnpersistedEvents = Math.max(1, host.maxUnpersistedEvents ?? 500);
     this.#root.kind = 'object';
     this.#root.children = new Map();
     if (defaults) {
@@ -1120,15 +1129,22 @@ export class SharedState {
           initialServerHydration.events
         );
       }
-      this.#markReady();
+      // If broadcasterClientId is null (server is waiting in a post-restart
+      // grace period for the previous broadcaster), wait for broadcaster
+      // assignment and snapshot catch-up before marking ready.
+      if (host.getBroadcasterClientId() !== null) {
+        this.#markReady();
+      }
     } else {
       const broadcasterId = host.getBroadcasterClientId();
-      if (!broadcasterId || broadcasterId === host.localClientId) {
+      if (broadcasterId === host.localClientId) {
         this.#markReady();
-      } else {
+      } else if (broadcasterId) {
         const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
         host.mesh.sendTo(broadcasterId, 'ordered', req);
       }
+      // If broadcasterId is null (server waiting in restart grace period for
+      // the previous broadcaster), stay unready until onBroadcasterChanged().
     }
 
     this.#proxy = this.#createNodeProxy(
@@ -2360,13 +2376,24 @@ export class SharedState {
       return;
     }
     const snapshot = this.exportSnapshot();
-    await this.#host.commitSnapshotToServer(
+    const committed = await this.#host.commitSnapshotToServer(
       this.#host.getEpoch(),
       snapshot.lastSeq,
       snapshot,
       snapshot.hlcWatermark
     );
     this.#eventsSinceSnapshot = 0;
+    if (committed.lastSeq > this.#persistedSeq) {
+      this.#persistedSeq = committed.lastSeq;
+      this.#pruneUnpersistedEvents();
+      this.#resolvePersistedConfirmations();
+      const persistedMsg: OrderedPersistedWire = {
+        kind: 'ordered.persisted',
+        epoch: committed.epoch,
+        lastSeq: this.#persistedSeq,
+      };
+      this.#host.mesh.broadcast('ordered', persistedMsg);
+    }
   }
 
   /**
@@ -2384,14 +2411,196 @@ export class SharedState {
 
   /**
    * Merges server snapshot/events received during a reconnect rejoin without
-   * clobbering local cached eventual edits.
+   * clobbering local cached eventual edits. If this client holds unpersisted
+   * local ordered events AND the server has advanced past our last persisted
+   * sequence with conflicting/compacted history (split-brain), discards the
+   * stale local unpersisted events and cleanly resets to the authoritative
+   * server state.
    */
   applyServerHydration(
     snapshot: RoomEventRecord | null,
-    events: RoomEventRecord[]
-  ): void {
-    if (this.#destroyed) return;
+    events: RoomEventRecord[],
+    serverLastSeq?: number,
+    options?: {
+      broadcasterClientId?: string | null;
+      meshToBroadcasterReady?: boolean;
+    }
+  ): {
+    diverged: boolean;
+    localLastSeq: number;
+    previousPersistedSeq: number;
+    serverLastSeq: number;
+  } {
+    if (this.#destroyed) {
+      return {
+        diverged: false,
+        localLastSeq: this.#lastSeq,
+        previousPersistedSeq: this.#persistedSeq,
+        serverLastSeq: this.#persistedSeq,
+      };
+    }
+
+    const prevLocalLastSeq = this.#lastSeq;
+    const prevPersistedSeq = this.#persistedSeq;
+    let effectiveServerLastSeq =
+      typeof serverLastSeq === 'number' ? serverLastSeq : 0;
+    if (snapshot?.event_data) {
+      const snapLastSeq = (snapshot.event_data as { lastSeq?: number }).lastSeq;
+      if (typeof snapLastSeq === 'number') {
+        effectiveServerLastSeq = Math.max(effectiveServerLastSeq, snapLastSeq);
+      }
+    }
+    for (const ev of events) {
+      const evSeq = (ev.event_data as { seq?: number } | null)?.seq;
+      if (typeof evSeq === 'number') {
+        effectiveServerLastSeq = Math.max(effectiveServerLastSeq, evSeq);
+      }
+    }
+
+    const hasUnpersistedLocal =
+      this.#host.persistenceMode === 'persisted' &&
+      this.#lastSeq > prevPersistedSeq;
+    const serverAdvancedPastPersisted =
+      effectiveServerLastSeq > prevPersistedSeq;
+
+    let diverged = false;
+    if (hasUnpersistedLocal && serverAdvancedPastPersisted) {
+      diverged = !this.#serverEventsMatchLocalUnpersisted(
+        snapshot,
+        events,
+        prevPersistedSeq,
+        effectiveServerLastSeq
+      );
+    } else if (
+      hasUnpersistedLocal &&
+      options?.broadcasterClientId &&
+      options.broadcasterClientId !== this.#host.localClientId &&
+      options.meshToBroadcasterReady === false
+    ) {
+      // We lost broadcaster status while partitioned from the new broadcaster,
+      // so our unpersisted local events cannot have reached the new broadcaster.
+      diverged = true;
+    }
+
+    this.#persistenceBlocked = false;
+
+    if (diverged) {
+      this.#root = createEmptyNode();
+      this.#root.kind = 'object';
+      this.#root.children = new Map();
+      this.#lastSeq = 0;
+      this.#persistedSeq = 0;
+      this.#eventsSinceSnapshot = 0;
+      this.#appliedOrderedOps.clear();
+      this.#committedOrderedEvents.clear();
+      this.#unpersistedEvents.clear();
+      this.#unpersistedOverflowed = false;
+
+      this.#hydrateFromServerRecords(snapshot, events, false);
+      this.#persistedSeq = Math.max(this.#persistedSeq, effectiveServerLastSeq);
+      this.#lastSeq = Math.max(this.#lastSeq, effectiveServerLastSeq);
+
+      const hasSnapshotState = Boolean(
+        snapshot?.event_data &&
+          (snapshot.event_data as { state?: unknown }).state
+      );
+      if (!hasSnapshotState) {
+        this.#notifyChange(
+          [],
+          { op: 'snapshot', source: 'replay', seq: this.#lastSeq },
+          true
+        );
+      }
+
+      for (const [opId, pending] of Array.from(
+        this.#pendingConfirmations.entries()
+      )) {
+        if (pending.appliedSeq === null) {
+          continue;
+        }
+        if (
+          this.#appliedOrderedOps.has(opId) &&
+          pending.appliedSeq <= this.#persistedSeq
+        ) {
+          this.#pendingConfirmations.delete(opId);
+          pending.resolve(pending.appliedResult);
+        } else if (!this.#appliedOrderedOps.has(opId)) {
+          this.#pendingConfirmations.delete(opId);
+          pending.reject(
+            new Error(
+              'State diverged during disconnect; server has newer committed events'
+            )
+          );
+        }
+      }
+      return {
+        diverged: true,
+        localLastSeq: prevLocalLastSeq,
+        previousPersistedSeq: prevPersistedSeq,
+        serverLastSeq: effectiveServerLastSeq,
+      };
+    }
+
     this.#hydrateFromServerRecords(snapshot, events, this.#isReady);
+    if (this.#isReady && typeof serverLastSeq === 'number') {
+      this.#persistedSeq = effectiveServerLastSeq;
+    } else {
+      this.#persistedSeq = Math.max(this.#persistedSeq, effectiveServerLastSeq);
+    }
+    this.#pruneUnpersistedEvents();
+    this.#resolvePersistedConfirmations();
+    return {
+      diverged: false,
+      localLastSeq: prevLocalLastSeq,
+      previousPersistedSeq: prevPersistedSeq,
+      serverLastSeq: effectiveServerLastSeq,
+    };
+  }
+
+  #serverEventsMatchLocalUnpersisted(
+    snapshot: RoomEventRecord | null,
+    events: RoomEventRecord[],
+    prevPersistedSeq: number,
+    effectiveServerLastSeq: number
+  ): boolean {
+    const snapLastSeq =
+      snapshot?.event_data &&
+      typeof (snapshot.event_data as { lastSeq?: number }).lastSeq === 'number'
+        ? (snapshot.event_data as { lastSeq: number }).lastSeq
+        : 0;
+    if (snapLastSeq > prevPersistedSeq) {
+      return false;
+    }
+
+    const serverOpIdsBySeq = new Map<number, string>();
+    for (const ev of events) {
+      const data = ev.event_data as {
+        seq?: number;
+        payload?: { opId?: string };
+      } | null;
+      if (
+        data &&
+        typeof data.seq === 'number' &&
+        data.seq > prevPersistedSeq &&
+        typeof data.payload?.opId === 'string'
+      ) {
+        serverOpIdsBySeq.set(data.seq, data.payload.opId);
+      }
+    }
+
+    const overlapEnd = Math.min(this.#lastSeq, effectiveServerLastSeq);
+    for (let seq = prevPersistedSeq + 1; seq <= overlapEnd; seq++) {
+      const serverOpId = serverOpIdsBySeq.get(seq);
+      const localEv = this.#unpersistedEvents.get(seq);
+      if (
+        !serverOpId ||
+        !localEv ||
+        localEv.envelope.payload.opId !== serverOpId
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
 
   #flushPendingEventualOps(): void {
@@ -2409,15 +2618,11 @@ export class SharedState {
 
     this.#syncSnapshotTimer();
 
-    if (
-      !this.#isReady &&
-      this.#host.persistenceMode === 'p2p_only' &&
-      newBroadcasterClientId === this.#host.localClientId
-    ) {
+    if (!this.#isReady && newBroadcasterClientId === this.#host.localClientId) {
       this.#markReady();
     } else if (
-      (!this.#isReady || options.resync) &&
-      this.#host.persistenceMode === 'p2p_only' &&
+      (!this.#isReady ||
+        (options.resync && this.#host.persistenceMode === 'p2p_only')) &&
       newBroadcasterClientId &&
       newBroadcasterClientId !== this.#host.localClientId
     ) {
@@ -2436,6 +2641,16 @@ export class SharedState {
         tree: serializeTreeNode(this.#root),
       };
       this.#host.mesh.broadcast('eventual', syncMsg);
+    }
+
+    if (
+      this.#host.persistenceMode === 'persisted' &&
+      newBroadcasterClientId === this.#host.localClientId
+    ) {
+      this.#persistenceBlocked = false;
+      if (this.#lastSeq > this.#persistedSeq) {
+        this.#schedulePersistenceFlush();
+      }
     }
 
     for (const pending of this.#pendingConfirmations.values()) {
@@ -2478,6 +2693,8 @@ export class SharedState {
     this.#pendingConfirmations.clear();
     this.#pendingEventualOps = [];
     this.#committedOrderedEvents.clear();
+    this.#unpersistedEvents.clear();
+    this.#unpersistedOverflowed = false;
     this.#listeners.clear();
     this.#markReady();
   }
@@ -4043,43 +4260,145 @@ export class SharedState {
     this.#host.mesh.broadcast('ordered', eventWire);
 
     if (this.#host.persistenceMode === 'persisted') {
-      this.#broadcasterCommitChain = this.#broadcasterCommitChain
-        .then(async () => {
-          if (
-            this.#destroyed ||
-            this.#host.getBroadcasterClientId() !== this.#host.localClientId
-          ) {
-            return;
+      this.#schedulePersistenceFlush();
+    }
+  }
+
+  #schedulePersistenceFlush(): void {
+    if (
+      this.#destroyed ||
+      this.#flushScheduled ||
+      this.#host.persistenceMode !== 'persisted'
+    ) {
+      return;
+    }
+    this.#flushScheduled = true;
+    this.#broadcasterCommitChain = this.#broadcasterCommitChain
+      .then(async () => {
+        this.#flushScheduled = false;
+        await this.#flushUnpersistedToServer();
+      })
+      .catch(() => {
+        this.#flushScheduled = false;
+      });
+  }
+
+  async #flushUnpersistedToServer(): Promise<void> {
+    while (!this.#destroyed) {
+      if (
+        this.#host.persistenceMode !== 'persisted' ||
+        this.#persistenceBlocked ||
+        this.#host.getBroadcasterClientId() !== this.#host.localClientId
+      ) {
+        return;
+      }
+      if (this.#host.isServerWsConnected && !this.#host.isServerWsConnected()) {
+        return;
+      }
+      if (this.#lastSeq <= this.#persistedSeq) {
+        this.#pruneUnpersistedEvents();
+        return;
+      }
+
+      const epoch = this.#host.getEpoch();
+      const startSeq = this.#persistedSeq + 1;
+      const endSeq = this.#lastSeq;
+
+      const batch: CommittedEventItem[] = [];
+      let hasContiguousRange = !this.#unpersistedOverflowed;
+      if (hasContiguousRange) {
+        for (let s = startSeq; s <= endSeq; s++) {
+          const ev = this.#unpersistedEvents.get(s);
+          if (!ev) {
+            hasContiguousRange = false;
+            break;
           }
-          const committed = await this.#host.commitEventsToServer(epoch, [
-            {
-              seq,
-              senderId: envelope.senderId,
-              kid: envelope.kid,
-              eventType: 'action',
-              payload: envelope.payload,
-              signature: envelope.signature,
-            },
-          ]);
+          batch.push({
+            seq: ev.seq,
+            senderId: ev.envelope.senderId,
+            kid: ev.envelope.kid,
+            eventType: 'action',
+            payload: ev.envelope.payload,
+            signature: ev.envelope.signature,
+          });
+        }
+      }
+
+      try {
+        if (hasContiguousRange && batch.length > 0) {
+          const chunk = batch.slice(0, 50);
+          const committed = await this.#host.commitEventsToServer(epoch, chunk);
+          if (this.#destroyed) return;
           this.#persistedSeq = Math.max(this.#persistedSeq, committed.lastSeq);
+          this.#pruneUnpersistedEvents();
           this.#resolvePersistedConfirmations();
           const persistedMsg: OrderedPersistedWire = {
             kind: 'ordered.persisted',
-            epoch,
+            epoch: committed.epoch,
             lastSeq: this.#persistedSeq,
           };
           this.#host.mesh.broadcast('ordered', persistedMsg);
 
-          this.#eventsSinceSnapshot++;
+          this.#eventsSinceSnapshot += chunk.length;
           const threshold = this.#host.snapshotEventThreshold ?? 25;
-          if (threshold > 0 && this.#eventsSinceSnapshot >= threshold) {
+          if (
+            threshold > 0 &&
+            this.#eventsSinceSnapshot >= threshold &&
+            this.#persistedSeq >= this.#lastSeq
+          ) {
             await this.commitSnapshot();
           }
-        })
-        .catch(() => {
-          // Stale epoch errors are ignored; new broadcaster takes over.
-        });
-      await this.#broadcasterCommitChain;
+          continue;
+        }
+
+        // Unpersisted buffer overflowed or server sequence is behind our oldest
+        // buffered event: sync full state back via a snapshot commit.
+        await this.commitSnapshot();
+        if (this.#destroyed) return;
+        continue;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes('Server error 403')) {
+          this.#persistenceBlocked = true;
+        } else if (msg.includes('Invalid event sequence number')) {
+          this.#host.onPersistenceDesync?.();
+        }
+        // Keep unpersisted events buffered for the next reconnect / broadcaster sync.
+        return;
+      }
+    }
+  }
+
+  #recordUnpersistedEvent(event: OrderedEventWire): void {
+    if (
+      this.#host.persistenceMode !== 'persisted' ||
+      event.seq <= this.#persistedSeq
+    ) {
+      return;
+    }
+    this.#unpersistedEvents.set(event.seq, event);
+    if (this.#unpersistedEvents.size > this.#maxUnpersistedEvents) {
+      let lowestSeq = Number.POSITIVE_INFINITY;
+      for (const s of this.#unpersistedEvents.keys()) {
+        if (s < lowestSeq) {
+          lowestSeq = s;
+        }
+      }
+      if (lowestSeq !== Number.POSITIVE_INFINITY) {
+        this.#unpersistedEvents.delete(lowestSeq);
+        this.#unpersistedOverflowed = true;
+      }
+    }
+  }
+
+  #pruneUnpersistedEvents(): void {
+    for (const seq of Array.from(this.#unpersistedEvents.keys())) {
+      if (seq <= this.#persistedSeq) {
+        this.#unpersistedEvents.delete(seq);
+      }
+    }
+    if (this.#lastSeq <= this.#persistedSeq) {
+      this.#unpersistedOverflowed = false;
     }
   }
 
@@ -4091,6 +4410,9 @@ export class SharedState {
     this.#appliedOrderedOps.add(op.opId);
     if (event.seq > this.#lastSeq) {
       this.#lastSeq = event.seq;
+    }
+    if (meta.source !== 'replay') {
+      this.#recordUnpersistedEvent(event);
     }
     this.#host.hlc.receive(event.hlc);
     const stamp: VersionStamp = { seq: event.seq, hlc: event.hlc };
@@ -4558,6 +4880,11 @@ export class SharedState {
         return;
       }
       case 'ordered.event': {
+        if (this.#host.getBroadcasterClientId() === this.#host.localClientId) {
+          // We are the active broadcaster; ignore stale ordered.event packets
+          // from a superseded broadcaster epoch.
+          return;
+        }
         const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
         if (!valid || this.#destroyed) return;
         const op = msg.envelope.payload;
@@ -4582,7 +4909,15 @@ export class SharedState {
       case 'ordered.persisted': {
         if (msg.lastSeq > this.#persistedSeq) {
           this.#persistedSeq = msg.lastSeq;
+          this.#pruneUnpersistedEvents();
           this.#resolvePersistedConfirmations();
+        }
+        if (
+          msg.lastSeq > this.#lastSeq &&
+          fromClientId !== this.#host.localClientId
+        ) {
+          const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
+          this.#host.mesh.sendTo(fromClientId, 'ordered', req);
         }
         return;
       }
@@ -4664,7 +4999,7 @@ export class SharedState {
     };
     this.#host.mesh.sendTo(peer.clientId, 'eventual', syncMsg);
 
-    if (!this.#isReady && this.#host.persistenceMode === 'p2p_only') {
+    if (!this.#isReady) {
       const broadcasterId = this.#host.getBroadcasterClientId();
       if (broadcasterId && broadcasterId !== this.#host.localClientId) {
         const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };

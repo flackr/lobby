@@ -170,7 +170,10 @@ describe('database', () => {
     );
 
     // Now apply migration v8 and verify backfill accuracy.
-    const applied = await runMigrations(db, migrations);
+    const applied = await runMigrations(
+      db,
+      migrations.filter((m) => m.version <= 8)
+    );
     expect(applied).toEqual([8]);
 
     const roomAfter = await db.query<{

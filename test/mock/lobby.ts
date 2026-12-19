@@ -6,6 +6,7 @@ import { MockEnvironment } from "./environment.ts";
 import { MockTransport } from "./transport.ts";
 import { Server, type LimitsConfig } from '../../src/server/server.ts';
 import type { ApprovalLevel } from '../../src/common/types.ts';
+import type { ClockAPI } from '../../src/common/interfaces.ts';
 
 const clock = new MockClock({ autoAdvance: true });
 const lobbyDb = new MockDB({
@@ -29,6 +30,8 @@ export type LobbyServerOptions = {
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
   broadcasterSwitchCooldownMs?: number;
+  broadcasterReconnectGraceMs?: number;
+  clock?: ClockAPI;
 };
 
 const createLobbyServer = (
@@ -50,7 +53,7 @@ const createLobbyServer = (
       bcryptSaltRounds: 4,
       defaultBaseUrlApproval: options.defaultBaseUrlApproval,
       db: lobbyDb,
-      clock: environment.clock.api(),
+      clock: options.clock ?? environment.clock.api(),
       transport: transport,
       createServer: clientServer.createServer,
       WebSocketServer: clientServer.WebSocketServer,
@@ -59,6 +62,7 @@ const createLobbyServer = (
       statsStreamIntervalMs: options.statsStreamIntervalMs ?? 0,
       statsRateWindowMs: options.statsRateWindowMs,
       broadcasterSwitchCooldownMs: options.broadcasterSwitchCooldownMs,
+      broadcasterReconnectGraceMs: options.broadcasterReconnectGraceMs,
       /* Small limits to speed up limit testing */
       limits: {
         authCodeMinutes: 5,

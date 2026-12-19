@@ -50,6 +50,8 @@ export interface PongPayload {
 
 export interface RoomJoinPayload {
   code?: string;
+  /** Optional current room play-time (ms) reported by a reconnecting client to prevent clock rewind after a server restart. */
+  roomTime?: number;
 }
 
 export interface RoomUpdatePayload {
@@ -103,6 +105,8 @@ export interface RelayPayload {
 export interface BroadcasterAssignedPayload {
   broadcasterClientId: string | null;
   epoch: number;
+  /** Authoritative room play-time (ms) at assignment time. */
+  roomTime?: number;
 }
 
 export interface BroadcasterTransferPayload {
