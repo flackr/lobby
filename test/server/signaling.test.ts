@@ -828,4 +828,146 @@ describe('WebSocket signaling, wire protocol & broadcaster coordination', () => 
 
     await server.close();
   });
+
+  test('Enforces p2p_only vs relayed approval level on signal.relay and tracks server relay stats', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    // Default approval level is relayed.
+    const { server } = createLobbyServer(world, {
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const wsBase = address.replace('http://', 'ws://');
+
+    const p2pOnlyUrl = 'https://strict-p2p.example';
+    const relayUrl = 'https://default-relay.example';
+    await server.rooms.setBaseUrlPolicy(p2pOnlyUrl, 'p2p_only');
+
+    // 1. p2p_only base_url sets relayAllowed=false and rejects signal.relay with 403.
+    const a1 = await setupPlayer(world, address, p2pOnlyUrl, 'rel-p2p-a', 'alice');
+    const b1 = await setupPlayer(world, address, p2pOnlyUrl, 'rel-p2p-b', 'bob');
+    const p2pRoom = await createRoom(
+      a1.gameClient,
+      address,
+      a1.auth.token,
+      'Strict P2P Room',
+      'p2p_only'
+    );
+
+    const joinWs = async (
+      player: Awaited<ReturnType<typeof setupPlayer>>,
+      roomId: number
+    ) => {
+      const wsClient = new TestWsClient(
+        new player.gameClient.WebSocket(
+          `${wsBase}/ws?v=${PROTOCOL_VERSION}&token=${player.auth.token}`
+        )
+      );
+      const welcome = await wsClient.nextMessage<WelcomePayload>(
+        (m) => m.type === 'welcome'
+      );
+      wsClient.send({
+        v: PROTOCOL_VERSION,
+        type: 'room.join',
+        roomId,
+      });
+      const joined = await wsClient.nextMessage<RoomJoinedPayload>(
+        (m) => m.type === 'room.joined'
+      );
+      return {
+        wsClient,
+        clientId: welcome.payload!.clientId,
+        joined: joined.payload!,
+      };
+    };
+
+    const a1Conn = await joinWs(a1, p2pRoom.id);
+    const b1Conn = await joinWs(b1, p2pRoom.id);
+    expect(a1Conn.joined.relayAllowed).toBe(false);
+    expect(b1Conn.joined.relayAllowed).toBe(false);
+
+    a1Conn.wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'signal.relay',
+      id: 'blocked-relay',
+      roomId: p2pRoom.id,
+      payload: {
+        targetClientId: b1Conn.clientId,
+        channel: 'ordered',
+        data: { hello: 'blocked' },
+      },
+    });
+    const relayErr = await a1Conn.wsClient.nextMessage<ErrorPayload>(
+      (m) => m.type === 'error' && m.id === 'blocked-relay'
+    );
+    expect(relayErr.payload!.code).toBe(403);
+    expect((await server.signaling.getServerStats()).relayMessagesTotal).toBe(0);
+
+    // 2. Unlisted base_url uses default relayed: allows signal.relay, tracks relay stats,
+    //    and still rejects persisted rooms and events.commit with 403.
+    const a2 = await setupPlayer(world, address, relayUrl, 'rel-ok-a', 'alice');
+    const b2 = await setupPlayer(world, address, relayUrl, 'rel-ok-b', 'bob');
+
+    const persistedAttempt = await a2.gameClient.fetch(`${address}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${a2.auth.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Denied Persisted',
+        visibility: 'public',
+        persistence_mode: 'persisted',
+      }),
+    });
+    expect(persistedAttempt.status).toBe(403);
+
+    const relayRoom = await createRoom(
+      a2.gameClient,
+      address,
+      a2.auth.token,
+      'Relay Allowed Room',
+      'p2p_only'
+    );
+    const a2Conn = await joinWs(a2, relayRoom.id);
+    const b2Conn = await joinWs(b2, relayRoom.id);
+    expect(a2Conn.joined.relayAllowed).toBe(true);
+    expect(b2Conn.joined.relayAllowed).toBe(true);
+
+    a2Conn.wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'signal.relay',
+      id: 'allowed-relay',
+      roomId: relayRoom.id,
+      payload: {
+        targetClientId: b2Conn.clientId,
+        channel: 'ordered',
+        data: { hello: 'relayed-world' },
+      },
+    });
+    const relayed = await b2Conn.wsClient.nextMessage<{
+      fromClientId: string;
+      channel: string;
+      data: { hello: string };
+    }>((m) => m.type === 'signal.relay');
+    expect(relayed.payload!.fromClientId).toBe(a2Conn.clientId);
+    expect(relayed.payload!.data).toEqual({ hello: 'relayed-world' });
+
+    const stats = await server.signaling.getServerStats({ includeHistory: true });
+    expect(stats.defaultApprovalLevel).toBe('relayed');
+    expect(stats.relayMessagesTotal).toBe(1);
+    expect(stats.relayBytesTotal).toBeGreaterThan(100);
+    expect(stats.relayMessagesPerSec).toBeGreaterThan(0);
+    expect(stats.relayBytesPerSec).toBeGreaterThan(0);
+    expect(
+      stats.history![stats.history!.length - 1].relayBytesPerSec
+    ).toBeGreaterThan(0);
+    const relayOrigin = stats.byBaseUrl.find((e) => e.baseUrl === relayUrl);
+    expect(relayOrigin).toBeDefined();
+    expect(relayOrigin!.approvalLevel).toBe('relayed');
+    expect(relayOrigin!.relayMessagesTotal).toBe(1);
+    expect(relayOrigin!.relayBytesTotal).toBeGreaterThan(100);
+
+    await server.close();
+  });
 });

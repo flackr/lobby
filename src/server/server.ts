@@ -18,6 +18,10 @@ import { FriendsHandler } from './friends.ts';
 import { RoomsHandler } from './rooms.ts';
 import { SignalingHandler } from './signaling.ts';
 import { renderStatsPage } from './stats_page.ts';
+import {
+  renderAdminAuthErrorPage,
+  renderServerStatsPage,
+} from './server_stats_page.ts';
 import { MaintenanceHandler } from './maintenance.ts';
 import type {
   ApprovalLevel,
@@ -114,7 +118,7 @@ const defaultConfig: Partial<ServerConfig> = {
   clock: defaultClockAPI,
   crypto: globalThis.crypto,
   safeNames: false,
-  defaultBaseUrlApproval: 'p2p_only',
+  defaultBaseUrlApproval: 'relayed',
   limits: {
     authCodeMinutes: 5,
     verificationCodeMinutes: 30,
@@ -435,6 +439,63 @@ export class Server {
         'Content-Type': 'application/json',
       });
       res.end(JSON.stringify(usage));
+      return;
+    }
+    if (
+      (reqPath === '/serverstats' || reqPath === '/api/serverstats') &&
+      req.method === 'GET'
+    ) {
+      const token = this.#extractAuthToken(req);
+      const session = await this.#authHandler.getSession(
+        requestIp(req),
+        token
+      );
+      const isApi = reqPath === '/api/serverstats';
+      if (!session) {
+        if (isApi) {
+          res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Unauthorized' }));
+        } else {
+          res.writeHead(401, {
+            ...headers,
+            'Content-Type': 'text/html; charset=utf-8',
+          });
+          res.end(renderAdminAuthErrorPage(401));
+        }
+        return;
+      }
+      const isAdmin = await this.#authHandler.isAdminSession(session);
+      if (!isAdmin) {
+        if (isApi) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({ message: 'Forbidden: Admin access required' })
+          );
+        } else {
+          res.writeHead(403, {
+            ...headers,
+            'Content-Type': 'text/html; charset=utf-8',
+          });
+          res.end(renderAdminAuthErrorPage(403));
+        }
+        return;
+      }
+      if (isApi) {
+        const snapshot = await this.#signalingHandler.getServerStats({
+          includeHistory: true,
+        });
+        res.writeHead(200, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify(snapshot));
+      } else {
+        res.writeHead(200, {
+          ...headers,
+          'Content-Type': 'text/html; charset=utf-8',
+        });
+        res.end(renderServerStatsPage());
+      }
       return;
     }
     if (req.url == '/api/register' && req.method == 'POST') {

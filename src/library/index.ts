@@ -397,6 +397,7 @@ export class LobbyRoom {
 
   #broadcasterClientId: string | null;
   #epoch: number;
+  #relayAllowed: boolean;
   #broadcasterOnlyWs: boolean;
   #statsReportIntervalMs: number;
   #autoStatsReporting: boolean;
@@ -553,6 +554,7 @@ export class LobbyRoom {
     this.#hlc = new HybridLogicalClock(this.#clientId, this.#timeSync);
     this.#broadcasterClientId = params.joined.broadcasterClientId;
     this.#epoch = params.joined.epoch;
+    this.#relayAllowed = params.joined.relayAllowed ?? true;
     this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
     this.#reconnectBaseDelayMs = params.reconnectBaseDelayMs;
     this.#maxReconnectAttempts = params.maxReconnectAttempts;
@@ -615,7 +617,8 @@ export class LobbyRoom {
           payload: { targetClientId, channel, data },
         });
       },
-      canRelay: () => Boolean(this.#ws && this.#ws.readyState === 1),
+      canRelay: () =>
+        this.#relayAllowed && Boolean(this.#ws && this.#ws.readyState === 1),
       logger: this.#logger.child ? this.#logger.child('mesh') : this.#logger,
     });
 
@@ -1018,6 +1021,10 @@ export class LobbyRoom {
 
   get isServerWsConnected(): boolean {
     return Boolean(this.#ws && this.#ws.readyState === 1);
+  }
+
+  get relayAllowed(): boolean {
+    return this.#relayAllowed;
   }
 
   get connectionStatus(): RoomConnectionStatus {
@@ -2140,6 +2147,9 @@ export class LobbyRoom {
 
           this.#broadcasterClientId = joined.broadcasterClientId;
           this.#epoch = joined.epoch;
+          if (typeof joined.relayAllowed === 'boolean') {
+            this.#relayAllowed = joined.relayAllowed;
+          }
           if (typeof joined.roomTime === 'number') {
             this.#timeSync.reset();
             this.#timeSync.seed(joined.roomTime);

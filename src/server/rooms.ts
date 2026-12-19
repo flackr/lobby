@@ -110,6 +110,25 @@ export class RoomsHandler {
     this.#config = config;
   }
 
+  get defaultApprovalLevel(): ApprovalLevel {
+    return this.#config.defaultBaseUrlApproval;
+  }
+
+  async listBaseUrlPolicies(): Promise<
+    Array<{ base_url: string; approval_level: ApprovalLevel; notes: string | null }>
+  > {
+    const result = await this.#config.db.query<{
+      base_url: string;
+      approval_level: ApprovalLevel;
+      notes: string | null;
+    }>(
+      `SELECT base_url, approval_level, notes
+       FROM base_url_policies
+       ORDER BY base_url ASC;`
+    );
+    return result.rows;
+  }
+
   async getEffectiveApprovalLevel(baseUrl: string): Promise<ApprovalLevel> {
     const candidates = getBaseUrlPolicyCandidates(baseUrl);
     const placeholders = candidates.map((_, idx) => `$${idx + 1}`).join(', ');

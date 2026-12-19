@@ -1,4 +1,5 @@
 import type {
+  ApprovalLevel,
   RoomEventRecord,
   RoomEventType,
   RoomSummary,
@@ -77,6 +78,8 @@ export interface RoomJoinedPayload {
   lastSeq: number;
   snapshot: RoomEventRecord | null;
   events: RoomEventRecord[];
+  /** Whether server WebSocket relay fallback (`signal.relay`) is allowed for this room's base_url policy. */
+  relayAllowed?: boolean;
 }
 
 export interface PeerLeftPayload {
@@ -163,6 +166,11 @@ export interface LiveStatsPoint {
   mediaBytesPerSec: number;
 }
 
+export interface ServerStatsPoint extends LiveStatsPoint {
+  relayMessagesPerSec: number;
+  relayBytesPerSec: number;
+}
+
 export interface LiveStatsSnapshot {
   timestamp: number;
   uptimeMs: number;
@@ -181,6 +189,37 @@ export interface LiveStatsSnapshot {
   mediaBytesPerSec: number;
   bucketIntervalMs?: number;
   history?: LiveStatsPoint[];
+}
+
+export interface BaseUrlStatsEntry {
+  baseUrl: string;
+  approvalLevel: ApprovalLevel;
+  activeGames: number;
+  activePlayers: number;
+  serverMessagesTotal: number;
+  serverBytesTotal: number;
+  serverMessagesPerSec: number;
+  serverBytesPerSec: number;
+  relayMessagesTotal: number;
+  relayBytesTotal: number;
+  relayMessagesPerSec: number;
+  relayBytesPerSec: number;
+  p2pMessagesTotal: number;
+  p2pBytesTotal: number;
+  p2pMessagesPerSec: number;
+  p2pBytesPerSec: number;
+  mediaBytesTotal: number;
+  mediaBytesPerSec: number;
+}
+
+export interface ServerStatsSnapshot extends Omit<LiveStatsSnapshot, 'history'> {
+  defaultApprovalLevel: ApprovalLevel;
+  relayMessagesTotal: number;
+  relayBytesTotal: number;
+  relayMessagesPerSec: number;
+  relayBytesPerSec: number;
+  byBaseUrl: BaseUrlStatsEntry[];
+  history?: ServerStatsPoint[];
 }
 
 export interface ErrorPayload {

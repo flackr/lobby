@@ -236,6 +236,27 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 6,
+    description: 'Add relayed value to APPROVAL_LEVEL enum',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TYPE APPROVAL_LEVEL ADD VALUE IF NOT EXISTS 'relayed' AFTER 'p2p_only';`
+      );
+    },
+  },
+  {
+    version: 7,
+    description: 'Add access_level column on users for admin authorization',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `CREATE TYPE USER_ACCESS_LEVEL AS ENUM('user', 'admin');`
+      );
+      await client.query(
+        `ALTER TABLE users ADD COLUMN access_level USER_ACCESS_LEVEL NOT NULL DEFAULT 'user';`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {
@@ -259,6 +280,7 @@ export async function cleanupDatabase(client: PGInterface) {
     'EVENT_TYPE',
     'APPROVAL_LEVEL',
     'PERSISTENCE_MODE',
+    'USER_ACCESS_LEVEL',
   ];
   const sqlCommands = [
     ...sqlTables.map(

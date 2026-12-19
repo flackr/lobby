@@ -710,7 +710,7 @@ describe('Media retry, P2P media track relay, and connectivity-aware broadcaster
   test('Broadcaster election promotes a peer with superior direct reachability when incumbent is server-relayed to a peer, and server enforces cooldown on early transfers', async () => {
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
-      defaultBaseUrlApproval: 'p2p_only',
+      defaultBaseUrlApproval: 'relayed',
       broadcasterSwitchCooldownMs: 20_000,
       limits: { maxCreatedUsersPerIPPerHour: 100 },
     });

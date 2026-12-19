@@ -3,8 +3,11 @@ import { beforeAll, describe, expect, test } from '@jest/globals';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
 import {
   PROTOCOL_VERSION,
+  WS_CLOSE_FORBIDDEN,
+  WS_CLOSE_UNAUTHORIZED,
   type LiveStatsSnapshot,
   type PingPayload,
+  type ServerStatsSnapshot,
   type WireMessage,
 } from '../../src/common/protocol.ts';
 import type { UsageStatsSnapshot } from '../../src/server/maintenance.ts';
@@ -543,6 +546,12 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     );
 
     const viewer = world.createClient();
+    const statsHtmlResp = await viewer.fetch(`${address}/stats`);
+    expect(statsHtmlResp.status).toBe(200);
+    const statsHtml = await statsHtmlResp.text();
+    expect(statsHtml).not.toContain('byBaseUrl');
+    expect(statsHtml).not.toContain('relay-bw-rate');
+
     const histResp = await viewer.fetch(`${address}/api/stats/history`);
     expect(histResp.status).toBe(200);
     const usage = (await histResp.json()) as UsageStatsSnapshot;
@@ -575,4 +584,145 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     await db.query(`SELECT 1;`);
     await db.close();
   }, 15_000);
+
+  test('restricts /serverstats, /api/serverstats, and /ws?stream=serverstats to first-party admin users and reports per-base_url & relay metrics', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      statsStreamIntervalMs: 0,
+      statsRateWindowMs: 5_000,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const wsAddress = address.replace(/^http/, 'ws');
+    const gameBaseUrl = 'https://admin-stats-game.example';
+
+    // 1. Unauthenticated access is rejected (401 HTTP, 4001 WS).
+    const anon = world.createClient();
+    expect((await anon.fetch(`${address}/serverstats`)).status).toBe(401);
+    expect((await anon.fetch(`${address}/api/serverstats`)).status).toBe(401);
+    const anonWsCode = await new Promise<number>((resolve) => {
+      const ws = new anon.WebSocket(`${wsAddress}/ws?stream=serverstats`);
+      ws.addEventListener('close', (ev) => resolve(ev.code), { once: true });
+    });
+    expect(anonWsCode).toBe(WS_CLOSE_UNAUTHORIZED);
+
+    // 2. Authenticated regular user (default access_level='user') is forbidden (403 HTTP, 4003 WS).
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      gameBaseUrl,
+      'srvstats-alice',
+      'alice'
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      gameBaseUrl,
+      'srvstats-bob',
+      'bob'
+    );
+
+    expect((await alice.uiClient.fetch(`${address}/serverstats`)).status).toBe(403);
+    expect((await alice.uiClient.fetch(`${address}/api/serverstats`)).status).toBe(403);
+    const nonAdminWsCode = await new Promise<number>((resolve) => {
+      const ws = new alice.uiClient.WebSocket(`${wsAddress}/ws?stream=serverstats`);
+      ws.addEventListener('close', (ev) => resolve(ev.code), { once: true });
+    });
+    expect(nonAdminWsCode).toBe(WS_CLOSE_FORBIDDEN);
+
+    // 3. Promote Alice to admin directly via SQL (same way an operator promotes their account).
+    await lobbyDb.query(
+      `UPDATE users SET access_level = 'admin' WHERE username = $1;`,
+      ['srvstats-alice']
+    );
+
+    // A delegated third-party game Bearer token belonging to Alice MUST STILL BE FORBIDDEN!
+    const delegatedResp = await alice.netClient.fetch(
+      `${address}/api/serverstats`,
+      {
+        headers: { Authorization: `Bearer ${alice.sdk.session!.token}` },
+      }
+    );
+    expect(delegatedResp.status).toBe(403);
+    const delegatedWsCode = await new Promise<number>((resolve) => {
+      const ws = new alice.netClient.WebSocket(
+        `${wsAddress}/ws?stream=serverstats&token=${encodeURIComponent(alice.sdk.session!.token)}`
+      );
+      ws.addEventListener('close', (ev) => resolve(ev.code), { once: true });
+    });
+    expect(delegatedWsCode).toBe(WS_CLOSE_FORBIDDEN);
+
+    // 4. First-party admin session (Alice's Lobby cookie) gets full /serverstats access!
+    const htmlResp = await alice.uiClient.fetch(`${address}/serverstats`);
+    expect(htmlResp.status).toBe(200);
+    const html = await htmlResp.text();
+    expect(html).toContain('Lobby Admin Server Stats');
+    expect(html).toContain('Server Relayed Traffic');
+    expect(html).toContain('/ws?stream=serverstats');
+
+    const streamUpdates: ServerStatsSnapshot[] = [];
+    const adminWs = new alice.uiClient.WebSocket(
+      `${wsAddress}/ws?stream=serverstats`
+    );
+    const firstUpdate = new Promise<ServerStatsSnapshot>((resolve) => {
+      adminWs.addEventListener('message', (event) => {
+        const msg = JSON.parse(
+          event.data as string
+        ) as WireMessage<ServerStatsSnapshot>;
+        if (msg.type === 'serverstats.update' && msg.payload) {
+          streamUpdates.push(msg.payload);
+          if (streamUpdates.length === 1) {
+            resolve(msg.payload);
+          }
+        }
+      });
+    });
+    const initialAdminSnapshot = await firstUpdate;
+    expect(initialAdminSnapshot.defaultApprovalLevel).toBe('relayed');
+
+    // 5. Generate relayed traffic on gameBaseUrl (block direct WebRTC so signal.relay is used).
+    world.blockWebRTC(alice.netClient, bob.netClient, true, 'all');
+    const created = await alice.sdk.createRoom({
+      name: 'Admin Relay Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+    await aliceRoom.state.ordered.msg.set('via-server-relay');
+    await clock.advanceUntilIdle();
+
+    const apiResp = await alice.uiClient.fetch(`${address}/api/serverstats`);
+    expect(apiResp.status).toBe(200);
+    const snapshot = (await apiResp.json()) as ServerStatsSnapshot;
+    expect(snapshot.defaultApprovalLevel).toBe('relayed');
+    expect(snapshot.relayMessagesTotal).toBeGreaterThan(0);
+    expect(snapshot.relayBytesTotal).toBeGreaterThan(0);
+    const originRow = snapshot.byBaseUrl.find((r) => r.baseUrl === gameBaseUrl);
+    expect(originRow).toBeDefined();
+    expect(originRow!.approvalLevel).toBe('relayed');
+    expect(originRow!.activeGames).toBe(1);
+    expect(originRow!.activePlayers).toBe(2);
+    expect(originRow!.relayMessagesTotal).toBeGreaterThan(0);
+    expect(originRow!.relayBytesTotal).toBeGreaterThan(0);
+
+    // Public /api/stats does NOT leak per-origin or relay internals.
+    const publicApi = (await (
+      await anon.fetch(`${address}/api/stats`)
+    ).json()) as Record<string, unknown>;
+    expect(publicApi.byBaseUrl).toBeUndefined();
+    expect(publicApi.relayBytesTotal).toBeUndefined();
+
+    // Live admin WS stream also received updated relay & per-origin stats.
+    const latestAdminWs = streamUpdates[streamUpdates.length - 1];
+    expect(latestAdminWs.relayMessagesTotal).toBeGreaterThan(0);
+
+    adminWs.close();
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
 });

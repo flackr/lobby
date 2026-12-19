@@ -42,7 +42,7 @@ export function printPolicyUsage(io: PolicyIO): void {
       'Usage:',
       '  npm run policy -- list',
       '  npm run policy -- get <base_url>',
-      '  npm run policy -- set <base_url> <denied|p2p_only|persisted> [notes...]',
+      '  npm run policy -- set <base_url> <denied|p2p_only|relayed|persisted> [notes...]',
       '  npm run policy -- remove <base_url>',
     ].join('\n')
   );
@@ -60,7 +60,8 @@ export async function runPolicyCommand(
     log: (msg) => console.log(msg),
     error: (msg) => console.error(msg),
   };
-  const defaultApproval: ApprovalLevel = options.defaultApproval ?? 'p2p_only';
+  const defaultApproval: ApprovalLevel =
+    options.defaultApproval ?? 'relayed';
   const rooms = new RoomsHandler({
     db,
     defaultBaseUrlApproval: defaultApproval,
@@ -211,7 +212,7 @@ async function main() {
   const defaultApproval: ApprovalLevel =
     envApproval && VALID_APPROVAL_LEVELS.includes(envApproval)
       ? envApproval
-      : 'p2p_only';
+      : 'relayed';
 
   const pool = new Pool(dbConfig);
   try {

@@ -7,7 +7,8 @@ export type AuthScope =
   | 'friends'
   | 'friends:read';
 
-export type ApprovalLevel = 'denied' | 'p2p_only' | 'persisted';
+export type ApprovalLevel = 'denied' | 'p2p_only' | 'relayed' | 'persisted';
+export type UserAccessLevel = 'user' | 'admin';
 export type PersistenceMode = 'p2p_only' | 'persisted';
 export type RoomVisibility = 'public' | 'friends' | 'private';
 export type RoomEventType = 'joined' | 'left' | 'snapshot' | 'action' | 'message';
@@ -23,7 +24,13 @@ export const VALID_AUTH_SCOPES: readonly AuthScope[] = [
 export const VALID_APPROVAL_LEVELS: readonly ApprovalLevel[] = [
   'denied',
   'p2p_only',
+  'relayed',
   'persisted',
+];
+
+export const VALID_USER_ACCESS_LEVELS: readonly UserAccessLevel[] = [
+  'user',
+  'admin',
 ];
 
 export const VALID_PERSISTENCE_MODES: readonly PersistenceMode[] = [
@@ -44,6 +51,7 @@ export interface User {
   hashed_password: string | null;
   alias: string;
   verification_email: string | null;
+  access_level?: UserAccessLevel;
   created_ip_address: string;
   created_at: Date;
   active_at: Date;

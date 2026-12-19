@@ -7,13 +7,17 @@ import type {
   AuthScope,
   AuthTokenResponse,
   KeyAlgorithm,
+  UserAccessLevel,
   UserInfo,
   User,
   Session,
   UserKeyBundle,
   UserPublicKey,
 } from '../common/types.ts';
-import { VALID_AUTH_SCOPES } from '../common/types.ts';
+import {
+  VALID_AUTH_SCOPES,
+  VALID_USER_ACCESS_LEVELS,
+} from '../common/types.ts';
 import type { VerificationEmail } from './db.ts';
 import {
   bytesToBase64Url,
@@ -626,6 +630,36 @@ Enjoy!`;
       [session.rows[0].user_id]
     );
     return session.rows[0];
+  }
+
+  /**
+   * Returns `true` only when `session` is a first-party Lobby login session
+   * (`session.url` is unset, not a third-party delegated game token) belonging
+   * to a user whose `access_level` is `'admin'`.
+   */
+  async isAdminSession(session: Session | null): Promise<boolean> {
+    if (!session || session.url) {
+      return false;
+    }
+    const res = await this.#config.db.query<{ access_level: UserAccessLevel }>(
+      `SELECT access_level FROM users WHERE id = $1;`,
+      [session.user_id]
+    );
+    return res.rows.length > 0 && res.rows[0].access_level === 'admin';
+  }
+
+  async setUserAccessLevel(
+    userId: number,
+    accessLevel: UserAccessLevel
+  ): Promise<boolean> {
+    if (!VALID_USER_ACCESS_LEVELS.includes(accessLevel)) {
+      throw new Error(`Invalid access level: ${accessLevel}`);
+    }
+    const res = await this.#config.db.query<{ id: number }>(
+      `UPDATE users SET access_level = $1 WHERE id = $2 RETURNING id;`,
+      [accessLevel, userId]
+    );
+    return res.rows.length > 0;
   }
 
   async loginUser(address: string, data: LoginData): Promise<RegistrationResult> {

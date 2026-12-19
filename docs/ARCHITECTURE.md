@@ -251,7 +251,7 @@ Rooms are scoped to an application `base_url` and have one of three `VISIBILITY`
 Because persisting game events and snapshots consumes server storage and bandwidth, the Lobby server operator controls what each external game `base_url` is permitted to do via a **per-`base_url` approval policy** and a **server-wide default approval level**:
 
 ```sql
-CREATE TYPE APPROVAL_LEVEL AS ENUM('denied', 'p2p_only', 'persisted');
+CREATE TYPE APPROVAL_LEVEL AS ENUM('denied', 'p2p_only', 'relayed', 'persisted');
 CREATE TABLE base_url_policies (
     base_url TEXT PRIMARY KEY,
     approval_level APPROVAL_LEVEL NOT NULL,
@@ -260,13 +260,15 @@ CREATE TABLE base_url_policies (
 );
 ```
 
-| Approval Level | Room Creation Allowed? | Server-Side Event / Snapshot Storage? | Capabilities |
-| :--- | :--- | :--- | :--- |
-| **`denied`** | No (`403 Forbidden`) | No | `base_url` cannot create rooms/games on this Lobby server at all. |
-| **`p2p_only`** | Yes (`p2p_only` rooms only) | No | Games may create rooms and connect peers via WebRTC signaling, with state owned entirely by connected players. `events.commit` / `snapshot.commit` are rejected. |
-| **`persisted`** | Yes (`p2p_only` or `persisted`) | Yes (for `persisted` rooms) | Full access: games may create either ephemeral `p2p_only` rooms or server-persisted rooms supporting full asynchronous gameplay. |
+| Approval Level | Room Creation Allowed? | Server WS Relay (`signal.relay`)? | Server-Side Event / Snapshot Storage? | Capabilities |
+| :--- | :--- | :--- | :--- | :--- |
+| **`denied`** | No (`403 Forbidden`) | No | No | `base_url` cannot create rooms/games on this Lobby server at all. |
+| **`p2p_only`** | Yes (`p2p_only` rooms only) | No (`403 Forbidden`) | No | Direct WebRTC signaling only (`signal.offer`/`answer`/`ice`); state is owned entirely by connected players, and both `signal.relay` and `events.commit`/`snapshot.commit` are rejected. |
+| **`relayed`** | Yes (`p2p_only` rooms only) | Yes | No | Default tier: WebRTC signaling plus WebSocket message relay fallback (`signal.relay`) when direct WebRTC fails, with zero DB event persistence (`events.commit`/`snapshot.commit` rejected). Per-origin relay volume is visible to admins on `/serverstats`. |
+| **`persisted`** | Yes (`p2p_only` or `persisted`) | Yes | Yes (for `persisted` rooms) | Full access: games may create either ephemeral `p2p_only` rooms or server-persisted rooms supporting full asynchronous gameplay, with relay fallback enabled. |
 
-- **Default Approval Level:** Configured by the operator (e.g., `DEFAULT_BASE_URL_APPROVAL=p2p_only` or `denied` in server config / `.env`) and applied to any `base_url` without an explicit row in `base_url_policies`.
+- **Default Approval Level:** Configured by the operator (defaults to `relayed`; configurable via `DEFAULT_BASE_URL_APPROVAL=denied|p2p_only|relayed|persisted` in server config / `.env`) and applied to any `base_url` without an explicit row in `base_url_policies`.
+- **Admin Server Stats (`/serverstats`):** Users have an `access_level` (`'user' | 'admin'`, default `'user'`). Aggregate lobby stats live on `/stats`, while per-origin (`base_url`) traffic, approval policies, and server-relayed traffic live exclusively on `/serverstats`, `/api/serverstats`, and `/ws?stream=serverstats`, restricted to first-party Lobby sessions belonging to `'admin'` users.
 - **Per-Room Mode:** Each room records its `persistence_mode` (`'p2p_only' | 'persisted'`) at creation time. A `persisted`-approved `base_url` can still opt into `p2p_only` for real-time ephemeral matches where DB storage isn't needed.
 
 ---

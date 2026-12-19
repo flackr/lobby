@@ -133,7 +133,7 @@ describe('base_url policy CLI helper', () => {
     expect(
       await runPolicyCommand(
         db,
-        ['set', 'https://chat.example.com', 'p2p_only', 'Temporary', 'downgrade'],
+        ['set', 'https://chat.example.com', 'relayed', 'Allow', 'relay'],
         { defaultApproval: 'denied', io: updateFirst.io }
       )
     ).toBe(0);
@@ -148,7 +148,7 @@ describe('base_url policy CLI helper', () => {
     ).toBe(0);
     expect(populatedList.logs).toEqual([
       'Default approval level: denied',
-      'https://chat.example.com\tp2p_only  # Temporary downgrade',
+      'https://chat.example.com\trelayed  # Allow relay',
       'https://games.example.com/chess\tdenied',
     ]);
 
