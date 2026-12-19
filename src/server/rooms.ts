@@ -131,15 +131,14 @@ export class RoomsHandler {
 
   async getEffectiveApprovalLevel(baseUrl: string): Promise<ApprovalLevel> {
     const candidates = getBaseUrlPolicyCandidates(baseUrl);
-    const placeholders = candidates.map((_, idx) => `$${idx + 1}`).join(', ');
     const result = await this.#config.db.query<{
       base_url: string;
       approval_level: ApprovalLevel;
     }>(
       `SELECT base_url, approval_level
        FROM base_url_policies
-       WHERE base_url IN (${placeholders});`,
-      candidates
+       WHERE base_url = ANY($1::text[]);`,
+      [candidates]
     );
     if (result.rows.length > 0) {
       const byUrl = new Map(
@@ -397,18 +396,13 @@ export class RoomsHandler {
   }
 
   async listRooms(session: Session): Promise<RoomSummary[]> {
-    const baseFilter = session.url ? `r.base_url = $2 AND` : '';
-    const params = session.url
-      ? [session.user_id, session.url]
-      : [session.user_id];
-
     const result = await this.#config.db.query<RoomSummary>(
       `SELECT r.id, r.code, r.creator_user_id, r.url, r.base_url, r.name,
               r.description, r.visibility, r.persistence_mode,
               r.broadcaster_epoch, r.play_time_ms, r.created_at, r.updated_at, r.closed_at
        FROM rooms r
-       WHERE ${baseFilter}
-         r.closed_at IS NULL
+       WHERE ($2::text IS NULL OR r.base_url = $2)
+         AND r.closed_at IS NULL
          AND (
            r.visibility = 'public'
            OR r.creator_user_id = $1
@@ -428,7 +422,7 @@ export class RoomsHandler {
            )
          )
        ORDER BY r.updated_at DESC, r.id DESC;`,
-      params
+      [session.user_id, session.url ?? null]
     );
     return result.rows.map(normalizeRoomRow);
   }

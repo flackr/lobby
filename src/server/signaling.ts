@@ -485,7 +485,6 @@ export class SignalingHandler {
   ): Promise<AdminOriginRoomsResponse> {
     const includeClosed = Boolean(options?.includeClosed);
     const normalizedBaseUrl = baseUrl.trim() || '(direct)';
-    const whereClosed = includeClosed ? '' : 'AND r.closed_at IS NULL';
     const res = await this.#config.db.query<{
       id: number;
       code: string | null;
@@ -515,10 +514,10 @@ export class SignalingHandler {
        FROM rooms r
        LEFT JOIN users u ON u.id = r.creator_user_id
        WHERE COALESCE(NULLIF(r.base_url, ''), '(direct)') = $1
-         ${whereClosed}
+         AND ($2::boolean OR r.closed_at IS NULL)
        ORDER BY r.updated_at DESC, r.id DESC
        LIMIT 500;`,
-      [normalizedBaseUrl]
+      [normalizedBaseUrl, includeClosed]
     );
 
     const now = this.#clock.performance.now();

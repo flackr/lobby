@@ -442,18 +442,18 @@ export class AuthenticationHandler {
     const hash = password
       ? await bcrypt.hash(password, this.#config.bcryptSaltRounds ?? SALT_ROUNDS)
       : null;
-    const fields = [
-      ['verification_email', email],
-      ['hashed_password', hash],
-      ['username', username],
-      ['alias', alias],
-      ['created_ip_address', address]
-    ].filter(pair => pair[1] != null);
-    const user = await this.#config.db.query<User>(
-      `INSERT INTO users (${fields.map(pair => pair[0]).join(', ')})
-       VALUES (${fields.map((pair, index) => `$${index + 1}`).join(', ')}) RETURNING *;`,
-      fields.map(pair => pair[1])
-    );
+    const user =
+      username != null
+        ? await this.#config.db.query<User>(
+            `INSERT INTO users (verification_email, hashed_password, username, alias, created_ip_address)
+             VALUES ($1, $2, $3, $4, $5) RETURNING *;`,
+            [email ?? null, hash, username, alias, address]
+          )
+        : await this.#config.db.query<User>(
+            `INSERT INTO users (verification_email, hashed_password, alias, created_ip_address)
+             VALUES ($1, $2, $3, $4) RETURNING *;`,
+            [email ?? null, hash, alias, address]
+          );
     if (user.rows.length === 0) {
       return {
         resultCode: 500,
