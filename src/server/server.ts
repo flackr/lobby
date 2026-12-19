@@ -15,7 +15,7 @@ import {
   type VerificationData,
 } from './user.ts';
 import { FriendsHandler } from './friends.ts';
-import { RoomsHandler } from './rooms.ts';
+import { normalizeUrlBase, RoomsHandler } from './rooms.ts';
 import { SignalingHandler } from './signaling.ts';
 import { renderStatsPage } from './stats_page.ts';
 import {
@@ -23,11 +23,12 @@ import {
   renderServerStatsPage,
 } from './server_stats_page.ts';
 import { MaintenanceHandler } from './maintenance.ts';
-import type {
-  ApprovalLevel,
-  KeyAlgorithm,
-  PersistenceMode,
-  RoomVisibility,
+import {
+  VALID_APPROVAL_LEVELS,
+  type ApprovalLevel,
+  type KeyAlgorithm,
+  type PersistenceMode,
+  type RoomVisibility,
 } from '../common/types.ts';
 
 // Default backlog size for http server listen calls.
@@ -496,6 +497,123 @@ export class Server {
         });
         res.end(renderServerStatsPage());
       }
+      return;
+    }
+    if (reqPath === '/api/serverstats/policy' && req.method === 'POST') {
+      const token = this.#extractAuthToken(req);
+      const session = await this.#authHandler.getSession(
+        requestIp(req),
+        token
+      );
+      if (!session) {
+        res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Unauthorized' }));
+        return;
+      }
+      const isAdmin = await this.#authHandler.isAdminSession(session);
+      if (!isAdmin) {
+        res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({ message: 'Forbidden: Admin access required' })
+        );
+        return;
+      }
+      let body: Record<string, string>;
+      try {
+        body = await this.#parseBody(req);
+      } catch {
+        res.writeHead(400, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Invalid request body' }));
+        return;
+      }
+      const normalizedBaseUrl = body.baseUrl
+        ? normalizeUrlBase(body.baseUrl)
+        : null;
+      if (!normalizedBaseUrl) {
+        res.writeHead(400, { ...headers, 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: 'Invalid baseUrl (must be http:// or https://)',
+          })
+        );
+        return;
+      }
+      const level = (body.approvalLevel || '').trim();
+      if (level === 'default') {
+        await this.#roomsHandler.removeBaseUrlPolicy(normalizedBaseUrl);
+      } else if (VALID_APPROVAL_LEVELS.includes(level as ApprovalLevel)) {
+        const notes =
+          typeof body.notes === 'string' && body.notes.trim().length > 0
+            ? body.notes.trim()
+            : null;
+        await this.#roomsHandler.setBaseUrlPolicy(
+          normalizedBaseUrl,
+          level as ApprovalLevel,
+          notes
+        );
+      } else {
+        res.writeHead(400, { ...headers, 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: `Invalid approvalLevel. Expected 'default' or one of: ${VALID_APPROVAL_LEVELS.join(', ')}`,
+          })
+        );
+        return;
+      }
+      await this.#signalingHandler.refreshRoomPolicies();
+      const snapshot = await this.#signalingHandler.getServerStats({
+        includeHistory: true,
+      });
+      res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(snapshot));
+      return;
+    }
+    if (reqPath === '/api/serverstats/purge-data' && req.method === 'POST') {
+      const token = this.#extractAuthToken(req);
+      const session = await this.#authHandler.getSession(
+        requestIp(req),
+        token
+      );
+      if (!session) {
+        res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Unauthorized' }));
+        return;
+      }
+      const isAdmin = await this.#authHandler.isAdminSession(session);
+      if (!isAdmin) {
+        res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({ message: 'Forbidden: Admin access required' })
+        );
+        return;
+      }
+      let body: Record<string, string>;
+      try {
+        body = await this.#parseBody(req);
+      } catch {
+        res.writeHead(400, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Invalid request body' }));
+        return;
+      }
+      const normalizedBaseUrl = body.baseUrl
+        ? normalizeUrlBase(body.baseUrl)
+        : null;
+      if (!normalizedBaseUrl) {
+        res.writeHead(400, { ...headers, 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            message: 'Invalid baseUrl (must be http:// or https://)',
+          })
+        );
+        return;
+      }
+      await this.#roomsHandler.purgePersistedDataForBaseUrl(normalizedBaseUrl);
+      await this.#signalingHandler.refreshRoomPolicies();
+      const snapshot = await this.#signalingHandler.getServerStats({
+        includeHistory: true,
+      });
+      res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(snapshot));
       return;
     }
     if (req.url == '/api/register' && req.method == 'POST') {

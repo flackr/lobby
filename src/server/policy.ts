@@ -162,11 +162,8 @@ export async function runPolicyCommand(
       io.error(`Invalid base_url (must be http:// or https://): ${rawUrl}`);
       return 1;
     }
-    const deleted = await db.query<{ base_url: string }>(
-      `DELETE FROM base_url_policies WHERE base_url = $1 RETURNING base_url;`,
-      [baseUrl]
-    );
-    if (deleted.rows.length === 0) {
+    const removed = await rooms.removeBaseUrlPolicy(baseUrl);
+    if (!removed) {
       io.error(`No explicit policy found for ${baseUrl}`);
       return 1;
     }

@@ -284,6 +284,106 @@ export function renderServerStatsPage(): string {
       .badge-p2p_only { color: var(--green-bright); border-color: var(--green-bright); }
       .badge-relayed { color: var(--amber); border-color: var(--amber); }
       .badge-persisted { color: var(--blue); border-color: var(--blue); }
+      .policy-btn {
+        background: transparent;
+        cursor: pointer;
+        font-family: inherit;
+        transition: background 0.12s ease, opacity 0.12s ease;
+      }
+      .policy-btn:hover {
+        background: rgba(127, 127, 127, 0.14);
+      }
+      .policy-btn:disabled {
+        opacity: 0.55;
+        cursor: wait;
+      }
+      .policy-btn.is-default {
+        border-style: dashed;
+      }
+      .policy-menu {
+        position: fixed;
+        z-index: 50;
+        min-width: 190px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 0.35rem;
+        box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4);
+      }
+      .policy-menu[hidden] {
+        display: none;
+      }
+      .policy-menu-header {
+        font-size: 0.72rem;
+        color: var(--muted);
+        padding: 0.25rem 0.45rem 0.35rem;
+        border-bottom: 1px solid var(--border);
+        margin-bottom: 0.25rem;
+        max-width: 240px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .policy-option {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.6rem;
+        width: 100%;
+        background: transparent;
+        border: none;
+        border-radius: 6px;
+        padding: 0.42rem 0.55rem;
+        color: var(--text);
+        font-size: 0.84rem;
+        font-family: inherit;
+        text-align: left;
+        cursor: pointer;
+      }
+      .policy-option:hover {
+        background: rgba(88, 166, 255, 0.12);
+        color: var(--heading);
+      }
+      .policy-option.selected {
+        font-weight: 700;
+        color: var(--heading);
+      }
+      .policy-divider {
+        height: 1px;
+        background: var(--border);
+        margin: 0.25rem 0.2rem;
+      }
+      .policy-error {
+        margin-bottom: 0.75rem;
+        padding: 0.55rem 0.85rem;
+        border-radius: 8px;
+        border: 1px solid var(--red);
+        color: var(--red);
+        font-size: 0.85rem;
+      }
+      .policy-error[hidden] {
+        display: none;
+      }
+      .drop-data-btn {
+        margin-left: 0.45rem;
+        padding: 0.1rem 0.45rem;
+        border-radius: 5px;
+        border: 1px solid var(--red);
+        background: transparent;
+        color: var(--red);
+        font-size: 0.72rem;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+        vertical-align: middle;
+      }
+      .drop-data-btn:hover {
+        background: rgba(248, 81, 73, 0.15);
+      }
+      .drop-data-btn:disabled {
+        opacity: 0.5;
+        cursor: wait;
+      }
       .origin-cell {
         font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
         font-size: 0.84rem;
@@ -387,7 +487,7 @@ export function renderServerStatsPage(): string {
         <div class="section-header">
           <div>
             <div class="label" style="margin: 0;">Per-Origin (base_url) Traffic, Storage &amp; Policy</div>
-            <div class="sub" style="margin: 0.2rem 0 0;">Click any column header to sort &middot; manage policies via <code>npm run policy</code></div>
+            <div class="sub" style="margin: 0.2rem 0 0;">Click any column header to sort &middot; click a policy badge to change it</div>
           </div>
           <div class="table-controls">
             <div class="col-picker" id="col-picker">
@@ -403,6 +503,7 @@ export function renderServerStatsPage(): string {
             </div>
           </div>
         </div>
+        <div id="policy-error" class="policy-error" hidden></div>
         <div class="table-wrap">
           <table id="origin-table">
             <thead>
@@ -414,6 +515,7 @@ export function renderServerStatsPage(): string {
           </table>
         </div>
       </section>
+      <div id="policy-menu" class="policy-menu" role="menu" hidden></div>
     </main>
 
     <script>
@@ -423,6 +525,10 @@ export function renderServerStatsPage(): string {
       let liveHistory = [];
       let liveBucketMs = 30000;
       let latestOriginRows = [];
+      let currentDefaultApproval = 'relayed';
+      let pendingPolicyOrigins = new Set();
+      let pendingPurgeOrigins = new Set();
+      let openPolicyOrigin = null;
 
       function formatBytes(bytes) {
         if (!Number.isFinite(bytes) || bytes < 1024) return Math.round(bytes || 0) + ' B';
@@ -468,10 +574,33 @@ export function renderServerStatsPage(): string {
           align: 'left',
           type: 'string',
           defaultVisible: true,
-          value: (r) => r.approvalLevel || '',
+          value: (r) => (r.isDefaultPolicy ? 'default:' : '') + (r.approvalLevel || ''),
           render: (r) => {
             const p = escapeHtml(r.approvalLevel);
-            return '<span class="badge badge-' + p + '">' + p + '</span>';
+            const label = r.isDefaultPolicy ? 'default (' + p + ')' : p;
+            const editable =
+              (r.baseUrl || '').startsWith('http://') ||
+              (r.baseUrl || '').startsWith('https://');
+            if (!editable) {
+              return '<span class="badge badge-' + p + '">' + label + '</span>';
+            }
+            const cls =
+              'badge badge-' +
+              p +
+              ' policy-btn' +
+              (r.isDefaultPolicy ? ' is-default' : '');
+            const disabled = pendingPolicyOrigins.has(r.baseUrl) ? ' disabled' : '';
+            return (
+              '<button type="button" class="' +
+              cls +
+              '" data-policy-url="' +
+              escapeHtml(r.baseUrl) +
+              '" title="Click to change policy"' +
+              disabled +
+              '>' +
+              label +
+              ' &#9662;</button>'
+            );
           },
         },
         {
@@ -575,8 +704,29 @@ export function renderServerStatsPage(): string {
           type: 'number',
           defaultVisible: true,
           value: (r) => r.storedBytes || 0,
-          render: (r) =>
-            formatBytes(r.storedBytes || 0) + ' (' + (r.storedEvents || 0).toLocaleString() + ' ev)',
+          render: (r) => {
+            const text =
+              formatBytes(r.storedBytes || 0) +
+              ' (' +
+              (r.storedEvents || 0).toLocaleString() +
+              ' ev)';
+            const hasData = (r.storedBytes || 0) > 0 || (r.storedEvents || 0) > 0;
+            const editable =
+              (r.baseUrl || '').startsWith('http://') ||
+              (r.baseUrl || '').startsWith('https://');
+            if (!hasData || !editable) {
+              return text;
+            }
+            const disabled = pendingPurgeOrigins.has(r.baseUrl) ? ' disabled' : '';
+            return (
+              text +
+              '<button type="button" class="drop-data-btn" data-drop-url="' +
+              escapeHtml(r.baseUrl) +
+              '" title="Permanently delete stored events for this origin"' +
+              disabled +
+              '>Drop</button>'
+            );
+          },
         },
         {
           id: 'storedRooms',
@@ -839,6 +989,182 @@ export function renderServerStatsPage(): string {
             );
           })
           .join('');
+
+        tbody.querySelectorAll('button[data-policy-url]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const baseUrl = btn.getAttribute('data-policy-url');
+            if (!baseUrl) return;
+            const row = latestOriginRows.find((r) => r.baseUrl === baseUrl);
+            if (!row) return;
+            openPolicyMenu(btn, row);
+          });
+        });
+
+        tbody.querySelectorAll('button[data-drop-url]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const baseUrl = btn.getAttribute('data-drop-url');
+            if (!baseUrl) return;
+            const row = latestOriginRows.find((r) => r.baseUrl === baseUrl);
+            if (!row) return;
+            const ok = window.confirm(
+              'Permanently drop ' +
+                formatBytes(row.storedBytes || 0) +
+                ' (' +
+                (row.storedEvents || 0).toLocaleString() +
+                ' stored events) for ' +
+                row.baseUrl +
+                '?'
+            );
+            if (ok) {
+              void purgeOriginData(row.baseUrl);
+            }
+          });
+        });
+      }
+
+      async function purgeOriginData(baseUrl) {
+        showPolicyError('');
+        pendingPurgeOrigins.add(baseUrl);
+        renderOrigins(latestOriginRows);
+        try {
+          const res = await fetch('/api/serverstats/purge-data', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ baseUrl }),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.message || 'Failed to drop stored data (' + res.status + ')');
+          }
+          const updated = await res.json();
+          pendingPurgeOrigins.delete(baseUrl);
+          renderStats(updated);
+        } catch (err) {
+          pendingPurgeOrigins.delete(baseUrl);
+          renderOrigins(latestOriginRows);
+          showPolicyError(err instanceof Error ? err.message : 'Failed to drop stored data');
+        }
+      }
+
+      function closePolicyMenu() {
+        const menu = document.getElementById('policy-menu');
+        if (menu) {
+          menu.hidden = true;
+        }
+        openPolicyOrigin = null;
+      }
+
+      function showPolicyError(message) {
+        const el = document.getElementById('policy-error');
+        if (!el) return;
+        if (!message) {
+          el.hidden = true;
+          el.textContent = '';
+          return;
+        }
+        el.textContent = message;
+        el.hidden = false;
+      }
+
+      async function updateOriginPolicy(baseUrl, approvalLevel) {
+        closePolicyMenu();
+        showPolicyError('');
+        pendingPolicyOrigins.add(baseUrl);
+        renderOrigins(latestOriginRows);
+        try {
+          const res = await fetch('/api/serverstats/policy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ baseUrl, approvalLevel }),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.message || 'Failed to update policy (' + res.status + ')');
+          }
+          const updated = await res.json();
+          pendingPolicyOrigins.delete(baseUrl);
+          renderStats(updated);
+        } catch (err) {
+          pendingPolicyOrigins.delete(baseUrl);
+          renderOrigins(latestOriginRows);
+          showPolicyError(err instanceof Error ? err.message : 'Failed to update policy');
+        }
+      }
+
+      function openPolicyMenu(anchorBtn, row) {
+        const menu = document.getElementById('policy-menu');
+        if (!menu) return;
+        if (!menu.hidden && openPolicyOrigin === row.baseUrl) {
+          closePolicyMenu();
+          return;
+        }
+        openPolicyOrigin = row.baseUrl;
+        const explicitLevels = ['denied', 'p2p_only', 'relayed', 'persisted'];
+        const optionsHtml =
+          '<div class="policy-menu-header" title="' +
+          escapeHtml(row.baseUrl) +
+          '">' +
+          escapeHtml(row.baseUrl) +
+          '</div>' +
+          '<button type="button" class="policy-option' +
+          (row.isDefaultPolicy ? ' selected' : '') +
+          '" role="menuitem" data-policy-choice="default">' +
+          '<span>Default (' +
+          escapeHtml(currentDefaultApproval) +
+          ')</span>' +
+          '<span>' +
+          (row.isDefaultPolicy ? '&#10003;' : '') +
+          '</span>' +
+          '</button>' +
+          '<div class="policy-divider"></div>' +
+          explicitLevels
+            .map((lvl) => {
+              const isSelected = !row.isDefaultPolicy && row.approvalLevel === lvl;
+              return (
+                '<button type="button" class="policy-option' +
+                (isSelected ? ' selected' : '') +
+                '" role="menuitem" data-policy-choice="' +
+                lvl +
+                '">' +
+                '<span class="badge badge-' +
+                lvl +
+                '">' +
+                lvl +
+                '</span>' +
+                '<span>' +
+                (isSelected ? '&#10003;' : '') +
+                '</span>' +
+                '</button>'
+              );
+            })
+            .join('');
+        menu.innerHTML = optionsHtml;
+        menu.hidden = false;
+
+        const rect = anchorBtn.getBoundingClientRect();
+        const menuRect = menu.getBoundingClientRect();
+        const top =
+          rect.bottom + 6 + menuRect.height > window.innerHeight
+            ? Math.max(8, rect.top - menuRect.height - 6)
+            : rect.bottom + 6;
+        const left = Math.min(
+          Math.max(8, rect.left),
+          Math.max(8, window.innerWidth - menuRect.width - 8)
+        );
+        menu.style.top = top + 'px';
+        menu.style.left = left + 'px';
+
+        menu.querySelectorAll('button[data-policy-choice]').forEach((optBtn) => {
+          optBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const choice = optBtn.getAttribute('data-policy-choice');
+            if (choice) {
+              void updateOriginPolicy(row.baseUrl, choice);
+            }
+          });
+        });
       }
 
       function renderStats(s) {
@@ -848,6 +1174,7 @@ export function renderServerStatsPage(): string {
 
         const policyBadge = document.getElementById('default-policy-badge');
         if (s.defaultApprovalLevel) {
+          currentDefaultApproval = s.defaultApprovalLevel;
           policyBadge.textContent = s.defaultApprovalLevel;
           policyBadge.className = 'badge badge-' + s.defaultApprovalLevel;
         }
@@ -948,7 +1275,21 @@ export function renderServerStatsPage(): string {
             menu.hidden = true;
             btn.setAttribute('aria-expanded', 'false');
           }
+          closePolicyMenu();
         });
+        document.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') {
+            if (!menu.hidden) {
+              menu.hidden = true;
+              btn.setAttribute('aria-expanded', 'false');
+            }
+            closePolicyMenu();
+          }
+        });
+        const policyMenu = document.getElementById('policy-menu');
+        if (policyMenu) {
+          policyMenu.addEventListener('click', (e) => e.stopPropagation());
+        }
         resetBtn.addEventListener('click', () => {
           visibleColumns = defaultVisibleSet();
           saveVisibleColumns();

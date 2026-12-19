@@ -55,7 +55,7 @@ function generateRoomCode(): string {
   return code;
 }
 
-function normalizeUrlBase(rawUrl: string): string | null {
+export function normalizeUrlBase(rawUrl: string): string | null {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -172,6 +172,40 @@ export class RoomsHandler {
            updated_at = now();`,
       [baseUrl, approvalLevel, notes]
     );
+  }
+
+  async removeBaseUrlPolicy(baseUrl: string): Promise<boolean> {
+    const deleted = await this.#config.db.query<{ base_url: string }>(
+      `DELETE FROM base_url_policies WHERE base_url = $1 RETURNING base_url;`,
+      [baseUrl]
+    );
+    return deleted.rows.length > 0;
+  }
+
+  /**
+   * Explicitly deletes stored `room_events` and zeroes `stored_events` /
+   * `stored_bytes` for all rooms belonging to `baseUrl`.
+   */
+  async purgePersistedDataForBaseUrl(baseUrl: string): Promise<number> {
+    const normalized = normalizeUrlBase(baseUrl) ?? baseUrl;
+    await this.#config.db.query(
+      `DELETE FROM room_events
+       WHERE room_id IN (
+         SELECT id FROM rooms WHERE base_url = $1
+       );`,
+      [normalized]
+    );
+    const updated = await this.#config.db.query<{ id: number }>(
+      `UPDATE rooms
+       SET stored_events = 0,
+           stored_bytes = 0,
+           updated_at = now()
+       WHERE base_url = $1
+         AND (stored_events > 0 OR stored_bytes > 0)
+       RETURNING id;`,
+      [normalized]
+    );
+    return updated.rows.length;
   }
 
   async createRoom(

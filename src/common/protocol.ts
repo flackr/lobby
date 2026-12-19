@@ -194,6 +194,7 @@ export interface LiveStatsSnapshot {
 export interface BaseUrlStatsEntry {
   baseUrl: string;
   approvalLevel: ApprovalLevel;
+  isDefaultPolicy: boolean;
   activeGames: number;
   activePlayers: number;
   serverMessagesTotal: number;

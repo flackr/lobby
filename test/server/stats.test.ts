@@ -661,6 +661,8 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(html).toContain('Stored Data');
     expect(html).toContain('col-picker-btn');
     expect(html).toContain('toggleSort');
+    expect(html).toContain('/api/serverstats/policy');
+    expect(html).toContain('/api/serverstats/purge-data');
     expect(html).toContain('/ws?stream=serverstats');
 
     const streamUpdates: ServerStatsSnapshot[] = [];
@@ -854,6 +856,328 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
       originAfter!.storedBytes
     );
 
+    await server.close();
+  });
+
+  test('allows admin to update and reset per-origin policies via POST /api/serverstats/policy and rejects non-admins', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      statsStreamIntervalMs: 0,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const targetBaseUrl = 'https://policy-edit-game.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      targetBaseUrl,
+      'pol-edit-alice',
+      'alice'
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      targetBaseUrl,
+      'pol-edit-bob',
+      'bob'
+    );
+
+    // Unauthenticated & non-admin requests are rejected.
+    const anon = world.createClient();
+    expect(
+      (
+        await anon.fetch(`${address}/api/serverstats/policy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseUrl: targetBaseUrl,
+            approvalLevel: 'p2p_only',
+          }),
+        })
+      ).status
+    ).toBe(401);
+
+    expect(
+      (
+        await bob.uiClient.fetch(`${address}/api/serverstats/policy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseUrl: targetBaseUrl,
+            approvalLevel: 'p2p_only',
+          }),
+        })
+      ).status
+    ).toBe(403);
+
+    // Promote Alice to admin.
+    await lobbyDb.query(
+      `UPDATE users SET access_level = 'admin' WHERE username = $1;`,
+      ['pol-edit-alice']
+    );
+
+    // Delegated third-party game Bearer token belonging to admin Alice is still rejected!
+    expect(
+      (
+        await alice.netClient.fetch(`${address}/api/serverstats/policy`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${alice.sdk.session!.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            baseUrl: targetBaseUrl,
+            approvalLevel: 'p2p_only',
+          }),
+        })
+      ).status
+    ).toBe(403);
+
+    // Create a room under targetBaseUrl; initially it uses default ('relayed').
+    const room = await alice.sdk.createRoom({
+      name: 'Live Policy Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: room.id });
+    await clock.advanceUntilIdle();
+
+    const initialStats = (await (
+      await alice.uiClient.fetch(`${address}/api/serverstats`)
+    ).json()) as ServerStatsSnapshot;
+    const initialRow = initialStats.byBaseUrl.find(
+      (r) => r.baseUrl === targetBaseUrl
+    );
+    expect(initialRow).toBeDefined();
+    expect(initialRow!.approvalLevel).toBe('relayed');
+    expect(initialRow!.isDefaultPolicy).toBe(true);
+
+    // 1. Admin switches origin to explicit 'p2p_only'.
+    const setResp = await alice.uiClient.fetch(
+      `${address}/api/serverstats/policy`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: targetBaseUrl,
+          approvalLevel: 'p2p_only',
+        }),
+      }
+    );
+    expect(setResp.status).toBe(200);
+    const afterSet = (await setResp.json()) as ServerStatsSnapshot;
+    const rowAfterSet = afterSet.byBaseUrl.find(
+      (r) => r.baseUrl === targetBaseUrl
+    );
+    expect(rowAfterSet!.approvalLevel).toBe('p2p_only');
+    expect(rowAfterSet!.isDefaultPolicy).toBe(false);
+    expect(
+      await server.rooms.getEffectiveApprovalLevel(targetBaseUrl)
+    ).toBe('p2p_only');
+
+    // 2. Admin switches origin to explicit 'persisted' and persists room events.
+    const persistedResp = await alice.uiClient.fetch(
+      `${address}/api/serverstats/policy`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: targetBaseUrl,
+          approvalLevel: 'persisted',
+        }),
+      }
+    );
+    expect(persistedResp.status).toBe(200);
+    const afterPersisted = (await persistedResp.json()) as ServerStatsSnapshot;
+    const rowPersisted = afterPersisted.byBaseUrl.find(
+      (r) => r.baseUrl === targetBaseUrl
+    );
+    expect(rowPersisted!.approvalLevel).toBe('persisted');
+    expect(rowPersisted!.isDefaultPolicy).toBe(false);
+
+    const persistedRoom = await alice.sdk.createRoom({
+      name: 'Persisted Room To Purge',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+    const joinedPersisted = await alice.sdk.joinRoom({
+      roomId: persistedRoom.id,
+    });
+    await joinedPersisted.state.ready;
+    await joinedPersisted.state.ordered.secret.set('should-be-purged');
+    await clock.advanceUntilIdle();
+
+    // Also create a child path with its OWN explicit 'persisted' policy to ensure
+    // downgrading the parent does NOT delete an explicitly approved child path.
+    const childBaseUrl = `${targetBaseUrl}/approved-child`;
+    await server.rooms.setBaseUrlPolicy(childBaseUrl, 'persisted');
+    const childPlayer = await createAuthedSdk(
+      world,
+      address,
+      childBaseUrl,
+      'pol-edit-child',
+      'cathy'
+    );
+    const childRoom = await childPlayer.sdk.createRoom({
+      name: 'Child Persisted Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+    const joinedChild = await childPlayer.sdk.joinRoom({
+      roomId: childRoom.id,
+    });
+    await joinedChild.state.ready;
+    await joinedChild.state.ordered.keep.set('must-survive');
+    await clock.advanceUntilIdle();
+
+    expect(
+      (
+        await lobbyDb.query<{ id: string }>(
+          `SELECT id FROM room_events WHERE room_id = $1;`,
+          [persistedRoom.id]
+        )
+      ).rows.length
+    ).toBe(1);
+
+    // 3. Admin resets origin back to 'default' (inherits 'relayed', no longer 'persisted'):
+    //    policy downgrade is reversible and MUST preserve existing stored data!
+    const resetResp = await alice.uiClient.fetch(
+      `${address}/api/serverstats/policy`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: targetBaseUrl,
+          approvalLevel: 'default',
+        }),
+      }
+    );
+    expect(resetResp.status).toBe(200);
+    const afterReset = (await resetResp.json()) as ServerStatsSnapshot;
+    const rowReset = afterReset.byBaseUrl.find(
+      (r) => r.baseUrl === targetBaseUrl
+    );
+    expect(rowReset!.approvalLevel).toBe('relayed');
+    expect(rowReset!.isDefaultPolicy).toBe(true);
+    expect(rowReset!.storedEvents).toBe(1);
+    expect(rowReset!.storedBytes).toBeGreaterThan(0);
+    expect(
+      await server.rooms.getEffectiveApprovalLevel(targetBaseUrl)
+    ).toBe('relayed');
+
+    // Old events are still intact in DB (can be restored by setting policy back to 'persisted').
+    expect(
+      (
+        await lobbyDb.query<{ id: string }>(
+          `SELECT id FROM room_events WHERE room_id = $1;`,
+          [persistedRoom.id]
+        )
+      ).rows.length
+    ).toBe(1);
+
+    // 4. Explicit purge endpoint rejects anon (401), non-admin (403), and delegated token (403),
+    //    and when called by first-party admin drops stored data for targetBaseUrl only!
+    expect(
+      (
+        await anon.fetch(`${address}/api/serverstats/purge-data`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ baseUrl: targetBaseUrl }),
+        })
+      ).status
+    ).toBe(401);
+    expect(
+      (
+        await bob.uiClient.fetch(`${address}/api/serverstats/purge-data`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ baseUrl: targetBaseUrl }),
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await alice.netClient.fetch(`${address}/api/serverstats/purge-data`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${alice.sdk.session!.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ baseUrl: targetBaseUrl }),
+        })
+      ).status
+    ).toBe(403);
+
+    const purgeResp = await alice.uiClient.fetch(
+      `${address}/api/serverstats/purge-data`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ baseUrl: targetBaseUrl }),
+      }
+    );
+    expect(purgeResp.status).toBe(200);
+    const afterPurge = (await purgeResp.json()) as ServerStatsSnapshot;
+    const rowAfterPurge = afterPurge.byBaseUrl.find(
+      (r) => r.baseUrl === targetBaseUrl
+    );
+    expect(rowAfterPurge!.storedEvents).toBe(0);
+    expect(rowAfterPurge!.storedBytes).toBe(0);
+    expect(
+      (
+        await lobbyDb.query<{ id: string }>(
+          `SELECT id FROM room_events WHERE room_id = $1;`,
+          [persistedRoom.id]
+        )
+      ).rows.length
+    ).toBe(0);
+
+    // Child origin's stored data remains untouched.
+    expect(
+      (
+        await lobbyDb.query<{ id: string }>(
+          `SELECT id FROM room_events WHERE room_id = $1;`,
+          [childRoom.id]
+        )
+      ).rows.length
+    ).toBe(1);
+    const childRowAfter = afterPurge.byBaseUrl.find(
+      (r) => r.baseUrl === childBaseUrl
+    );
+    expect(childRowAfter!.storedEvents).toBe(1);
+    expect(childRowAfter!.storedBytes).toBeGreaterThan(0);
+
+    await Promise.all([joinedPersisted.leave(), joinedChild.leave()]);
+
+    // Invalid inputs return 400.
+    expect(
+      (
+        await alice.uiClient.fetch(`${address}/api/serverstats/policy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseUrl: '(direct)',
+            approvalLevel: 'denied',
+          }),
+        })
+      ).status
+    ).toBe(400);
+    expect(
+      (
+        await alice.uiClient.fetch(`${address}/api/serverstats/policy`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            baseUrl: targetBaseUrl,
+            approvalLevel: 'bogus',
+          }),
+        })
+      ).status
+    ).toBe(400);
+
+    await aliceRoom.leave();
     await server.close();
   });
 });

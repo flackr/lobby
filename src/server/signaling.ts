@@ -111,6 +111,7 @@ interface RoomRuntimeState {
   roomId: number;
   baseUrl: string;
   persistenceMode: PersistenceMode;
+  persistenceAllowed: boolean;
   relayAllowed: boolean;
   peers: Map<string, ConnectedClient>;
   broadcasterClientId: string | null;
@@ -298,6 +299,27 @@ export class SignalingHandler {
     return this.#getRoomPlayTime(room);
   }
 
+  /**
+   * Re-evaluates `relayAllowed` for all currently active rooms after a
+   * `base_url_policies` change and pushes updated admin server stats.
+   */
+  async refreshRoomPolicies(): Promise<void> {
+    for (const roomState of this.#rooms.values()) {
+      const approval =
+        roomState.baseUrl && roomState.baseUrl !== '(direct)'
+          ? await this.#config.roomsHandler.getEffectiveApprovalLevel(
+              roomState.baseUrl
+            )
+          : this.#config.roomsHandler.defaultApprovalLevel;
+      roomState.relayAllowed =
+        approval === 'relayed' || approval === 'persisted';
+      roomState.persistenceAllowed = approval === 'persisted';
+    }
+    if (this.#serverStatsSubscribers.size > 0) {
+      await this.#broadcastServerStatsUpdate();
+    }
+  }
+
   #getOrCreateBaseUrlStats(baseUrl: string): BaseUrlTrafficState {
     const key = baseUrl || '(direct)';
     let entry = this.#baseUrlStats.get(key);
@@ -460,7 +482,9 @@ export class SignalingHandler {
     }
 
     const policies = await this.#config.roomsHandler.listBaseUrlPolicies();
+    const explicitPolicyUrls = new Set<string>();
     for (const policy of policies) {
+      explicitPolicyUrls.add(policy.base_url);
       allBaseUrls.add(policy.base_url);
     }
 
@@ -540,6 +564,8 @@ export class SignalingHandler {
       byBaseUrl.push({
         baseUrl,
         approvalLevel,
+        isDefaultPolicy:
+          baseUrl === '(direct)' || !explicitPolicyUrls.has(baseUrl),
         activeGames: active.activeGames,
         activePlayers: active.activePlayers,
         serverMessagesTotal: traffic?.serverMessagesTotal ?? 0,
@@ -1517,6 +1543,7 @@ export class SignalingHandler {
       : 'p2p_only';
     const relayAllowed =
       effectiveApproval === 'relayed' || effectiveApproval === 'persisted';
+    const persistenceAllowed = effectiveApproval === 'persisted';
     const initialLastSeq =
       !this.#rooms.has(room.id) && room.persistence_mode === 'persisted'
         ? await this.#loadRoomLastSeq(room.id)
@@ -1534,6 +1561,7 @@ export class SignalingHandler {
         roomId: room.id,
         baseUrl: room.base_url || '(direct)',
         persistenceMode: room.persistence_mode,
+        persistenceAllowed,
         relayAllowed,
         peers: new Map(),
         broadcasterClientId: null,
@@ -1548,6 +1576,7 @@ export class SignalingHandler {
       this.#rooms.set(room.id, roomState);
     } else {
       roomState.relayAllowed = relayAllowed;
+      roomState.persistenceAllowed = persistenceAllowed;
       if (roomState.activeClockStartMs === null) {
         roomState.activeClockStartMs = this.#clock.performance.now();
       }
@@ -1919,11 +1948,14 @@ export class SignalingHandler {
       );
       return;
     }
-    if (roomState.persistenceMode !== 'persisted') {
+    if (
+      roomState.persistenceMode !== 'persisted' ||
+      !roomState.persistenceAllowed
+    ) {
       this.#sendError(
         client.socket,
         403,
-        'Forbidden: Server event persistence is disabled for p2p_only rooms',
+        'Forbidden: Server event persistence is disabled for this room',
         msg.id,
         msg.roomId
       );
@@ -2082,11 +2114,14 @@ export class SignalingHandler {
       );
       return;
     }
-    if (roomState.persistenceMode !== 'persisted') {
+    if (
+      roomState.persistenceMode !== 'persisted' ||
+      !roomState.persistenceAllowed
+    ) {
       this.#sendError(
         client.socket,
         403,
-        'Forbidden: Server snapshot persistence is disabled for p2p_only rooms',
+        'Forbidden: Server snapshot persistence is disabled for this room',
         msg.id,
         msg.roomId
       );
