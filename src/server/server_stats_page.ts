@@ -389,6 +389,108 @@ export function renderServerStatsPage(): string {
         font-size: 0.84rem;
         color: var(--heading);
       }
+      .origin-link-btn {
+        background: transparent;
+        border: none;
+        padding: 0;
+        margin: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.84rem;
+        color: var(--blue);
+        cursor: pointer;
+        text-align: left;
+      }
+      .origin-link-btn:hover {
+        text-decoration: underline;
+      }
+      tr.origin-row-selected {
+        background: rgba(88, 166, 255, 0.08);
+      }
+      .rooms-drilldown[hidden] {
+        display: none;
+      }
+      .rooms-filter-label {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        font-size: 0.82rem;
+        color: var(--text);
+        cursor: pointer;
+        user-select: none;
+      }
+      .room-title {
+        font-weight: 600;
+        color: var(--heading);
+      }
+      .room-meta {
+        font-size: 0.76rem;
+        color: var(--muted);
+        margin-top: 0.15rem;
+        white-space: normal;
+        max-width: 300px;
+      }
+      .room-code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.75rem;
+        padding: 0.05rem 0.35rem;
+        border-radius: 4px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        margin-left: 0.35rem;
+      }
+      .peer-chip {
+        display: inline-block;
+        font-size: 0.74rem;
+        padding: 0.08rem 0.4rem;
+        margin: 0.1rem 0.2rem 0.1rem 0;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+      }
+      .peer-chip.is-bc {
+        border-color: var(--amber);
+        color: var(--amber);
+        font-weight: 600;
+      }
+      .peers-wrap {
+        white-space: normal;
+        max-width: 220px;
+        text-align: left;
+      }
+      .action-btn {
+        padding: 0.18rem 0.5rem;
+        border-radius: 5px;
+        border: 1px solid var(--border);
+        background: var(--bg);
+        color: var(--text);
+        font-size: 0.75rem;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+        margin-left: 0.3rem;
+      }
+      .action-btn:hover {
+        border-color: var(--blue);
+        color: var(--heading);
+      }
+      .action-btn.danger {
+        border-color: var(--red);
+        color: var(--red);
+        background: transparent;
+      }
+      .action-btn.danger:hover {
+        background: rgba(248, 81, 73, 0.15);
+      }
+      .action-btn:disabled {
+        opacity: 0.5;
+        cursor: wait;
+      }
+      .badge-closed {
+        color: var(--muted);
+        border-color: var(--muted);
+      }
       .nav-link {
         color: var(--blue);
         text-decoration: none;
@@ -487,7 +589,7 @@ export function renderServerStatsPage(): string {
         <div class="section-header">
           <div>
             <div class="label" style="margin: 0;">Per-Origin (base_url) Traffic, Storage &amp; Policy</div>
-            <div class="sub" style="margin: 0.2rem 0 0;">Click any column header to sort &middot; click a policy badge to change it</div>
+            <div class="sub" style="margin: 0.2rem 0 0;">Click a Base URL to inspect its rooms &middot; click any column header to sort &middot; click a policy badge to change it</div>
           </div>
           <div class="table-controls">
             <div class="col-picker" id="col-picker">
@@ -515,6 +617,35 @@ export function renderServerStatsPage(): string {
           </table>
         </div>
       </section>
+
+      <section class="card section-card rooms-drilldown" id="origin-rooms-section" hidden>
+        <div class="section-header">
+          <div>
+            <div class="label" style="margin: 0;" id="origin-rooms-title">Rooms</div>
+            <div class="sub" style="margin: 0.2rem 0 0;" id="origin-rooms-sub">Select an origin above to inspect rooms</div>
+          </div>
+          <div class="table-controls">
+            <label class="rooms-filter-label">
+              <input type="checkbox" id="rooms-include-closed" />
+              <span>Include closed</span>
+            </label>
+            <button type="button" class="col-picker-btn" id="rooms-refresh-btn">Refresh</button>
+            <button type="button" class="col-picker-btn" id="rooms-close-panel-btn">&times; Close</button>
+          </div>
+        </div>
+        <div id="rooms-error" class="policy-error" hidden></div>
+        <div class="table-wrap">
+          <table id="rooms-table">
+            <thead>
+              <tr id="rooms-thead-row"></tr>
+            </thead>
+            <tbody id="rooms-tbody">
+              <tr><td colspan="9" class="empty-row">No rooms loaded.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       <div id="policy-menu" class="policy-menu" role="menu" hidden></div>
     </main>
 
@@ -529,6 +660,13 @@ export function renderServerStatsPage(): string {
       let pendingPolicyOrigins = new Set();
       let pendingPurgeOrigins = new Set();
       let openPolicyOrigin = null;
+      let selectedOriginBaseUrl = null;
+      let selectedOriginRooms = [];
+      let roomsIncludeClosed = false;
+      let roomsSortState = { key: 'activePlayers', dir: 'desc' };
+      let pendingRoomActions = new Set();
+      let lastRoomsFetchAt = 0;
+      let roomsFetchInFlight = false;
 
       function formatBytes(bytes) {
         if (!Number.isFinite(bytes) || bytes < 1024) return Math.round(bytes || 0) + ' B';
@@ -566,7 +704,12 @@ export function renderServerStatsPage(): string {
           type: 'string',
           defaultVisible: true,
           value: (r) => r.baseUrl || '',
-          render: (r) => '<span class="origin-cell">' + escapeHtml(r.baseUrl) + '</span>',
+          render: (r) =>
+            '<button type="button" class="origin-link-btn" data-inspect-url="' +
+            escapeHtml(r.baseUrl) +
+            '" title="Click to inspect rooms for this origin">' +
+            escapeHtml(r.baseUrl) +
+            '</button>',
         },
         {
           id: 'approvalLevel',
@@ -977,8 +1120,14 @@ export function renderServerStatsPage(): string {
         const sorted = sortOriginRows(latestOriginRows);
         tbody.innerHTML = sorted
           .map((r) => {
+            const trCls =
+              selectedOriginBaseUrl && r.baseUrl === selectedOriginBaseUrl
+                ? ' class="origin-row-selected"'
+                : '';
             return (
-              '<tr>' +
+              '<tr' +
+              trCls +
+              '>' +
               cols
                 .map((col) => {
                   const cls = col.align === 'left' ? ' class="col-left"' : '';
@@ -989,6 +1138,16 @@ export function renderServerStatsPage(): string {
             );
           })
           .join('');
+
+        tbody.querySelectorAll('button[data-inspect-url]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const baseUrl = btn.getAttribute('data-inspect-url');
+            if (baseUrl) {
+              void openOriginRooms(baseUrl);
+            }
+          });
+        });
 
         tbody.querySelectorAll('button[data-policy-url]').forEach((btn) => {
           btn.addEventListener('click', (e) => {
@@ -1024,12 +1183,496 @@ export function renderServerStatsPage(): string {
         });
       }
 
+      function formatDurationShort(ms) {
+        const sec = Math.max(0, Math.floor((ms || 0) / 1000));
+        const h = Math.floor(sec / 3600);
+        const m = Math.floor((sec % 3600) / 60);
+        const s = sec % 60;
+        if (h > 0) return h + 'h ' + m + 'm';
+        if (m > 0) return m + 'm ' + s + 's';
+        return s + 's';
+      }
+
+      function formatTimestampShort(iso) {
+        if (!iso) return '—';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return '—';
+        const now = Date.now();
+        const diffSec = Math.round((now - d.getTime()) / 1000);
+        if (diffSec >= 0 && diffSec < 60) return diffSec + 's ago';
+        if (diffSec >= 60 && diffSec < 3600) return Math.floor(diffSec / 60) + 'm ago';
+        if (diffSec >= 3600 && diffSec < 86400) return Math.floor(diffSec / 3600) + 'h ago';
+        return d.toLocaleDateString() + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      }
+
+      const ROOM_COLUMNS = [
+        {
+          id: 'name',
+          label: 'Room',
+          align: 'left',
+          type: 'string',
+          value: (r) => r.name || '',
+          render: (r) => {
+            const codeBadge = r.code
+              ? '<span class="room-code">' + escapeHtml(r.code) + '</span>'
+              : '';
+            const closedBadge = r.closedAt
+              ? ' <span class="badge badge-closed">closed</span>'
+              : '';
+            const modeBadge =
+              ' <span class="badge badge-' +
+              escapeHtml(r.persistenceMode) +
+              '">' +
+              escapeHtml(r.persistenceMode) +
+              '</span>';
+            const descSnippet = r.description
+              ? ' · ' + escapeHtml(r.description.length > 60 ? r.description.slice(0, 60) + '…' : r.description)
+              : '';
+            return (
+              '<div class="room-title">#' +
+              r.id +
+              ' ' +
+              escapeHtml(r.name) +
+              codeBadge +
+              modeBadge +
+              closedBadge +
+              '</div>' +
+              '<div class="room-meta" title="' +
+              escapeHtml(r.description || r.url || '') +
+              '">' +
+              escapeHtml(r.visibility) +
+              ' · by ' +
+              escapeHtml(r.creatorAlias) +
+              ' · ep ' +
+              (r.epoch || 0) +
+              descSnippet +
+              '</div>'
+            );
+          },
+        },
+        {
+          id: 'activePlayers',
+          label: 'Players',
+          align: 'left',
+          type: 'number',
+          value: (r) => r.activePlayers || 0,
+          render: (r) => {
+            const count = (r.activePlayers || 0) + ' (' + (r.connectedPeers || 0) + ' WS)';
+            if (!Array.isArray(r.peers) || r.peers.length === 0) {
+              return '<span class="sub">' + count + '</span>';
+            }
+            const chips = r.peers
+              .map((p) => {
+                const cls = p.isBroadcaster ? 'peer-chip is-bc' : 'peer-chip';
+                const prefix = p.isBroadcaster ? '&#9733; ' : '';
+                return (
+                  '<span class="' +
+                  cls +
+                  '" title="' +
+                  escapeHtml(p.clientId + ' (user #' + p.userId + ')') +
+                  '">' +
+                  prefix +
+                  escapeHtml(p.alias || p.username) +
+                  '</span>'
+                );
+              })
+              .join('');
+            return '<div class="peers-wrap"><div>' + count + '</div><div>' + chips + '</div></div>';
+          },
+        },
+        {
+          id: 'playTimeMs',
+          label: 'Play Time',
+          align: 'right',
+          type: 'number',
+          value: (r) => r.playTimeMs || 0,
+          render: (r) => formatDurationShort(r.playTimeMs || 0),
+        },
+        {
+          id: 'relayBytesTotal',
+          label: 'Relay',
+          align: 'right',
+          type: 'number',
+          value: (r) => r.relayBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.relayBytesPerSec) + '/s (' + formatBytes(r.relayBytesTotal) + ')',
+        },
+        {
+          id: 'p2pBytesTotal',
+          label: 'P2P Data',
+          align: 'right',
+          type: 'number',
+          value: (r) => r.p2pBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.p2pBytesPerSec) + '/s (' + formatBytes(r.p2pBytesTotal) + ')',
+        },
+        {
+          id: 'mediaBytesTotal',
+          label: 'P2P Media',
+          align: 'right',
+          type: 'number',
+          value: (r) => r.mediaBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.mediaBytesPerSec) + '/s (' + formatBytes(r.mediaBytesTotal) + ')',
+        },
+        {
+          id: 'storedBytes',
+          label: 'Stored Data',
+          align: 'right',
+          type: 'number',
+          value: (r) => r.storedBytes || 0,
+          render: (r) => {
+            const text =
+              formatBytes(r.storedBytes || 0) +
+              ' (' +
+              (r.storedEvents || 0).toLocaleString() +
+              ' ev)';
+            const hasData = (r.storedBytes || 0) > 0 || (r.storedEvents || 0) > 0;
+            if (!hasData) return text;
+            const disabled = pendingRoomActions.has(r.id) ? ' disabled' : '';
+            return (
+              text +
+              '<button type="button" class="drop-data-btn" data-room-action="purge" data-room-id="' +
+              r.id +
+              '" title="Drop stored events for this room"' +
+              disabled +
+              '>Drop</button>'
+            );
+          },
+        },
+        {
+          id: 'updatedAt',
+          label: 'Updated',
+          align: 'right',
+          type: 'string',
+          value: (r) => r.updatedAt || '',
+          render: (r) =>
+            '<span title="' +
+            escapeHtml(r.updatedAt || '') +
+            '">' +
+            escapeHtml(formatTimestampShort(r.updatedAt)) +
+            '</span>',
+        },
+        {
+          id: 'actions',
+          label: 'Actions',
+          align: 'right',
+          type: 'none',
+          value: () => 0,
+          render: (r) => {
+            const disabled = pendingRoomActions.has(r.id) ? ' disabled' : '';
+            const closeBtn = !r.closedAt
+              ? '<button type="button" class="action-btn" data-room-action="close" data-room-id="' +
+                r.id +
+                '" title="Close room and disconnect active peers"' +
+                disabled +
+                '>Close</button>'
+              : '';
+            const deleteBtn =
+              '<button type="button" class="action-btn danger" data-room-action="delete" data-room-id="' +
+              r.id +
+              '" title="Permanently delete room and all its stored events"' +
+              disabled +
+              '>Delete</button>';
+            return closeBtn + deleteBtn;
+          },
+        },
+      ];
+
+      function showRoomsError(message) {
+        const el = document.getElementById('rooms-error');
+        if (!el) return;
+        if (!message) {
+          el.hidden = true;
+          el.textContent = '';
+          return;
+        }
+        el.textContent = message;
+        el.hidden = false;
+      }
+
+      function toggleRoomsSort(colId) {
+        const col = ROOM_COLUMNS.find((c) => c.id === colId);
+        if (!col || col.type === 'none') return;
+        if (roomsSortState.key === colId) {
+          roomsSortState.dir = roomsSortState.dir === 'asc' ? 'desc' : 'asc';
+        } else {
+          roomsSortState = { key: colId, dir: col.type === 'string' && colId === 'name' ? 'asc' : 'desc' };
+        }
+        renderOriginRooms();
+      }
+
+      function sortRoomRows(rows) {
+        const col = ROOM_COLUMNS.find((c) => c.id === roomsSortState.key) || ROOM_COLUMNS[1];
+        const mul = roomsSortState.dir === 'asc' ? 1 : -1;
+        return [...rows].sort((a, b) => {
+          const va = col.value(a);
+          const vb = col.value(b);
+          let cmp = 0;
+          if (col.type === 'string') {
+            cmp = String(va).localeCompare(String(vb));
+          } else {
+            cmp = Number(va) - Number(vb);
+          }
+          if (cmp !== 0) return cmp * mul;
+          return (b.id || 0) - (a.id || 0);
+        });
+      }
+
+      function renderOriginRooms() {
+        const section = document.getElementById('origin-rooms-section');
+        if (!section || !selectedOriginBaseUrl) return;
+        section.hidden = false;
+
+        const title = document.getElementById('origin-rooms-title');
+        const sub = document.getElementById('origin-rooms-sub');
+        const theadRow = document.getElementById('rooms-thead-row');
+        const tbody = document.getElementById('rooms-tbody');
+
+        const activeTotal = selectedOriginRooms.reduce((acc, r) => acc + (r.activePlayers || 0), 0);
+        const storedTotal = selectedOriginRooms.reduce((acc, r) => acc + (r.storedBytes || 0), 0);
+        title.textContent = 'Rooms — ' + selectedOriginBaseUrl;
+        sub.textContent =
+          selectedOriginRooms.length +
+          ' room' +
+          (selectedOriginRooms.length === 1 ? '' : 's') +
+          ' · ' +
+          activeTotal +
+          ' active player' +
+          (activeTotal === 1 ? '' : 's') +
+          ' · ' +
+          formatBytes(storedTotal) +
+          ' stored';
+
+        theadRow.innerHTML = ROOM_COLUMNS.map((col) => {
+          if (col.type === 'none') {
+            return '<th>' + escapeHtml(col.label) + '</th>';
+          }
+          const isActive = roomsSortState.key === col.id;
+          const ariaSort = isActive
+            ? roomsSortState.dir === 'asc'
+              ? 'ascending'
+              : 'descending'
+            : 'none';
+          const ind = isActive ? (roomsSortState.dir === 'asc' ? '&#9650;' : '&#9660;') : '';
+          const classes = [
+            'sortable',
+            col.align === 'left' ? 'col-left' : '',
+            isActive ? 'sort-active' : '',
+          ]
+            .filter(Boolean)
+            .join(' ');
+          return (
+            '<th class="' +
+            classes +
+            '" data-room-sort="' +
+            col.id +
+            '" aria-sort="' +
+            ariaSort +
+            '" tabindex="0">' +
+            escapeHtml(col.label) +
+            (ind ? '<span class="sort-ind">' + ind + '</span>' : '') +
+            '</th>'
+          );
+        }).join('');
+
+        theadRow.querySelectorAll('th[data-room-sort]').forEach((th) => {
+          const key = th.getAttribute('data-room-sort');
+          th.addEventListener('click', () => toggleRoomsSort(key));
+          th.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleRoomsSort(key);
+            }
+          });
+        });
+
+        if (selectedOriginRooms.length === 0) {
+          tbody.innerHTML =
+            '<tr><td colspan="' +
+            ROOM_COLUMNS.length +
+            '" class="empty-row">No ' +
+            (roomsIncludeClosed ? '' : 'open ') +
+            'rooms found for this origin.</td></tr>';
+          return;
+        }
+
+        const sorted = sortRoomRows(selectedOriginRooms);
+        tbody.innerHTML = sorted
+          .map((r) => {
+            return (
+              '<tr>' +
+              ROOM_COLUMNS.map((col) => {
+                const cls = col.align === 'left' ? ' class="col-left"' : '';
+                return '<td' + cls + '>' + col.render(r) + '</td>';
+              }).join('') +
+              '</tr>'
+            );
+          })
+          .join('');
+
+        tbody.querySelectorAll('button[data-room-action]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const action = btn.getAttribute('data-room-action');
+            const roomId = parseInt(btn.getAttribute('data-room-id') || '', 10);
+            if (!action || !Number.isInteger(roomId)) return;
+            const room = selectedOriginRooms.find((r) => r.id === roomId);
+            if (!room) return;
+            let promptMsg = '';
+            if (action === 'close') {
+              promptMsg =
+                'Close room #' +
+                room.id +
+                ' ("' +
+                room.name +
+                '") and disconnect its ' +
+                (room.connectedPeers || 0) +
+                ' connected peer(s)?';
+            } else if (action === 'purge') {
+              promptMsg =
+                'Permanently drop ' +
+                formatBytes(room.storedBytes || 0) +
+                ' (' +
+                (room.storedEvents || 0).toLocaleString() +
+                ' events) for room #' +
+                room.id +
+                ' ("' +
+                room.name +
+                '")?';
+            } else if (action === 'delete') {
+              promptMsg =
+                'Permanently DELETE room #' +
+                room.id +
+                ' ("' +
+                room.name +
+                '"), disconnect active peers, and remove all its stored data?';
+            }
+            if (promptMsg && window.confirm(promptMsg)) {
+              void performRoomAction(roomId, action);
+            }
+          });
+        });
+      }
+
+      async function openOriginRooms(baseUrl) {
+        const changed = selectedOriginBaseUrl !== baseUrl;
+        selectedOriginBaseUrl = baseUrl;
+        showRoomsError('');
+        renderOrigins(latestOriginRows);
+        await loadOriginRooms(true);
+        if (changed) {
+          const section = document.getElementById('origin-rooms-section');
+          if (section) {
+            section.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+          }
+        }
+      }
+
+      function closeOriginRooms() {
+        selectedOriginBaseUrl = null;
+        selectedOriginRooms = [];
+        const section = document.getElementById('origin-rooms-section');
+        if (section) {
+          section.hidden = true;
+        }
+        renderOrigins(latestOriginRows);
+      }
+
+      async function loadOriginRooms(force) {
+        if (!selectedOriginBaseUrl) return;
+        if (roomsFetchInFlight) return;
+        const now = Date.now();
+        if (!force && now - lastRoomsFetchAt < 4000) return;
+        roomsFetchInFlight = true;
+        const targetBaseUrl = selectedOriginBaseUrl;
+        try {
+          const url =
+            '/api/admin/rooms?baseUrl=' +
+            encodeURIComponent(targetBaseUrl) +
+            (roomsIncludeClosed ? '&includeClosed=true' : '');
+          const res = await fetch(url);
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.message || 'Failed to load rooms (' + res.status + ')');
+          }
+          const data = await res.json();
+          if (selectedOriginBaseUrl === targetBaseUrl) {
+            selectedOriginRooms = Array.isArray(data.rooms) ? data.rooms : [];
+            lastRoomsFetchAt = Date.now();
+            showRoomsError('');
+            renderOriginRooms();
+          }
+        } catch (err) {
+          if (selectedOriginBaseUrl === targetBaseUrl) {
+            showRoomsError(err instanceof Error ? err.message : 'Failed to load rooms');
+            renderOriginRooms();
+          }
+        } finally {
+          roomsFetchInFlight = false;
+        }
+      }
+
+      async function performRoomAction(roomId, action) {
+        showRoomsError('');
+        pendingRoomActions.add(roomId);
+        renderOriginRooms();
+        try {
+          let url = '/api/admin/rooms/' + roomId;
+          let method = 'DELETE';
+          if (action === 'close') {
+            url += '/close';
+            method = 'POST';
+          } else if (action === 'purge') {
+            url += '/purge-data';
+            method = 'POST';
+          }
+          const res = await fetch(url, { method });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.message || 'Room action failed (' + res.status + ')');
+          }
+          const body = await res.json();
+          pendingRoomActions.delete(roomId);
+          if (body && body.stats) {
+            renderStats(body.stats);
+          }
+          await loadOriginRooms(true);
+        } catch (err) {
+          pendingRoomActions.delete(roomId);
+          renderOriginRooms();
+          showRoomsError(err instanceof Error ? err.message : 'Room action failed');
+        }
+      }
+
+      function setupRoomsDrilldownEvents() {
+        const includeClosedEl = document.getElementById('rooms-include-closed');
+        const refreshBtn = document.getElementById('rooms-refresh-btn');
+        const closeBtn = document.getElementById('rooms-close-panel-btn');
+        if (includeClosedEl) {
+          includeClosedEl.addEventListener('change', () => {
+            roomsIncludeClosed = Boolean(includeClosedEl.checked);
+            void loadOriginRooms(true);
+          });
+        }
+        if (refreshBtn) {
+          refreshBtn.addEventListener('click', () => {
+            void loadOriginRooms(true);
+          });
+        }
+        if (closeBtn) {
+          closeBtn.addEventListener('click', () => {
+            closeOriginRooms();
+          });
+        }
+      }
+
       async function purgeOriginData(baseUrl) {
         showPolicyError('');
         pendingPurgeOrigins.add(baseUrl);
         renderOrigins(latestOriginRows);
         try {
-          const res = await fetch('/api/serverstats/purge-data', {
+          const res = await fetch('/api/admin/purge-data', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ baseUrl }),
@@ -1041,6 +1684,9 @@ export function renderServerStatsPage(): string {
           const updated = await res.json();
           pendingPurgeOrigins.delete(baseUrl);
           renderStats(updated);
+          if (selectedOriginBaseUrl === baseUrl) {
+            void loadOriginRooms(true);
+          }
         } catch (err) {
           pendingPurgeOrigins.delete(baseUrl);
           renderOrigins(latestOriginRows);
@@ -1074,7 +1720,7 @@ export function renderServerStatsPage(): string {
         pendingPolicyOrigins.add(baseUrl);
         renderOrigins(latestOriginRows);
         try {
-          const res = await fetch('/api/serverstats/policy', {
+          const res = await fetch('/api/admin/policy', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ baseUrl, approvalLevel }),
@@ -1251,6 +1897,9 @@ export function renderServerStatsPage(): string {
         }
         renderLiveCharts();
         renderOrigins(s.byBaseUrl || []);
+        if (selectedOriginBaseUrl && pendingRoomActions.size === 0) {
+          void loadOriginRooms(false);
+        }
       }
 
       function setStatus(kind, label) {
@@ -1303,7 +1952,7 @@ export function renderServerStatsPage(): string {
 
       async function loadInitial() {
         try {
-          const res = await fetch('/api/serverstats');
+          const res = await fetch('/api/admin/stats');
           if (res.ok) {
             renderStats(await res.json());
           } else {
@@ -1316,7 +1965,7 @@ export function renderServerStatsPage(): string {
 
       function connectStream() {
         const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const ws = new WebSocket(proto + '//' + location.host + '/ws?stream=serverstats');
+        const ws = new WebSocket(proto + '//' + location.host + '/ws?stream=adminstats');
         ws.addEventListener('open', () => setStatus('live', 'Live'));
         ws.addEventListener('message', (ev) => {
           try {
@@ -1340,6 +1989,7 @@ export function renderServerStatsPage(): string {
 
       window.addEventListener('resize', renderLiveCharts);
       setupColumnPickerEvents();
+      setupRoomsDrilldownEvents();
       renderOrigins([]);
       loadInitial();
       connectStream();

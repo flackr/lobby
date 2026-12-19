@@ -39,6 +39,7 @@ import {
 import {
   DEFAULT_ICE_SERVERS,
   PROTOCOL_VERSION,
+  WS_CLOSE_ROOM_CLOSED,
   type BroadcasterAssignedPayload,
   type BroadcasterTransferPayload,
   type BroadcasterUnresponsivePayload,
@@ -198,7 +199,8 @@ export type RoomReconnectReason =
   | 'broadcaster-mesh-lost'
   | 'broadcaster-voice-lost'
   | 'server-ws-lost'
-  | 'broadcaster-changed';
+  | 'broadcaster-changed'
+  | 'room-closed';
 
 export interface RoomConnectionEvent {
   status: RoomConnectionStatus;
@@ -1002,6 +1004,11 @@ export class LobbyRoom {
         resolveWaiter(null);
       }
       if (this.#left || this.#detached) {
+        return;
+      }
+      if (event.code === WS_CLOSE_ROOM_CLOSED) {
+        this.#setConnectionStatus('disconnected', 'room-closed', 0);
+        void this.leave();
         return;
       }
       void this.#recoverBroadcasterConnection('server-ws-lost');

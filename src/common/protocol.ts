@@ -17,6 +17,7 @@ export const DEFAULT_ICE_SERVERS: readonly RTCIceServer[] = [
 export const WS_CLOSE_UNSUPPORTED_VERSION = 4000;
 export const WS_CLOSE_UNAUTHORIZED = 4001;
 export const WS_CLOSE_FORBIDDEN = 4003;
+export const WS_CLOSE_ROOM_CLOSED = 4010;
 
 export interface WireMessage<T = unknown> {
   v: number;
@@ -244,6 +245,54 @@ export interface ServerStatsSnapshot extends Omit<LiveStatsSnapshot, 'history'> 
   storedBytesTotal: number;
   byBaseUrl: BaseUrlStatsEntry[];
   history?: ServerStatsPoint[];
+}
+
+export interface AdminRoomPeerEntry {
+  clientId: string;
+  userId: number;
+  username: string;
+  alias: string;
+  isBroadcaster: boolean;
+}
+
+export interface AdminRoomStatsEntry {
+  id: number;
+  code: string | null;
+  name: string;
+  description: string | null;
+  url: string | null;
+  baseUrl: string;
+  creatorUserId: number;
+  creatorAlias: string;
+  visibility: string;
+  persistenceMode: string;
+  epoch: number;
+  broadcasterClientId: string | null;
+  playTimeMs: number;
+  activePlayers: number;
+  connectedPeers: number;
+  peers: AdminRoomPeerEntry[];
+  storedEvents: number;
+  storedBytes: number;
+  serverMessagesTotal: number;
+  serverBytesTotal: number;
+  serverBytesPerSec: number;
+  relayMessagesTotal: number;
+  relayBytesTotal: number;
+  relayBytesPerSec: number;
+  p2pMessagesTotal: number;
+  p2pBytesTotal: number;
+  p2pBytesPerSec: number;
+  mediaBytesTotal: number;
+  mediaBytesPerSec: number;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface AdminOriginRoomsResponse {
+  baseUrl: string;
+  rooms: AdminRoomStatsEntry[];
 }
 
 export interface ErrorPayload {

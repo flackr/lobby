@@ -208,6 +208,63 @@ export class RoomsHandler {
     return updated.rows.length;
   }
 
+  async adminCloseRoom(roomId: number): Promise<boolean> {
+    const res = await this.#config.db.query<{ id: number }>(
+      `UPDATE rooms
+       SET closed_at = COALESCE(closed_at, now()),
+           broadcaster_client_id = NULL,
+           updated_at = now()
+       WHERE id = $1
+       RETURNING id;`,
+      [roomId]
+    );
+    if (res.rows.length === 0) {
+      return false;
+    }
+    await this.#config.db.query(
+      `UPDATE room_users
+       SET left_at = now()
+       WHERE room_id = $1 AND left_at IS NULL;`,
+      [roomId]
+    );
+    return true;
+  }
+
+  async adminPurgeRoomData(roomId: number): Promise<boolean> {
+    const res = await this.#config.db.query<{ id: number }>(
+      `SELECT id FROM rooms WHERE id = $1;`,
+      [roomId]
+    );
+    if (res.rows.length === 0) {
+      return false;
+    }
+    await this.#config.db.query(
+      `DELETE FROM room_events WHERE room_id = $1;`,
+      [roomId]
+    );
+    await this.#config.db.query(
+      `UPDATE rooms
+       SET stored_events = 0,
+           stored_bytes = 0,
+           updated_at = now()
+       WHERE id = $1;`,
+      [roomId]
+    );
+    return true;
+  }
+
+  async adminDeleteRoom(roomId: number): Promise<boolean> {
+    await this.#config.db.query(
+      `DELETE FROM room_events WHERE room_id = $1;`,
+      [roomId]
+    );
+    const deleted = await this.#config.db.query<{ id: number }>(
+      `DELETE FROM rooms WHERE id = $1 RETURNING id;`,
+      [roomId]
+    );
+    return deleted.rows.length > 0;
+  }
+
   async createRoom(
     session: Session,
     input: CreateRoomInput

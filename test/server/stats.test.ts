@@ -5,6 +5,7 @@ import {
   PROTOCOL_VERSION,
   WS_CLOSE_FORBIDDEN,
   WS_CLOSE_UNAUTHORIZED,
+  type AdminOriginRoomsResponse,
   type LiveStatsSnapshot,
   type PingPayload,
   type ServerStatsSnapshot,
@@ -585,7 +586,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     await db.close();
   }, 15_000);
 
-  test('restricts /serverstats, /api/serverstats, and /ws?stream=serverstats to first-party admin users and reports per-base_url & relay metrics', async () => {
+  test('restricts /admin/stats, /api/admin/stats, and /ws?stream=adminstats to first-party admin users and reports per-base_url & relay metrics', async () => {
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
       statsStreamIntervalMs: 0,
@@ -598,10 +599,10 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
 
     // 1. Unauthenticated access is rejected (401 HTTP, 4001 WS).
     const anon = world.createClient();
-    expect((await anon.fetch(`${address}/serverstats`)).status).toBe(401);
-    expect((await anon.fetch(`${address}/api/serverstats`)).status).toBe(401);
+    expect((await anon.fetch(`${address}/admin/stats`)).status).toBe(401);
+    expect((await anon.fetch(`${address}/api/admin/stats`)).status).toBe(401);
     const anonWsCode = await new Promise<number>((resolve) => {
-      const ws = new anon.WebSocket(`${wsAddress}/ws?stream=serverstats`);
+      const ws = new anon.WebSocket(`${wsAddress}/ws?stream=adminstats`);
       ws.addEventListener('close', (ev) => resolve(ev.code), { once: true });
     });
     expect(anonWsCode).toBe(WS_CLOSE_UNAUTHORIZED);
@@ -622,10 +623,10 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
       'bob'
     );
 
-    expect((await alice.uiClient.fetch(`${address}/serverstats`)).status).toBe(403);
-    expect((await alice.uiClient.fetch(`${address}/api/serverstats`)).status).toBe(403);
+    expect((await alice.uiClient.fetch(`${address}/admin/stats`)).status).toBe(403);
+    expect((await alice.uiClient.fetch(`${address}/api/admin/stats`)).status).toBe(403);
     const nonAdminWsCode = await new Promise<number>((resolve) => {
-      const ws = new alice.uiClient.WebSocket(`${wsAddress}/ws?stream=serverstats`);
+      const ws = new alice.uiClient.WebSocket(`${wsAddress}/ws?stream=adminstats`);
       ws.addEventListener('close', (ev) => resolve(ev.code), { once: true });
     });
     expect(nonAdminWsCode).toBe(WS_CLOSE_FORBIDDEN);
@@ -638,7 +639,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
 
     // A delegated third-party game Bearer token belonging to Alice MUST STILL BE FORBIDDEN!
     const delegatedResp = await alice.netClient.fetch(
-      `${address}/api/serverstats`,
+      `${address}/api/admin/stats`,
       {
         headers: { Authorization: `Bearer ${alice.sdk.session!.token}` },
       }
@@ -646,14 +647,14 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(delegatedResp.status).toBe(403);
     const delegatedWsCode = await new Promise<number>((resolve) => {
       const ws = new alice.netClient.WebSocket(
-        `${wsAddress}/ws?stream=serverstats&token=${encodeURIComponent(alice.sdk.session!.token)}`
+        `${wsAddress}/ws?stream=adminstats&token=${encodeURIComponent(alice.sdk.session!.token)}`
       );
       ws.addEventListener('close', (ev) => resolve(ev.code), { once: true });
     });
     expect(delegatedWsCode).toBe(WS_CLOSE_FORBIDDEN);
 
-    // 4. First-party admin session (Alice's Lobby cookie) gets full /serverstats access!
-    const htmlResp = await alice.uiClient.fetch(`${address}/serverstats`);
+    // 4. First-party admin session (Alice's Lobby cookie) gets full /admin/stats access!
+    const htmlResp = await alice.uiClient.fetch(`${address}/admin/stats`);
     expect(htmlResp.status).toBe(200);
     const html = await htmlResp.text();
     expect(html).toContain('Lobby Admin Server Stats');
@@ -661,13 +662,13 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(html).toContain('Stored Data');
     expect(html).toContain('col-picker-btn');
     expect(html).toContain('toggleSort');
-    expect(html).toContain('/api/serverstats/policy');
-    expect(html).toContain('/api/serverstats/purge-data');
-    expect(html).toContain('/ws?stream=serverstats');
+    expect(html).toContain('/api/admin/policy');
+    expect(html).toContain('/api/admin/purge-data');
+    expect(html).toContain('/ws?stream=adminstats');
 
     const streamUpdates: ServerStatsSnapshot[] = [];
     const adminWs = new alice.uiClient.WebSocket(
-      `${wsAddress}/ws?stream=serverstats`
+      `${wsAddress}/ws?stream=adminstats`
     );
     const firstUpdate = new Promise<ServerStatsSnapshot>((resolve) => {
       adminWs.addEventListener('message', (event) => {
@@ -701,7 +702,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     await aliceRoom.state.ordered.msg.set('via-server-relay');
     await clock.advanceUntilIdle();
 
-    const apiResp = await alice.uiClient.fetch(`${address}/api/serverstats`);
+    const apiResp = await alice.uiClient.fetch(`${address}/api/admin/stats`);
     expect(apiResp.status).toBe(200);
     const snapshot = (await apiResp.json()) as ServerStatsSnapshot;
     expect(snapshot.defaultApprovalLevel).toBe('relayed');
@@ -731,7 +732,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     await server.close();
   });
 
-  test('tracks per-room stored_events and stored_bytes across events.commit and snapshot compaction and sums by base_url on /api/serverstats', async () => {
+  test('tracks per-room stored_events and stored_bytes across events.commit and snapshot compaction and sums by base_url on /api/admin/stats', async () => {
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'persisted',
@@ -795,9 +796,9 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(beforeSnapRowB.rows[0].stored_events).toBe(1);
     expect(Number(beforeSnapRowB.rows[0].stored_bytes)).toBeGreaterThan(50);
 
-    // /api/serverstats sums stored rooms, events, and bytes across both rooms for persistedBaseUrl.
+    // /api/admin/stats sums stored rooms, events, and bytes across both rooms for persistedBaseUrl.
     const statsBeforeSnap = (await (
-      await alice.uiClient.fetch(`${address}/api/serverstats`)
+      await alice.uiClient.fetch(`${address}/api/admin/stats`)
     ).json()) as ServerStatsSnapshot;
     const originBefore = statsBeforeSnap.byBaseUrl.find(
       (r) => r.baseUrl === persistedBaseUrl
@@ -834,12 +835,12 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
       Number(beforeSnapRowA.rows[0].stored_bytes)
     );
 
-    // Even after Alice leaves both rooms, /api/serverstats still reports the stored totals for persistedBaseUrl.
+    // Even after Alice leaves both rooms, /api/admin/stats still reports the stored totals for persistedBaseUrl.
     await Promise.all([joinedA.leave(), joinedB.leave()]);
     await clock.advanceUntilIdle();
 
     const statsAfterLeave = (await (
-      await alice.uiClient.fetch(`${address}/api/serverstats`)
+      await alice.uiClient.fetch(`${address}/api/admin/stats`)
     ).json()) as ServerStatsSnapshot;
     const originAfter = statsAfterLeave.byBaseUrl.find(
       (r) => r.baseUrl === persistedBaseUrl
@@ -859,7 +860,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     await server.close();
   });
 
-  test('allows admin to update and reset per-origin policies via POST /api/serverstats/policy and rejects non-admins', async () => {
+  test('allows admin to update and reset per-origin policies via POST /api/admin/policy and rejects non-admins', async () => {
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'relayed',
@@ -888,7 +889,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     const anon = world.createClient();
     expect(
       (
-        await anon.fetch(`${address}/api/serverstats/policy`, {
+        await anon.fetch(`${address}/api/admin/policy`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -901,7 +902,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
 
     expect(
       (
-        await bob.uiClient.fetch(`${address}/api/serverstats/policy`, {
+        await bob.uiClient.fetch(`${address}/api/admin/policy`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -921,7 +922,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     // Delegated third-party game Bearer token belonging to admin Alice is still rejected!
     expect(
       (
-        await alice.netClient.fetch(`${address}/api/serverstats/policy`, {
+        await alice.netClient.fetch(`${address}/api/admin/policy`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${alice.sdk.session!.token}`,
@@ -945,7 +946,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     await clock.advanceUntilIdle();
 
     const initialStats = (await (
-      await alice.uiClient.fetch(`${address}/api/serverstats`)
+      await alice.uiClient.fetch(`${address}/api/admin/stats`)
     ).json()) as ServerStatsSnapshot;
     const initialRow = initialStats.byBaseUrl.find(
       (r) => r.baseUrl === targetBaseUrl
@@ -956,7 +957,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
 
     // 1. Admin switches origin to explicit 'p2p_only'.
     const setResp = await alice.uiClient.fetch(
-      `${address}/api/serverstats/policy`,
+      `${address}/api/admin/policy`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -979,7 +980,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
 
     // 2. Admin switches origin to explicit 'persisted' and persists room events.
     const persistedResp = await alice.uiClient.fetch(
-      `${address}/api/serverstats/policy`,
+      `${address}/api/admin/policy`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1044,7 +1045,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     // 3. Admin resets origin back to 'default' (inherits 'relayed', no longer 'persisted'):
     //    policy downgrade is reversible and MUST preserve existing stored data!
     const resetResp = await alice.uiClient.fetch(
-      `${address}/api/serverstats/policy`,
+      `${address}/api/admin/policy`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1081,7 +1082,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     //    and when called by first-party admin drops stored data for targetBaseUrl only!
     expect(
       (
-        await anon.fetch(`${address}/api/serverstats/purge-data`, {
+        await anon.fetch(`${address}/api/admin/purge-data`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ baseUrl: targetBaseUrl }),
@@ -1090,7 +1091,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     ).toBe(401);
     expect(
       (
-        await bob.uiClient.fetch(`${address}/api/serverstats/purge-data`, {
+        await bob.uiClient.fetch(`${address}/api/admin/purge-data`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ baseUrl: targetBaseUrl }),
@@ -1099,7 +1100,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     ).toBe(403);
     expect(
       (
-        await alice.netClient.fetch(`${address}/api/serverstats/purge-data`, {
+        await alice.netClient.fetch(`${address}/api/admin/purge-data`, {
           method: 'POST',
           headers: {
             Authorization: `Bearer ${alice.sdk.session!.token}`,
@@ -1111,7 +1112,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     ).toBe(403);
 
     const purgeResp = await alice.uiClient.fetch(
-      `${address}/api/serverstats/purge-data`,
+      `${address}/api/admin/purge-data`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1154,7 +1155,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     // Invalid inputs return 400.
     expect(
       (
-        await alice.uiClient.fetch(`${address}/api/serverstats/policy`, {
+        await alice.uiClient.fetch(`${address}/api/admin/policy`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1166,7 +1167,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     ).toBe(400);
     expect(
       (
-        await alice.uiClient.fetch(`${address}/api/serverstats/policy`, {
+        await alice.uiClient.fetch(`${address}/api/admin/policy`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1178,6 +1179,333 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     ).toBe(400);
 
     await aliceRoom.leave();
+    await server.close();
+  });
+
+  test('admin can inspect rooms per origin and close, purge data, or delete rooms', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      statsStreamIntervalMs: 0,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+
+    const gameUrl = 'https://wormy-admin.example';
+    const otherGameUrl = 'https://other-admin.example';
+    await server.rooms.setBaseUrlPolicy(gameUrl, 'persisted', 'test');
+    await server.rooms.setBaseUrlPolicy(otherGameUrl, 'persisted', 'test');
+
+    const admin = await createAuthedSdk(
+      world,
+      address,
+      gameUrl,
+      'roomadmin-alice',
+      'alice',
+      { latency: 10, autoStatsReporting: false }
+    );
+    const player = await createAuthedSdk(
+      world,
+      address,
+      gameUrl,
+      'roomadmin-bob',
+      'bob',
+      { latency: 15, autoStatsReporting: false }
+    );
+    const otherPlayer = await createAuthedSdk(
+      world,
+      address,
+      otherGameUrl,
+      'roomadmin-cathy',
+      'cathy',
+      { latency: 10, autoStatsReporting: false }
+    );
+    const anon = world.createClient();
+
+    await lobbyDb.query(
+      `UPDATE users SET access_level = 'admin' WHERE username = $1;`,
+      ['roomadmin-alice']
+    );
+
+    // Verify /admin/stats HTML includes the per-origin room drill-down UI.
+    const pageResp = await admin.uiClient.fetch(`${address}/admin/stats`);
+    expect(pageResp.status).toBe(200);
+    const html = await pageResp.text();
+    expect(html).toContain('origin-rooms-section');
+    expect(html).toContain('rooms-include-closed');
+    expect(html).toContain('data-inspect-url');
+
+    // Create two persisted rooms on gameUrl and one on otherGameUrl.
+    const roomAInfo = await admin.sdk.createRoom({
+      name: 'Wormy Room A',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+    const roomBInfo = await admin.sdk.createRoom({
+      name: 'Wormy Room B',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+    const otherRoomInfo = await otherPlayer.sdk.createRoom({
+      name: 'Other Game Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const adminRoomA = await admin.sdk.joinRoom({ roomId: roomAInfo.id });
+    const playerRoomA = await player.sdk.joinRoom({ roomId: roomAInfo.id });
+    await Promise.all([
+      adminRoomA.waitForMesh([playerRoomA.clientId]),
+      playerRoomA.waitForMesh([adminRoomA.clientId]),
+    ]);
+
+    const adminRoomB = await admin.sdk.joinRoom({ roomId: roomBInfo.id });
+    const otherRoom = await otherPlayer.sdk.joinRoom({
+      roomId: otherRoomInfo.id,
+    });
+
+    // Commit persisted events in room A, room B, and otherRoom, and send P2P data in room A.
+    const stateA = adminRoomA.defineState({ score: 0 });
+    await stateA.ordered.score.set(42);
+    const stateB = adminRoomB.defineState({ score: 0 });
+    await stateB.ordered.score.set(99);
+    const otherState = otherRoom.defineState({ score: 0 });
+    await otherState.ordered.score.set(7);
+
+    playerRoomA.mesh.broadcast('transient', {
+      type: 'cursor',
+      payload: 'p'.repeat(400),
+    });
+    await clock.advanceBy(1_500);
+    await Promise.all([
+      adminRoomA.state.flush(),
+      adminRoomB.state.flush(),
+      otherRoom.state.flush(),
+    ]);
+    await playerRoomA.reportStatsNow();
+    await clock.advanceUntilIdle();
+    await adminRoomA.reportStatsNow();
+    await clock.advanceBy(100);
+
+    // 1. Auth enforcement: anon (401), non-admin (403), delegated admin token (403).
+    const encodedUrl = encodeURIComponent(gameUrl);
+    expect(
+      (await anon.fetch(`${address}/api/admin/rooms?baseUrl=${encodedUrl}`))
+        .status
+    ).toBe(401);
+    expect(
+      (
+        await player.uiClient.fetch(
+          `${address}/api/admin/rooms?baseUrl=${encodedUrl}`
+        )
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await admin.netClient.fetch(
+          `${address}/api/admin/rooms?baseUrl=${encodedUrl}`,
+          { headers: { Authorization: `Bearer ${admin.sdk.session!.token}` } }
+        )
+      ).status
+    ).toBe(403);
+
+    for (const [method, path] of [
+      ['POST', `/api/admin/rooms/${roomAInfo.id}/purge-data`],
+      ['POST', `/api/admin/rooms/${roomAInfo.id}/close`],
+      ['DELETE', `/api/admin/rooms/${roomAInfo.id}`],
+    ] as const) {
+      expect((await anon.fetch(`${address}${path}`, { method })).status).toBe(
+        401
+      );
+      expect(
+        (await player.uiClient.fetch(`${address}${path}`, { method })).status
+      ).toBe(403);
+      expect(
+        (
+          await admin.netClient.fetch(`${address}${path}`, {
+            method,
+            headers: { Authorization: `Bearer ${admin.sdk.session!.token}` },
+          })
+        ).status
+      ).toBe(403);
+    }
+
+    // Missing baseUrl returns 400.
+    expect(
+      (await admin.uiClient.fetch(`${address}/api/admin/rooms`)).status
+    ).toBe(400);
+
+    // 2. Inspect rooms for gameUrl: returns only room A and room B with live peers & traffic.
+    const listResp = await admin.uiClient.fetch(
+      `${address}/api/admin/rooms?baseUrl=${encodedUrl}`
+    );
+    expect(listResp.status).toBe(200);
+    const listData = (await listResp.json()) as AdminOriginRoomsResponse;
+    expect(listData.baseUrl).toBe(gameUrl);
+    expect(listData.rooms.map((r) => r.id).sort((a, b) => a - b)).toEqual(
+      [roomAInfo.id, roomBInfo.id].sort((a, b) => a - b)
+    );
+
+    const entryA = listData.rooms.find((r) => r.id === roomAInfo.id)!;
+    expect(entryA.name).toBe('Wormy Room A');
+    expect(entryA.creatorAlias).toBe('alice');
+    expect(entryA.activePlayers).toBe(2);
+    expect(entryA.connectedPeers).toBe(2);
+    expect(entryA.peers).toHaveLength(2);
+    expect(entryA.peers.some((p) => p.isBroadcaster)).toBe(true);
+    expect(entryA.peers.map((p) => p.alias).sort()).toEqual(['alice', 'bob']);
+    expect(entryA.playTimeMs).toBeGreaterThanOrEqual(1_500);
+    expect(entryA.storedEvents).toBeGreaterThanOrEqual(1);
+    expect(entryA.storedBytes).toBeGreaterThan(0);
+    expect(entryA.serverBytesTotal).toBeGreaterThan(0);
+    expect(entryA.p2pBytesTotal).toBeGreaterThan(0);
+    expect(entryA.closedAt).toBeNull();
+
+    const entryB = listData.rooms.find((r) => r.id === roomBInfo.id)!;
+    expect(entryB.activePlayers).toBe(1);
+    expect(entryB.storedEvents).toBeGreaterThanOrEqual(1);
+    expect(entryB.storedBytes).toBeGreaterThan(0);
+
+    // 3. Purge stored data for room A only; room B and otherRoom remain untouched.
+    const purgeResp = await admin.uiClient.fetch(
+      `${address}/api/admin/rooms/${roomAInfo.id}/purge-data`,
+      { method: 'POST' }
+    );
+    expect(purgeResp.status).toBe(200);
+    const purgePayload = (await purgeResp.json()) as {
+      ok: boolean;
+      roomId: number;
+      stats: ServerStatsSnapshot;
+    };
+    expect(purgePayload.ok).toBe(true);
+    expect(purgePayload.roomId).toBe(roomAInfo.id);
+
+    const afterPurgeList = (await (
+      await admin.uiClient.fetch(
+        `${address}/api/admin/rooms?baseUrl=${encodedUrl}`
+      )
+    ).json()) as AdminOriginRoomsResponse;
+    const purgedEntryA = afterPurgeList.rooms.find(
+      (r) => r.id === roomAInfo.id
+    )!;
+    const intactEntryB = afterPurgeList.rooms.find(
+      (r) => r.id === roomBInfo.id
+    )!;
+    expect(purgedEntryA.storedEvents).toBe(0);
+    expect(purgedEntryA.storedBytes).toBe(0);
+    expect(intactEntryB.storedEvents).toBeGreaterThanOrEqual(1);
+    expect(intactEntryB.storedBytes).toBeGreaterThan(0);
+
+    // 4. Close room A: evicts connected peers, marks closedAt, hides by default, shows with includeClosed=true.
+    let playerDisconnectReason: string | undefined;
+    playerRoomA.onConnectionChange((evt) => {
+      if (evt.status === 'disconnected') {
+        playerDisconnectReason = evt.reason;
+      }
+    });
+
+    const closeResp = await admin.uiClient.fetch(
+      `${address}/api/admin/rooms/${roomAInfo.id}/close`,
+      { method: 'POST' }
+    );
+    expect(closeResp.status).toBe(200);
+    await clock.advanceBy(100);
+    expect(playerDisconnectReason).toBe('room-closed');
+
+    const openOnlyList = (await (
+      await admin.uiClient.fetch(
+        `${address}/api/admin/rooms?baseUrl=${encodedUrl}`
+      )
+    ).json()) as AdminOriginRoomsResponse;
+    expect(openOnlyList.rooms.map((r) => r.id)).toEqual([roomBInfo.id]);
+
+    const withClosedList = (await (
+      await admin.uiClient.fetch(
+        `${address}/api/admin/rooms?baseUrl=${encodedUrl}&includeClosed=true`
+      )
+    ).json()) as AdminOriginRoomsResponse;
+    const closedEntryA = withClosedList.rooms.find(
+      (r) => r.id === roomAInfo.id
+    )!;
+    expect(closedEntryA).toBeDefined();
+    expect(closedEntryA.closedAt).not.toBeNull();
+    expect(closedEntryA.activePlayers).toBe(0);
+    expect(closedEntryA.connectedPeers).toBe(0);
+
+    // Joining the closed room should now fail.
+    await expect(
+      player.sdk.joinRoom({ roomId: roomAInfo.id })
+    ).rejects.toThrow();
+
+    // 5. Permanently delete room B (while active): evicts peer, deletes room & events, updates aggregate stats.
+    let adminBDisconnectReason: string | undefined;
+    adminRoomB.onConnectionChange((evt) => {
+      if (evt.status === 'disconnected') {
+        adminBDisconnectReason = evt.reason;
+      }
+    });
+
+    const deleteResp = await admin.uiClient.fetch(
+      `${address}/api/admin/rooms/${roomBInfo.id}`,
+      { method: 'DELETE' }
+    );
+    expect(deleteResp.status).toBe(200);
+    const deletePayload = (await deleteResp.json()) as {
+      ok: boolean;
+      roomId: number;
+      stats: ServerStatsSnapshot;
+    };
+    expect(deletePayload.ok).toBe(true);
+    expect(deletePayload.roomId).toBe(roomBInfo.id);
+    await clock.advanceBy(100);
+    expect(adminBDisconnectReason).toBe('room-closed');
+
+    // Room B and its room_events are gone from DB; aggregate storedBytes for gameUrl is now 0.
+    const gameRowAfterDelete = deletePayload.stats.byBaseUrl.find(
+      (r) => r.baseUrl === gameUrl
+    );
+    expect(gameRowAfterDelete?.storedEvents ?? 0).toBe(0);
+    expect(gameRowAfterDelete?.storedBytes ?? 0).toBe(0);
+    expect(
+      (
+        await lobbyDb.query<{ id: number }>(
+          `SELECT id FROM rooms WHERE id = $1;`,
+          [roomBInfo.id]
+        )
+      ).rows.length
+    ).toBe(0);
+    expect(
+      (
+        await lobbyDb.query<{ id: string }>(
+          `SELECT id FROM room_events WHERE room_id = $1;`,
+          [roomBInfo.id]
+        )
+      ).rows.length
+    ).toBe(0);
+
+    // Deleting again returns 404.
+    expect(
+      (
+        await admin.uiClient.fetch(
+          `${address}/api/admin/rooms/${roomBInfo.id}`,
+          { method: 'DELETE' }
+        )
+      ).status
+    ).toBe(404);
+
+    // Other origin's room and data are completely unaffected.
+    const otherList = (await (
+      await admin.uiClient.fetch(
+        `${address}/api/admin/rooms?baseUrl=${encodeURIComponent(otherGameUrl)}`
+      )
+    ).json()) as AdminOriginRoomsResponse;
+    expect(otherList.rooms.map((r) => r.id)).toEqual([otherRoomInfo.id]);
+    expect(otherList.rooms[0].storedEvents).toBeGreaterThanOrEqual(1);
+
+    await adminRoomA.leave();
+    await playerRoomA.leave();
+    await adminRoomB.leave();
+    await otherRoom.leave();
     await server.close();
   });
 });

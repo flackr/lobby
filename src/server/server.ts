@@ -405,6 +405,46 @@ export class Server {
     }
   };
 
+  async #requireAdminSession(
+    req: http.IncomingMessage,
+    res: ServerResponseInterface | http.ServerResponse,
+    headers: { [key: string]: number | string },
+    isHtml: boolean = false
+  ): Promise<boolean> {
+    const token = this.#extractAuthToken(req);
+    const session = await this.#authHandler.getSession(requestIp(req), token);
+    if (!session) {
+      if (isHtml) {
+        res.writeHead(401, {
+          ...headers,
+          'Content-Type': 'text/html; charset=utf-8',
+        });
+        res.end(renderAdminAuthErrorPage(401));
+      } else {
+        res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Unauthorized' }));
+      }
+      return false;
+    }
+    const isAdmin = await this.#authHandler.isAdminSession(session);
+    if (!isAdmin) {
+      if (isHtml) {
+        res.writeHead(403, {
+          ...headers,
+          'Content-Type': 'text/html; charset=utf-8',
+        });
+        res.end(renderAdminAuthErrorPage(403));
+      } else {
+        res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({ message: 'Forbidden: Admin access required' })
+        );
+      }
+      return false;
+    }
+    return true;
+  }
+
   #handleRequest = async (
     req: http.IncomingMessage,
     res: ServerResponseInterface | http.ServerResponse,
@@ -451,42 +491,13 @@ export class Server {
       return;
     }
     if (
-      (reqPath === '/serverstats' || reqPath === '/api/serverstats') &&
+      (reqPath === '/admin/stats' ||
+        reqPath === '/admin/stats/' ||
+        reqPath === '/api/admin/stats') &&
       req.method === 'GET'
     ) {
-      const token = this.#extractAuthToken(req);
-      const session = await this.#authHandler.getSession(
-        requestIp(req),
-        token
-      );
-      const isApi = reqPath === '/api/serverstats';
-      if (!session) {
-        if (isApi) {
-          res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ message: 'Unauthorized' }));
-        } else {
-          res.writeHead(401, {
-            ...headers,
-            'Content-Type': 'text/html; charset=utf-8',
-          });
-          res.end(renderAdminAuthErrorPage(401));
-        }
-        return;
-      }
-      const isAdmin = await this.#authHandler.isAdminSession(session);
-      if (!isAdmin) {
-        if (isApi) {
-          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
-          res.end(
-            JSON.stringify({ message: 'Forbidden: Admin access required' })
-          );
-        } else {
-          res.writeHead(403, {
-            ...headers,
-            'Content-Type': 'text/html; charset=utf-8',
-          });
-          res.end(renderAdminAuthErrorPage(403));
-        }
+      const isApi = reqPath === '/api/admin/stats';
+      if (!(await this.#requireAdminSession(req, res, headers, !isApi))) {
         return;
       }
       if (isApi) {
@@ -507,23 +518,8 @@ export class Server {
       }
       return;
     }
-    if (reqPath === '/api/serverstats/policy' && req.method === 'POST') {
-      const token = this.#extractAuthToken(req);
-      const session = await this.#authHandler.getSession(
-        requestIp(req),
-        token
-      );
-      if (!session) {
-        res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ message: 'Unauthorized' }));
-        return;
-      }
-      const isAdmin = await this.#authHandler.isAdminSession(session);
-      if (!isAdmin) {
-        res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({ message: 'Forbidden: Admin access required' })
-        );
+    if (reqPath === '/api/admin/policy' && req.method === 'POST') {
+      if (!(await this.#requireAdminSession(req, res, headers))) {
         return;
       }
       let body: Record<string, string>;
@@ -576,23 +572,8 @@ export class Server {
       res.end(JSON.stringify(snapshot));
       return;
     }
-    if (reqPath === '/api/serverstats/purge-data' && req.method === 'POST') {
-      const token = this.#extractAuthToken(req);
-      const session = await this.#authHandler.getSession(
-        requestIp(req),
-        token
-      );
-      if (!session) {
-        res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ message: 'Unauthorized' }));
-        return;
-      }
-      const isAdmin = await this.#authHandler.isAdminSession(session);
-      if (!isAdmin) {
-        res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
-        res.end(
-          JSON.stringify({ message: 'Forbidden: Admin access required' })
-        );
+    if (reqPath === '/api/admin/purge-data' && req.method === 'POST') {
+      if (!(await this.#requireAdminSession(req, res, headers))) {
         return;
       }
       let body: Record<string, string>;
@@ -623,6 +604,72 @@ export class Server {
       res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
       res.end(JSON.stringify(snapshot));
       return;
+    }
+    if (reqPath === '/api/admin/rooms' && req.method === 'GET') {
+      if (!(await this.#requireAdminSession(req, res, headers))) {
+        return;
+      }
+      const parsedUrl = new URL(req.url || '/', 'http://localhost');
+      const rawBaseUrl = (parsedUrl.searchParams.get('baseUrl') || '').trim();
+      if (!rawBaseUrl) {
+        res.writeHead(400, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message: 'Missing baseUrl parameter' }));
+        return;
+      }
+      const baseUrl =
+        rawBaseUrl === '(direct)'
+          ? '(direct)'
+          : (normalizeUrlBase(rawBaseUrl) ?? rawBaseUrl);
+      const includeClosed =
+        parsedUrl.searchParams.get('includeClosed') === 'true' ||
+        parsedUrl.searchParams.get('includeClosed') === '1';
+      const result = await this.#signalingHandler.getRoomsForBaseUrl(baseUrl, {
+        includeClosed,
+      });
+      res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+      return;
+    }
+    const adminRoomMatch = reqPath.match(
+      /^\/api\/admin\/rooms\/(\d+)(?:\/(close|purge-data))?$/
+    );
+    if (adminRoomMatch) {
+      const roomId = parseInt(adminRoomMatch[1], 10);
+      const action = adminRoomMatch[2];
+      const isDelete = !action && req.method === 'DELETE';
+      const isClose = action === 'close' && req.method === 'POST';
+      const isPurge = action === 'purge-data' && req.method === 'POST';
+      if (isDelete || isClose || isPurge) {
+        if (!(await this.#requireAdminSession(req, res, headers))) {
+          return;
+        }
+        let found = false;
+        if (isDelete) {
+          this.#signalingHandler.evictRoom(roomId, 'Room deleted by admin', {
+            clearTraffic: true,
+          });
+          found = await this.#roomsHandler.adminDeleteRoom(roomId);
+        } else if (isClose) {
+          this.#signalingHandler.evictRoom(roomId, 'Room closed by admin');
+          found = await this.#roomsHandler.adminCloseRoom(roomId);
+        } else if (isPurge) {
+          found = await this.#roomsHandler.adminPurgeRoomData(roomId);
+        }
+        if (!found) {
+          res.writeHead(404, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: 'Room not found' }));
+          return;
+        }
+        const snapshot = await this.#signalingHandler.getServerStats({
+          includeHistory: true,
+        });
+        res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, roomId, stats: snapshot }));
+        return;
+      }
     }
     if (req.url == '/api/register' && req.method == 'POST') {
       const form = formidable({});

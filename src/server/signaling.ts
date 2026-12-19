@@ -6,6 +6,9 @@ import {
   type WebSocketInterface,
 } from '../common/interfaces.ts';
 import type {
+  AdminOriginRoomsResponse,
+  AdminRoomPeerEntry,
+  AdminRoomStatsEntry,
   BaseUrlStatsEntry,
   BroadcasterAssignedPayload,
   BroadcasterTransferPayload,
@@ -39,6 +42,7 @@ import type {
 import {
   PROTOCOL_VERSION,
   WS_CLOSE_FORBIDDEN,
+  WS_CLOSE_ROOM_CLOSED,
   WS_CLOSE_UNAUTHORIZED,
   WS_CLOSE_UNSUPPORTED_VERSION,
 } from '../common/protocol.ts';
@@ -241,6 +245,7 @@ export class SignalingHandler {
   #mediaBytesTotal: number = 0;
   #mediaTrafficWindow: TrafficSample[] = [];
   #baseUrlStats: Map<string, BaseUrlTrafficState> = new Map();
+  #roomTrafficStats: Map<number, BaseUrlTrafficState> = new Map();
   #liveHistoryBucketMs: number = 30_000;
   #liveHistoryMaxPoints: number = 60;
   #liveHistory: ServerStatsPoint[] = [];
@@ -468,6 +473,207 @@ export class SignalingHandler {
     if (this.#serverStatsSubscribers.size > 0) {
       await this.#broadcastServerStatsUpdate();
     }
+  }
+
+  /**
+   * Returns admin-only room-level details (live peers, broadcaster, traffic,
+   * play time, and persisted storage) for all rooms belonging to `baseUrl`.
+   */
+  async getRoomsForBaseUrl(
+    baseUrl: string,
+    options?: { includeClosed?: boolean }
+  ): Promise<AdminOriginRoomsResponse> {
+    const includeClosed = Boolean(options?.includeClosed);
+    const normalizedBaseUrl = baseUrl.trim() || '(direct)';
+    const whereClosed = includeClosed ? '' : 'AND r.closed_at IS NULL';
+    const res = await this.#config.db.query<{
+      id: number;
+      code: string | null;
+      name: string;
+      description: string | null;
+      url: string | null;
+      base_url: string | null;
+      creator_user_id: number;
+      creator_alias: string | null;
+      creator_username: string | null;
+      visibility: string;
+      persistence_mode: string;
+      broadcaster_epoch: number;
+      broadcaster_client_id: string | null;
+      play_time_ms: string | number | null;
+      stored_events: string | number | null;
+      stored_bytes: string | number | null;
+      created_at: Date | string;
+      updated_at: Date | string;
+      closed_at: Date | string | null;
+    }>(
+      `SELECT r.id, r.code, r.name, r.description, r.url, r.base_url,
+              r.creator_user_id, u.alias AS creator_alias, u.username AS creator_username,
+              r.visibility, r.persistence_mode, r.broadcaster_epoch, r.broadcaster_client_id,
+              r.play_time_ms, r.stored_events, r.stored_bytes,
+              r.created_at, r.updated_at, r.closed_at
+       FROM rooms r
+       LEFT JOIN users u ON u.id = r.creator_user_id
+       WHERE COALESCE(NULLIF(r.base_url, ''), '(direct)') = $1
+         ${whereClosed}
+       ORDER BY r.updated_at DESC, r.id DESC
+       LIMIT 500;`,
+      [normalizedBaseUrl]
+    );
+
+    const now = this.#clock.performance.now();
+    const windowSec = Math.max(0.001, this.#statsRateWindowMs / 1000);
+
+    const sumWindowBytes = (samples: TrafficSample[]): number => {
+      this.#pruneWindow(samples, now);
+      let bytes = 0;
+      for (const s of samples) {
+        bytes += s.bytes;
+      }
+      return bytes;
+    };
+
+    const rooms: AdminRoomStatsEntry[] = res.rows.map((row) => {
+      const runtime = this.#rooms.get(row.id);
+      const traffic = this.#roomTrafficStats.get(row.id);
+      const peers: AdminRoomPeerEntry[] = runtime
+        ? Array.from(runtime.peers.values()).map((p) => ({
+            clientId: p.clientId,
+            userId: p.userId,
+            username: p.username,
+            alias: p.alias,
+            isBroadcaster: runtime.broadcasterClientId === p.clientId,
+          }))
+        : [];
+      const activePlayers = runtime
+        ? Math.max(runtime.peers.size, runtime.reportedPeerCount)
+        : 0;
+      const playTimeMs = runtime
+        ? this.#getRoomPlayTime(runtime)
+        : Number(row.play_time_ms ?? 0);
+
+      return {
+        id: row.id,
+        code: row.code,
+        name: row.name,
+        description: row.description,
+        url: row.url,
+        baseUrl: row.base_url || '(direct)',
+        creatorUserId: row.creator_user_id,
+        creatorAlias:
+          row.creator_alias || row.creator_username || `user-${row.creator_user_id}`,
+        visibility: row.visibility,
+        persistenceMode: row.persistence_mode,
+        epoch: runtime ? runtime.epoch : row.broadcaster_epoch,
+        broadcasterClientId: runtime
+          ? runtime.broadcasterClientId
+          : row.broadcaster_client_id,
+        playTimeMs,
+        activePlayers,
+        connectedPeers: peers.length,
+        peers,
+        storedEvents: Number(row.stored_events ?? 0),
+        storedBytes: Number(row.stored_bytes ?? 0),
+        serverMessagesTotal: traffic?.serverMessagesTotal ?? 0,
+        serverBytesTotal: traffic?.serverBytesTotal ?? 0,
+        serverBytesPerSec: traffic
+          ? sumWindowBytes(traffic.serverTrafficWindow) / windowSec
+          : 0,
+        relayMessagesTotal: traffic?.relayMessagesTotal ?? 0,
+        relayBytesTotal: traffic?.relayBytesTotal ?? 0,
+        relayBytesPerSec: traffic
+          ? sumWindowBytes(traffic.relayTrafficWindow) / windowSec
+          : 0,
+        p2pMessagesTotal: traffic?.p2pMessagesTotal ?? 0,
+        p2pBytesTotal: traffic?.p2pBytesTotal ?? 0,
+        p2pBytesPerSec: traffic
+          ? sumWindowBytes(traffic.p2pTrafficWindow) / windowSec
+          : 0,
+        mediaBytesTotal: traffic?.mediaBytesTotal ?? 0,
+        mediaBytesPerSec: traffic
+          ? sumWindowBytes(traffic.mediaTrafficWindow) / windowSec
+          : 0,
+        createdAt:
+          row.created_at instanceof Date
+            ? row.created_at.toISOString()
+            : String(row.created_at),
+        updatedAt:
+          row.updated_at instanceof Date
+            ? row.updated_at.toISOString()
+            : String(row.updated_at),
+        closedAt:
+          row.closed_at === null
+            ? null
+            : row.closed_at instanceof Date
+              ? row.closed_at.toISOString()
+              : String(row.closed_at),
+      };
+    });
+
+    return {
+      baseUrl: normalizedBaseUrl,
+      rooms,
+    };
+  }
+
+  /**
+   * Evicts all currently connected peers from a room (e.g. when an admin
+   * closes or deletes the room) and clears its in-memory runtime state.
+   */
+  evictRoom(
+    roomId: number,
+    reason: string = 'Room closed by admin',
+    options?: { clearTraffic?: boolean }
+  ): void {
+    const roomState = this.#rooms.get(roomId);
+    if (roomState) {
+      if (roomState.broadcasterGraceTimerId !== null) {
+        this.#clock.clearTimeout(roomState.broadcasterGraceTimerId);
+        roomState.broadcasterGraceTimerId = null;
+      }
+      this.#rooms.delete(roomId);
+      for (const peer of Array.from(roomState.peers.values())) {
+        peer.rooms.delete(roomId);
+        if (peer.socket.readyState === 0 || peer.socket.readyState === 1) {
+          try {
+            peer.socket.close(WS_CLOSE_ROOM_CLOSED, reason);
+          } catch {
+            // Ignore socket close errors.
+          }
+        }
+      }
+      roomState.peers.clear();
+    }
+    this.#lastKnownPlayTimeMs.delete(roomId);
+    if (options?.clearTraffic) {
+      this.#roomTrafficStats.delete(roomId);
+    }
+    this.#broadcastStatsUpdate();
+  }
+
+  #getOrCreateRoomTrafficStats(
+    roomId: number,
+    baseUrl?: string | null
+  ): BaseUrlTrafficState {
+    let entry = this.#roomTrafficStats.get(roomId);
+    if (!entry) {
+      entry = {
+        baseUrl: baseUrl || '(direct)',
+        serverMessagesTotal: 0,
+        serverBytesTotal: 0,
+        serverTrafficWindow: [],
+        relayMessagesTotal: 0,
+        relayBytesTotal: 0,
+        relayTrafficWindow: [],
+        p2pMessagesTotal: 0,
+        p2pBytesTotal: 0,
+        p2pTrafficWindow: [],
+        mediaBytesTotal: 0,
+        mediaTrafficWindow: [],
+      };
+      this.#roomTrafficStats.set(roomId, entry);
+    }
+    return entry;
   }
 
   #getOrCreateBaseUrlStats(baseUrl: string): BaseUrlTrafficState {
@@ -829,7 +1035,11 @@ export class SignalingHandler {
     }
   }
 
-  #recordServerTraffic(bytes: number, baseUrl?: string | null): void {
+  #recordServerTraffic(
+    bytes: number,
+    baseUrl?: string | null,
+    roomId?: number
+  ): void {
     const now = this.#clock.performance.now();
     this.#serverMessagesTotal += 1;
     this.#serverBytesTotal += bytes;
@@ -845,10 +1055,21 @@ export class SignalingHandler {
       entry.serverTrafficWindow.push({ timeMs: now, messages: 1, bytes });
       this.#pruneWindow(entry.serverTrafficWindow, now);
     }
+    if (roomId !== undefined) {
+      const roomEntry = this.#getOrCreateRoomTrafficStats(roomId, baseUrl);
+      roomEntry.serverMessagesTotal += 1;
+      roomEntry.serverBytesTotal += bytes;
+      roomEntry.serverTrafficWindow.push({ timeMs: now, messages: 1, bytes });
+      this.#pruneWindow(roomEntry.serverTrafficWindow, now);
+    }
     this.#recordCurrentRatesBucket(now);
   }
 
-  #recordRelayTraffic(bytes: number, baseUrl?: string | null): void {
+  #recordRelayTraffic(
+    bytes: number,
+    baseUrl?: string | null,
+    roomId?: number
+  ): void {
     const now = this.#clock.performance.now();
     this.#relayMessagesTotal += 1;
     this.#relayBytesTotal += bytes;
@@ -864,6 +1085,13 @@ export class SignalingHandler {
       entry.relayTrafficWindow.push({ timeMs: now, messages: 1, bytes });
       this.#pruneWindow(entry.relayTrafficWindow, now);
     }
+    if (roomId !== undefined) {
+      const roomEntry = this.#getOrCreateRoomTrafficStats(roomId, baseUrl);
+      roomEntry.relayMessagesTotal += 1;
+      roomEntry.relayBytesTotal += bytes;
+      roomEntry.relayTrafficWindow.push({ timeMs: now, messages: 1, bytes });
+      this.#pruneWindow(roomEntry.relayTrafficWindow, now);
+    }
     this.#recordCurrentRatesBucket(now);
   }
 
@@ -871,7 +1099,8 @@ export class SignalingHandler {
     messages: number,
     bytes: number,
     mediaBytes: number = 0,
-    baseUrl?: string | null
+    baseUrl?: string | null,
+    roomId?: number
   ): void {
     if (messages <= 0 && bytes <= 0 && mediaBytes <= 0) {
       return;
@@ -902,6 +1131,24 @@ export class SignalingHandler {
           bytes: mediaBytes,
         });
         this.#pruneWindow(entry.mediaTrafficWindow, now);
+      }
+    }
+    if (roomId !== undefined) {
+      const roomEntry = this.#getOrCreateRoomTrafficStats(roomId, baseUrl);
+      if (messages > 0 || bytes > 0) {
+        roomEntry.p2pMessagesTotal += messages;
+        roomEntry.p2pBytesTotal += bytes;
+        roomEntry.p2pTrafficWindow.push({ timeMs: now, messages, bytes });
+        this.#pruneWindow(roomEntry.p2pTrafficWindow, now);
+      }
+      if (mediaBytes > 0) {
+        roomEntry.mediaBytesTotal += mediaBytes;
+        roomEntry.mediaTrafficWindow.push({
+          timeMs: now,
+          messages: 0,
+          bytes: mediaBytes,
+        });
+        this.#pruneWindow(roomEntry.mediaTrafficWindow, now);
       }
     }
     this.#pruneWindow(this.#serverTrafficWindow, now);
@@ -1080,7 +1327,11 @@ export class SignalingHandler {
       (message.roomId !== undefined
         ? this.#rooms.get(message.roomId)?.baseUrl
         : undefined);
-    this.#recordServerTraffic(Buffer.byteLength(raw, 'utf8'), resolvedBaseUrl);
+    this.#recordServerTraffic(
+      Buffer.byteLength(raw, 'utf8'),
+      resolvedBaseUrl,
+      message.roomId
+    );
     socket.send(raw);
   }
 
@@ -1135,8 +1386,8 @@ export class SignalingHandler {
     }
 
     if (
-      parsedUrl.pathname === '/ws/serverstats' ||
-      parsedUrl.searchParams.get('stream') === 'serverstats'
+      parsedUrl.pathname === '/ws/admin/stats' ||
+      parsedUrl.searchParams.get('stream') === 'adminstats'
     ) {
       await this.#handleServerStatsSubscriber(socket, req, parsedUrl);
       return;
@@ -1332,7 +1583,7 @@ export class SignalingHandler {
       (msg.roomId !== undefined
         ? this.#rooms.get(msg.roomId)?.baseUrl
         : undefined) ?? client.session.url;
-    this.#recordServerTraffic(byteLength, msgBaseUrl);
+    this.#recordServerTraffic(byteLength, msgBaseUrl, msg.roomId);
 
     if (msg.v !== PROTOCOL_VERSION) {
       this.#sendError(
@@ -1560,7 +1811,8 @@ export class SignalingHandler {
       p2pMessages,
       p2pBytes,
       mediaBytes,
-      roomState.baseUrl
+      roomState.baseUrl,
+      roomState.roomId
     );
     this.#broadcastStatsUpdate();
   }
@@ -2084,7 +2336,11 @@ export class SignalingHandler {
       },
     };
     const outboundBytes = Buffer.byteLength(JSON.stringify(outgoing), 'utf8');
-    this.#recordRelayTraffic(inboundBytes + outboundBytes, roomState.baseUrl);
+    this.#recordRelayTraffic(
+      inboundBytes + outboundBytes,
+      roomState.baseUrl,
+      roomState.roomId
+    );
     this.#send<RelayPayload>(target.socket, outgoing, roomState.baseUrl);
     this.#broadcastStatsUpdate();
   }
