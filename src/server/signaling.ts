@@ -7,6 +7,7 @@ import {
 } from '../common/interfaces.ts';
 import type {
   BroadcasterAssignedPayload,
+  BroadcasterTransferPayload,
   CommittedEventItem,
   ErrorPayload,
   EventsCommittedPayload,
@@ -58,6 +59,8 @@ export interface SignalingHandlerConfig {
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
   wsHeartbeatIntervalMs?: number;
+  /** Minimum cooldown (ms) between non-manual broadcaster transfers (default 60000). */
+  broadcasterSwitchCooldownMs?: number;
 }
 
 interface TrafficSample {
@@ -96,6 +99,8 @@ interface RoomRuntimeState {
   reportedPeerCount: number;
   accumulatedPlayTimeMs: number;
   activeClockStartMs: number | null;
+  lastBroadcasterChangeAtMs: number;
+  rankedPeers: string[];
 }
 
 function requestIpFromUpgrade(req: http.IncomingMessage): string {
@@ -156,6 +161,7 @@ export class SignalingHandler {
   #statsStreamIntervalMs: number;
   #statsRateWindowMs: number;
   #wsHeartbeatIntervalMs: number;
+  #broadcasterSwitchCooldownMs: number;
   #clients: Map<string, ConnectedClient> = new Map();
   #rooms: Map<number, RoomRuntimeState> = new Map();
   #lastKnownPlayTimeMs: Map<number, number> = new Map();
@@ -182,6 +188,8 @@ export class SignalingHandler {
     this.#statsStreamIntervalMs = config.statsStreamIntervalMs ?? 5_000;
     this.#statsRateWindowMs = config.statsRateWindowMs ?? 50_000;
     this.#wsHeartbeatIntervalMs = config.wsHeartbeatIntervalMs ?? 0;
+    this.#broadcasterSwitchCooldownMs =
+      config.broadcasterSwitchCooldownMs ?? 60_000;
   }
 
   attach(wss: WebSocketServerInterface): void {
@@ -824,6 +832,11 @@ export class SignalingHandler {
         return;
       }
 
+      case 'broadcaster.transfer': {
+        await this.#handleBroadcasterTransfer(client, msg);
+        return;
+      }
+
       case 'events.commit': {
         await this.#handleEventsCommit(client, msg);
         return;
@@ -900,6 +913,11 @@ export class SignalingHandler {
         Math.floor(payload.activePeers),
         10_000
       );
+    }
+    if (Array.isArray(payload.rankedPeers)) {
+      roomState.rankedPeers = payload.rankedPeers
+        .filter((id): id is string => typeof id === 'string' && id.length > 0)
+        .slice(0, 16);
     }
     this.#recordP2pTraffic(p2pMessages, p2pBytes, mediaBytes);
     this.#broadcastStatsUpdate();
@@ -1089,6 +1107,8 @@ export class SignalingHandler {
         reportedPeerCount: 0,
         accumulatedPlayTimeMs: initialPlayTimeMs,
         activeClockStartMs: this.#clock.performance.now(),
+        lastBroadcasterChangeAtMs: this.#clock.performance.now(),
+        rankedPeers: [],
       };
       this.#rooms.set(room.id, roomState);
     } else if (roomState.activeClockStartMs === null) {
@@ -1108,6 +1128,7 @@ export class SignalingHandler {
     if (!roomState.broadcasterClientId) {
       roomState.epoch += 1;
       roomState.broadcasterClientId = client.clientId;
+      roomState.lastBroadcasterChangeAtMs = this.#clock.performance.now();
       promotedBroadcaster = true;
     }
     const assignedEpoch = roomState.epoch;
@@ -1269,10 +1290,99 @@ export class SignalingHandler {
     }
     roomState.epoch += 1;
     roomState.broadcasterClientId = client.clientId;
+    roomState.lastBroadcasterChangeAtMs = this.#clock.performance.now();
     await this.#config.db.query(
       `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
       [roomState.epoch, roomState.roomId]
     );
+    this.#broadcastBroadcasterAssigned(roomState);
+  }
+
+  async #handleBroadcasterTransfer(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): Promise<void> {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    const payload = (msg.payload || {}) as Partial<BroadcasterTransferPayload>;
+    if (
+      roomState.broadcasterClientId !== client.clientId ||
+      payload.epoch !== roomState.epoch
+    ) {
+      this.#sendError(
+        client.socket,
+        409,
+        'Stale broadcaster epoch or caller is not the active broadcaster',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    const targetClientId =
+      typeof payload.targetClientId === 'string' ? payload.targetClientId : '';
+    if (
+      !targetClientId ||
+      targetClientId === client.clientId ||
+      !roomState.peers.has(targetClientId)
+    ) {
+      this.#sendError(
+        client.socket,
+        404,
+        'Target peer is not connected to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    const now = this.#clock.performance.now();
+    if (
+      payload.reason !== 'manual' &&
+      this.#broadcasterSwitchCooldownMs > 0 &&
+      now - roomState.lastBroadcasterChangeAtMs <
+        this.#broadcasterSwitchCooldownMs
+    ) {
+      this.#sendError(
+        client.socket,
+        429,
+        'Broadcaster transfer cooldown active',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+
+    roomState.epoch += 1;
+    roomState.broadcasterClientId = targetClientId;
+    roomState.lastBroadcasterChangeAtMs = now;
+    await this.#config.db.query(
+      `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
+      [roomState.epoch, roomState.roomId]
+    );
+    if (msg.id) {
+      this.#send<BroadcasterAssignedPayload>(client.socket, {
+        v: PROTOCOL_VERSION,
+        type: 'broadcaster.transferred',
+        id: msg.id,
+        roomId: roomState.roomId,
+        payload: {
+          broadcasterClientId: roomState.broadcasterClientId,
+          epoch: roomState.epoch,
+        },
+      });
+    }
     this.#broadcastBroadcasterAssigned(roomState);
   }
 
@@ -1612,12 +1722,23 @@ export class SignalingHandler {
     }
 
     if (roomState.broadcasterClientId === client.clientId) {
-      const nextPeer = roomState.peers.values().next().value as
-        | ConnectedClient
-        | undefined;
+      let nextPeer: ConnectedClient | undefined;
+      for (const candidateId of roomState.rankedPeers) {
+        const candidate = roomState.peers.get(candidateId);
+        if (candidate) {
+          nextPeer = candidate;
+          break;
+        }
+      }
+      if (!nextPeer) {
+        nextPeer = roomState.peers.values().next().value as
+          | ConnectedClient
+          | undefined;
+      }
       if (nextPeer) {
         roomState.epoch += 1;
         roomState.broadcasterClientId = nextPeer.clientId;
+        roomState.lastBroadcasterChangeAtMs = this.#clock.performance.now();
         await this.#config.db.query(
           `UPDATE rooms SET broadcaster_epoch = $1, updated_at = now() WHERE id = $2;`,
           [roomState.epoch, roomId]

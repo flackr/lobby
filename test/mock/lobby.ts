@@ -28,6 +28,7 @@ export type LobbyServerOptions = {
   iceServers?: RTCIceServer[];
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
+  broadcasterSwitchCooldownMs?: number;
 };
 
 const createLobbyServer = (
@@ -57,6 +58,7 @@ const createLobbyServer = (
       iceServers: options.iceServers,
       statsStreamIntervalMs: options.statsStreamIntervalMs ?? 0,
       statsRateWindowMs: options.statsRateWindowMs,
+      broadcasterSwitchCooldownMs: options.broadcasterSwitchCooldownMs,
       /* Small limits to speed up limit testing */
       limits: {
         authCodeMinutes: 5,

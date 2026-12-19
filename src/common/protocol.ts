@@ -102,6 +102,12 @@ export interface BroadcasterAssignedPayload {
   epoch: number;
 }
 
+export interface BroadcasterTransferPayload {
+  targetClientId: string;
+  epoch: number;
+  reason?: 'better-connectivity' | 'manual';
+}
+
 export interface CommittedEventItem {
   seq: number;
   senderId: number;
@@ -143,6 +149,8 @@ export interface StatsReportPayload {
   p2pBytes: number;
   mediaBytes?: number;
   activePeers?: number;
+  /** Optional connectivity-ranked backup peer IDs (best first) for instant failover. */
+  rankedPeers?: string[];
 }
 
 export interface LiveStatsPoint {

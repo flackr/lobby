@@ -1,4 +1,17 @@
 import {
+  DEFAULT_BROADCASTER_MIN_ABSOLUTE_RTT_IMPROVEMENT_MS,
+  DEFAULT_BROADCASTER_MIN_RELATIVE_RTT_IMPROVEMENT,
+  evaluateBroadcasterElection,
+  rankRelayPeers,
+  selectBestRelayPeer,
+  type BroadcasterCandidateScore,
+  type BroadcasterElectionOptions,
+  type BroadcasterEvaluationResult,
+  type PeerConnectivityGraph,
+  type RelayCandidateScore,
+  type RelaySelectionOptions,
+} from '../common/connectivity.ts';
+import {
   bytesToBase64Url,
   importPrivateKey,
 } from '../common/crypto.ts';
@@ -27,6 +40,7 @@ import {
   DEFAULT_ICE_SERVERS,
   PROTOCOL_VERSION,
   type BroadcasterAssignedPayload,
+  type BroadcasterTransferPayload,
   type CommittedEventItem,
   type ErrorPayload,
   type EventsCommittedPayload,
@@ -113,6 +127,9 @@ export {
   compareHlc,
   PeerMesh,
   computePartialMeshNeighbors,
+  evaluateBroadcasterElection,
+  rankRelayPeers,
+  selectBestRelayPeer,
   VoiceChat,
   computeSpatialMix,
   enableOpusDtx,
@@ -161,6 +178,12 @@ export type {
   VideoEventMap,
   LogLevel,
   LoggerInterface,
+  PeerConnectivityGraph,
+  RelayCandidateScore,
+  RelaySelectionOptions,
+  BroadcasterCandidateScore,
+  BroadcasterElectionOptions,
+  BroadcasterEvaluationResult,
 };
 
 export type RoomConnectionStatus =
@@ -193,6 +216,8 @@ interface PeerPingWire {
   __lobbyPing: 'time';
   t: number;
   d?: Record<string, number>;
+  /** Optional list of peer clientIds currently connected via server relay (omitted when all direct). */
+  r?: string[];
 }
 
 const DEFAULT_MAX_PEER_PING_BYTES = 900;
@@ -258,6 +283,14 @@ export interface LobbyClientConfig {
   wsKeepaliveIntervalMs?: number;
   peerPingIntervalMs?: number;
   maxPeerPingBytes?: number;
+  mediaConnectTimeoutMs?: number;
+  mediaRetryBaseDelayMs?: number;
+  mediaMaxDirectRetries?: number;
+  autoBroadcasterElection?: boolean;
+  broadcasterSwitchCooldownMs?: number;
+  broadcasterSwitchConfirmations?: number;
+  broadcasterMinRttImprovementRatio?: number;
+  broadcasterMinRttImprovementMs?: number;
   logLevel?: LogLevel;
   logger?: LoggerInterface;
   partialMeshThreshold?: number;
@@ -386,8 +419,18 @@ export class LobbyRoom {
   #peerPingSliceOffset: number = 0;
   #localRawDeltas: Map<string, number> = new Map();
   #remoteRawDeltas: Map<string, Map<string, number>> = new Map();
+  #remoteRelayedPeers: Map<string, Set<string>> = new Map();
   #peerPings: Map<string, number> = new Map();
   #peerPingListeners: Set<(event: PeerPingUpdateEvent) => void> = new Set();
+  #autoBroadcasterElection: boolean;
+  #broadcasterSwitchCooldownMs: number;
+  #broadcasterSwitchConfirmations: number;
+  #broadcasterMinRttImprovementRatio: number;
+  #broadcasterMinRttImprovementMs: number;
+  #lastBroadcasterChangeAtMs: number;
+  #broadcasterCandidateStreak: { clientId: string; count: number } | null =
+    null;
+  #broadcasterTransferInFlight: boolean = false;
   #reconnectTimerId: number | null = null;
   #cancelReconnectDelay: (() => void) | null = null;
   #pendingRecoveryReason: RoomReconnectReason | null = null;
@@ -461,6 +504,14 @@ export class LobbyRoom {
     wsKeepaliveIntervalMs: number;
     peerPingIntervalMs: number;
     maxPeerPingBytes: number;
+    mediaConnectTimeoutMs?: number;
+    mediaRetryBaseDelayMs?: number;
+    mediaMaxDirectRetries?: number;
+    autoBroadcasterElection: boolean;
+    broadcasterSwitchCooldownMs: number;
+    broadcasterSwitchConfirmations: number;
+    broadcasterMinRttImprovementRatio: number;
+    broadcasterMinRttImprovementMs: number;
     logger?: LoggerInterface;
     partialMeshThreshold?: number;
     partialMeshDegree?: number;
@@ -509,6 +560,15 @@ export class LobbyRoom {
     this.#wsKeepaliveIntervalMs = params.wsKeepaliveIntervalMs;
     this.#peerPingIntervalMs = params.peerPingIntervalMs;
     this.#maxPeerPingBytes = params.maxPeerPingBytes;
+    this.#autoBroadcasterElection = params.autoBroadcasterElection;
+    this.#broadcasterSwitchCooldownMs = params.broadcasterSwitchCooldownMs;
+    this.#broadcasterSwitchConfirmations =
+      params.broadcasterSwitchConfirmations;
+    this.#broadcasterMinRttImprovementRatio =
+      params.broadcasterMinRttImprovementRatio;
+    this.#broadcasterMinRttImprovementMs =
+      params.broadcasterMinRttImprovementMs;
+    this.#lastBroadcasterChangeAtMs = this.#clock.performance.now();
     this.#logger = params.logger ?? NOOP_LOGGER;
     this.#statsReportIntervalMs = params.statsReportIntervalMs;
     this.#autoStatsReporting = params.autoStatsReporting;
@@ -559,6 +619,25 @@ export class LobbyRoom {
       logger: this.#logger.child ? this.#logger.child('mesh') : this.#logger,
     });
 
+    const selectRelayPeer = (
+      originClientId: string,
+      targetClientId: string,
+      eligibleRelayIds: readonly string[],
+      excludeIds: ReadonlySet<string>
+    ): string | null => {
+      const eligibleSet = new Set(eligibleRelayIds);
+      return selectBestRelayPeer(
+        originClientId,
+        targetClientId,
+        this.#buildConnectivityGraph(),
+        {
+          broadcasterClientId: this.#broadcasterClientId,
+          isEligibleRelay: (id) => eligibleSet.has(id),
+          excludeIds,
+        }
+      );
+    };
+
     this.#voice = new VoiceChat({
       localClientId: this.#clientId,
       mesh: this.#mesh,
@@ -567,16 +646,25 @@ export class LobbyRoom {
       rtcConfiguration: this.#rtcConfiguration,
       getUserMedia: params.getUserMedia,
       createAudioContext: params.createAudioContext,
+      connectTimeoutMs: params.mediaConnectTimeoutMs,
+      retryBaseDelayMs: params.mediaRetryBaseDelayMs,
+      maxDirectRetries: params.mediaMaxDirectRetries,
+      selectRelayPeer,
       logger: this.#logger.child ? this.#logger.child('voice') : this.#logger,
     });
 
     this.#video = new VideoChat({
       localClientId: this.#clientId,
       mesh: this.#mesh,
+      clock: this.#clock,
       RTCPeerConnection: params.RTCPeerConnection,
       rtcConfiguration: this.#rtcConfiguration,
       getUserMedia: params.getUserMedia,
       getDisplayMedia: params.getDisplayMedia,
+      connectTimeoutMs: params.mediaConnectTimeoutMs,
+      retryBaseDelayMs: params.mediaRetryBaseDelayMs,
+      maxDirectRetries: params.mediaMaxDirectRetries,
+      selectRelayPeer,
       logger: this.#logger.child ? this.#logger.child('video') : this.#logger,
     });
 
@@ -1061,6 +1149,179 @@ export class LobbyRoom {
     }
     const beacon = this.#buildPeerPingBeacon();
     this.#mesh.broadcast('transient', beacon);
+    if (this.isBroadcaster && this.#autoBroadcasterElection) {
+      this.#maybeEvaluateBroadcasterHandoff();
+    }
+  }
+
+  /**
+   * Returns the current connectivity-ranked broadcaster candidate scores across
+   * all peers in the room (higher direct reachability first, then lower avg RTT).
+   */
+  getConnectivityScores(): BroadcasterCandidateScore[] {
+    return evaluateBroadcasterElection(
+      this.#buildConnectivityGraph(),
+      this.#broadcasterClientId,
+      {
+        minRelativeRttImprovement: this.#broadcasterMinRttImprovementRatio,
+        minAbsoluteRttImprovementMs: this.#broadcasterMinRttImprovementMs,
+      }
+    ).scores;
+  }
+
+  /**
+   * Evaluates whether another peer in the room has substantially better
+   * connectivity than the current broadcaster (applying anti-flap hysteresis).
+   * When `apply` is `true` and this client is the active broadcaster, advances
+   * the confirmation streak and initiates a broadcaster transfer once confirmed
+   * and past the cooldown window.
+   */
+  evaluateBroadcasterElection(
+    apply: boolean = false
+  ): BroadcasterEvaluationResult {
+    const result = evaluateBroadcasterElection(
+      this.#buildConnectivityGraph(),
+      this.#broadcasterClientId,
+      {
+        minRelativeRttImprovement: this.#broadcasterMinRttImprovementRatio,
+        minAbsoluteRttImprovementMs: this.#broadcasterMinRttImprovementMs,
+      }
+    );
+    if (apply && this.isBroadcaster && !this.#left) {
+      this.#applyBroadcasterEvaluation(result);
+    }
+    return result;
+  }
+
+  /**
+   * Transfers the broadcaster role from this client to another connected peer
+   * via the Lobby signaling server.
+   */
+  async transferBroadcaster(
+    targetClientId: string,
+    reason: 'better-connectivity' | 'manual' = 'manual'
+  ): Promise<void> {
+    if (this.#left || !this.isBroadcaster) {
+      throw new Error('Only the active broadcaster can transfer leadership');
+    }
+    if (!targetClientId || targetClientId === this.#clientId) {
+      throw new Error('Invalid broadcaster transfer target');
+    }
+    await this.#sendWsRequest<BroadcasterTransferPayload>({
+      v: PROTOCOL_VERSION,
+      type: 'broadcaster.transfer',
+      roomId: this.#room.id,
+      payload: {
+        targetClientId,
+        epoch: this.#epoch,
+        reason,
+      },
+    });
+  }
+
+  #buildConnectivityGraph(): PeerConnectivityGraph {
+    const peerIds = new Set<string>([this.#clientId]);
+    for (const entry of this.#mesh.getAllPeerEntries()) {
+      peerIds.add(entry.clientId);
+    }
+    const isEdgeRelayed = (a: string, b: string): boolean => {
+      if (a === this.#clientId && this.#mesh.isPeerRelayed(b)) return true;
+      if (b === this.#clientId && this.#mesh.isPeerRelayed(a)) return true;
+      if (this.#remoteRelayedPeers.get(a)?.has(b)) return true;
+      if (this.#remoteRelayedPeers.get(b)?.has(a)) return true;
+      return false;
+    };
+    return {
+      peerIds: Array.from(peerIds),
+      getPairPing: (a, b) => this.getPairPing(a, b),
+      hasDirectLink: (a, b) => {
+        if (a === b) return true;
+        if (isEdgeRelayed(a, b)) return false;
+        if (a === this.#clientId) {
+          return this.#mesh.isPeerReady(b) && !this.#mesh.isPeerRelayed(b);
+        }
+        if (b === this.#clientId) {
+          return this.#mesh.isPeerReady(a) && !this.#mesh.isPeerRelayed(a);
+        }
+        return this.getPairPing(a, b) !== null;
+      },
+    };
+  }
+
+  #maybeEvaluateBroadcasterHandoff(): void {
+    if (
+      this.#left ||
+      !this.isBroadcaster ||
+      this.#reconnecting ||
+      this.#broadcasterTransferInFlight ||
+      !this.#ws ||
+      this.#ws.readyState !== 1
+    ) {
+      return;
+    }
+    const result = evaluateBroadcasterElection(
+      this.#buildConnectivityGraph(),
+      this.#broadcasterClientId,
+      {
+        minRelativeRttImprovement: this.#broadcasterMinRttImprovementRatio,
+        minAbsoluteRttImprovementMs: this.#broadcasterMinRttImprovementMs,
+      }
+    );
+    this.#applyBroadcasterEvaluation(result);
+  }
+
+  #applyBroadcasterEvaluation(result: BroadcasterEvaluationResult): void {
+    const candidateId = result.recommendedBroadcasterId;
+    if (!candidateId || candidateId === this.#clientId) {
+      this.#broadcasterCandidateStreak = null;
+      return;
+    }
+
+    const now = this.#clock.performance.now();
+    if (
+      this.#broadcasterSwitchCooldownMs > 0 &&
+      now - this.#lastBroadcasterChangeAtMs < this.#broadcasterSwitchCooldownMs
+    ) {
+      return;
+    }
+
+    if (
+      this.#broadcasterCandidateStreak &&
+      this.#broadcasterCandidateStreak.clientId === candidateId
+    ) {
+      this.#broadcasterCandidateStreak.count += 1;
+    } else {
+      this.#broadcasterCandidateStreak = { clientId: candidateId, count: 1 };
+    }
+
+    if (
+      this.#broadcasterCandidateStreak.count <
+      this.#broadcasterSwitchConfirmations
+    ) {
+      return;
+    }
+
+    this.#broadcasterCandidateStreak = null;
+    this.#broadcasterTransferInFlight = true;
+    this.#logger.info(
+      'transferring broadcaster to peer with better connectivity',
+      {
+        fromClientId: this.#clientId,
+        toClientId: candidateId,
+        reason: result.reason,
+        epoch: this.#epoch,
+      }
+    );
+    void this.transferBroadcaster(candidateId, 'better-connectivity')
+      .catch((err) => {
+        this.#logger.debug('broadcaster transfer skipped or rejected', {
+          toClientId: candidateId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      })
+      .finally(() => {
+        this.#broadcasterTransferInFlight = false;
+      });
   }
 
   #sendPeerPingTo(targetClientId: string, priorityPeerId?: string): void {
@@ -1073,13 +1334,28 @@ export class LobbyRoom {
 
   #buildPeerPingBeacon(priorityPeerId?: string): PeerPingWire {
     const t = Math.round(this.now());
+    const relayedPeers: string[] = [];
+    for (const entry of this.#mesh.getAllPeerEntries()) {
+      if (
+        entry.clientId !== this.#clientId &&
+        this.#mesh.isPeerRelayed(entry.clientId)
+      ) {
+        relayedPeers.push(entry.clientId);
+      }
+    }
     const entries = Array.from(this.#localRawDeltas.entries());
     if (entries.length === 0) {
-      return { __lobbyPing: 'time', t };
+      return relayedPeers.length > 0
+        ? { __lobbyPing: 'time', t, r: relayedPeers }
+        : { __lobbyPing: 'time', t };
     }
 
     // Reserve base JSON wrapper size: {"__lobbyPing":"time","t":<t>,"d":{}}
-    const baseBytes = JSON.stringify({ __lobbyPing: 'time', t, d: {} }).length;
+    const basePayload: PeerPingWire =
+      relayedPeers.length > 0
+        ? { __lobbyPing: 'time', t, d: {}, r: relayedPeers }
+        : { __lobbyPing: 'time', t, d: {} };
+    const baseBytes = JSON.stringify(basePayload).length;
     const maxBytes = this.#maxPeerPingBytes;
     const d: Record<string, number> = {};
     let currentBytes = baseBytes;
@@ -1120,9 +1396,14 @@ export class LobbyRoom {
     this.#peerPingSliceOffset =
       entries.length > 0 ? (start + Math.max(1, advanced)) % entries.length : 0;
 
-    return added > 0
-      ? { __lobbyPing: 'time', t, d }
-      : { __lobbyPing: 'time', t };
+    const result: PeerPingWire = { __lobbyPing: 'time', t };
+    if (added > 0) {
+      result.d = d;
+    }
+    if (relayedPeers.length > 0) {
+      result.r = relayedPeers;
+    }
+    return result;
   }
 
   #getRawDelta(fromClientId: string, toClientId: string): number | undefined {
@@ -1133,9 +1414,25 @@ export class LobbyRoom {
   }
 
   #handlePeerPingMessage(fromClientId: string, data: unknown): void {
-    const raw = data as { t?: unknown; d?: unknown };
+    const raw = data as { t?: unknown; d?: unknown; r?: unknown };
     if (typeof raw.t !== 'number' || !Number.isFinite(raw.t)) {
       return;
+    }
+
+    if (Array.isArray(raw.r)) {
+      const relayedSet = new Set<string>();
+      for (const id of raw.r) {
+        if (typeof id === 'string' && id.length > 0 && id !== fromClientId) {
+          relayedSet.add(id);
+        }
+      }
+      if (relayedSet.size > 0) {
+        this.#remoteRelayedPeers.set(fromClientId, relayedSet);
+      } else {
+        this.#remoteRelayedPeers.delete(fromClientId);
+      }
+    } else {
+      this.#remoteRelayedPeers.delete(fromClientId);
     }
 
     const rawDelta = Math.round(this.now() - raw.t);
@@ -1204,8 +1501,12 @@ export class LobbyRoom {
   #clearPeerPing(clientId: string): void {
     this.#localRawDeltas.delete(clientId);
     this.#remoteRawDeltas.delete(clientId);
+    this.#remoteRelayedPeers.delete(clientId);
     for (const peerMap of this.#remoteRawDeltas.values()) {
       peerMap.delete(clientId);
+    }
+    for (const relayedSet of this.#remoteRelayedPeers.values()) {
+      relayedSet.delete(clientId);
     }
     if (!this.#peerPings.delete(clientId)) {
       return;
@@ -1920,6 +2221,8 @@ export class LobbyRoom {
               prevBroadcaster !== this.#broadcasterClientId ||
               prevEpoch !== this.#epoch
             ) {
+              this.#lastBroadcasterChangeAtMs = this.#clock.performance.now();
+              this.#broadcasterCandidateStreak = null;
               for (const listener of this.#broadcasterListeners) {
                 listener(this.#broadcasterClientId, this.#epoch);
               }
@@ -2097,6 +2400,10 @@ export class LobbyRoom {
       this.#wsKeepaliveIntervalMs > 0
         ? this.#wsKeepaliveIntervalMs
         : this.#statsReportIntervalMs;
+    const rankedPeers = this.getConnectivityScores()
+      .map((s) => s.clientId)
+      .filter((id) => id !== this.#clientId)
+      .slice(0, 8);
     return {
       epoch: this.#epoch,
       intervalMs,
@@ -2104,6 +2411,7 @@ export class LobbyRoom {
       p2pBytes,
       ...(mediaBytes > 0 ? { mediaBytes } : {}),
       activePeers: this.#mesh.getAllPeerEntries().length + 1,
+      ...(rankedPeers.length > 0 ? { rankedPeers } : {}),
     };
   }
 
@@ -2198,8 +2506,10 @@ export class LobbyRoom {
     this.#peerPingSliceOffset = 0;
     this.#localRawDeltas.clear();
     this.#remoteRawDeltas.clear();
+    this.#remoteRelayedPeers.clear();
     this.#peerPings.clear();
     this.#peerPingListeners.clear();
+    this.#broadcasterCandidateStreak = null;
     if (
       this.#onWindowOnline &&
       typeof window !== 'undefined' &&
@@ -2393,6 +2703,13 @@ export class LobbyRoom {
         const prevEpoch = this.#epoch;
         this.#broadcasterClientId = assigned.broadcasterClientId;
         this.#epoch = assigned.epoch;
+        if (
+          prevBroadcaster !== this.#broadcasterClientId ||
+          prevEpoch !== this.#epoch
+        ) {
+          this.#lastBroadcasterChangeAtMs = this.#clock.performance.now();
+          this.#broadcasterCandidateStreak = null;
+        }
         if (!assigned.broadcasterClientId) {
           void this.#recoverBroadcasterConnection('broadcaster-changed');
           return;
@@ -2459,6 +2776,14 @@ export class LobbyClient {
   #wsKeepaliveIntervalMs: number;
   #peerPingIntervalMs: number;
   #maxPeerPingBytes: number;
+  #mediaConnectTimeoutMs?: number;
+  #mediaRetryBaseDelayMs?: number;
+  #mediaMaxDirectRetries?: number;
+  #autoBroadcasterElection: boolean;
+  #broadcasterSwitchCooldownMs: number;
+  #broadcasterSwitchConfirmations: number;
+  #broadcasterMinRttImprovementRatio: number;
+  #broadcasterMinRttImprovementMs: number;
   #logger: LoggerInterface;
   #partialMeshThreshold?: number;
   #partialMeshDegree?: number;
@@ -2521,6 +2846,20 @@ export class LobbyClient {
       (typeof window !== 'undefined' ? 10_000 : 0);
     this.#maxPeerPingBytes =
       config.maxPeerPingBytes ?? DEFAULT_MAX_PEER_PING_BYTES;
+    this.#mediaConnectTimeoutMs = config.mediaConnectTimeoutMs;
+    this.#mediaRetryBaseDelayMs = config.mediaRetryBaseDelayMs;
+    this.#mediaMaxDirectRetries = config.mediaMaxDirectRetries;
+    this.#autoBroadcasterElection = config.autoBroadcasterElection ?? true;
+    this.#broadcasterSwitchCooldownMs =
+      config.broadcasterSwitchCooldownMs ?? 60_000;
+    this.#broadcasterSwitchConfirmations =
+      config.broadcasterSwitchConfirmations ?? 3;
+    this.#broadcasterMinRttImprovementRatio =
+      config.broadcasterMinRttImprovementRatio ??
+      DEFAULT_BROADCASTER_MIN_RELATIVE_RTT_IMPROVEMENT;
+    this.#broadcasterMinRttImprovementMs =
+      config.broadcasterMinRttImprovementMs ??
+      DEFAULT_BROADCASTER_MIN_ABSOLUTE_RTT_IMPROVEMENT_MS;
     const defaultLogLevel: LogLevel =
       typeof window !== 'undefined' ? 'warn' : 'silent';
     this.#logger =
@@ -3246,6 +3585,15 @@ export class LobbyClient {
       wsKeepaliveIntervalMs: this.#wsKeepaliveIntervalMs,
       peerPingIntervalMs: this.#peerPingIntervalMs,
       maxPeerPingBytes: this.#maxPeerPingBytes,
+      mediaConnectTimeoutMs: this.#mediaConnectTimeoutMs,
+      mediaRetryBaseDelayMs: this.#mediaRetryBaseDelayMs,
+      mediaMaxDirectRetries: this.#mediaMaxDirectRetries,
+      autoBroadcasterElection: this.#autoBroadcasterElection,
+      broadcasterSwitchCooldownMs: this.#broadcasterSwitchCooldownMs,
+      broadcasterSwitchConfirmations: this.#broadcasterSwitchConfirmations,
+      broadcasterMinRttImprovementRatio:
+        this.#broadcasterMinRttImprovementRatio,
+      broadcasterMinRttImprovementMs: this.#broadcasterMinRttImprovementMs,
       logger: this.#logger.child ? this.#logger.child('room') : this.#logger,
       partialMeshThreshold: this.#partialMeshThreshold,
       partialMeshDegree: this.#partialMeshDegree,

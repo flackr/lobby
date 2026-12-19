@@ -94,6 +94,7 @@ interface ServerConfig {
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
   wsHeartbeatIntervalMs?: number;
+  broadcasterSwitchCooldownMs?: number;
   iceServers?: RTCIceServer[];
   allowedOrigins?: string[];
   hostname?: string;
@@ -228,6 +229,7 @@ export class Server {
       statsStreamIntervalMs: this.#config.statsStreamIntervalMs,
       statsRateWindowMs: this.#config.statsRateWindowMs,
       wsHeartbeatIntervalMs: this.#config.wsHeartbeatIntervalMs,
+      broadcasterSwitchCooldownMs: this.#config.broadcasterSwitchCooldownMs,
     });
     this.#maintenanceHandler = new MaintenanceHandler({
       db: this.#config.db,

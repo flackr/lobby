@@ -396,6 +396,64 @@ describe('mock environment', () => {
       pcA.close();
       pcB.close();
     });
+
+    test('blockWebRTC kind="media" blocks media-only PCs while allowing data PCs, and setLatencyTo overrides pairwise latency', async () => {
+      const world = new MockEnvironment();
+      const clientA = world.createClient({ latency: 10 });
+      const clientB = world.createClient({ latency: 10 });
+      clientA.setLatencyTo(clientB, 75);
+      clientB.setLatencyTo(clientA, 75);
+      expect(clientA.latencyTo(clientB)).toBe(75);
+
+      world.blockWebRTC(clientA, clientB, true, 'media');
+      expect(world.isWebRtcBlocked(clientA, clientB, 'media')).toBe(true);
+      expect(world.isWebRtcBlocked(clientA, clientB, 'data')).toBe(false);
+
+      const handshake = async (withData: boolean) => {
+        const pcA = new clientA.RTCPeerConnection();
+        const pcB = new clientB.RTCPeerConnection();
+        if (withData) pcA.createDataChannel('ordered');
+        const gather = (pc: RTCPeerConnectionInterface) =>
+          new Promise<RTCIceCandidateInit[]>((resolve) => {
+            const list: RTCIceCandidateInit[] = [];
+            const fn = (ev: RTCPeerConnectionIceEvent) => {
+              if (ev.candidate) list.push(ev.candidate);
+              else {
+                pc.removeEventListener('icecandidate', fn);
+                resolve(list);
+              }
+            };
+            pc.addEventListener('icecandidate', fn);
+          });
+        const aIce = gather(pcA);
+        const bIce = gather(pcB);
+        const settled = new Promise<string>((resolve) => {
+          pcA.addEventListener('connectionstatechange', () => {
+            if (
+              pcA.connectionState === 'connected' ||
+              pcA.connectionState === 'failed'
+            ) {
+              resolve(pcA.connectionState);
+            }
+          });
+        });
+        const offer = await pcA.createOffer();
+        await pcA.setLocalDescription(offer);
+        await pcB.setRemoteDescription(offer);
+        const answer = await pcB.createAnswer();
+        await pcB.setLocalDescription(answer);
+        await pcA.setRemoteDescription(answer);
+        for (const c of await aIce) await pcB.addIceCandidate(c);
+        for (const c of await bIce) await pcA.addIceCandidate(c);
+        const state = await settled;
+        pcA.close();
+        pcB.close();
+        return state;
+      };
+
+      expect(await handshake(true)).toBe('connected');
+      expect(await handshake(false)).toBe('failed');
+    });
   });
   describe('server', () => {
     test('Can simulate a fetch from a server with latency', async () => {

@@ -41,7 +41,7 @@ export class MockEnvironment {
   #clock: MockClock;
   #clients: Map<string, MockClient> = new Map();
   #nextClientId: number = 1;
-  #blockedWebRtcPairs: Set<string> = new Set();
+  #blockedWebRtcPairs: Map<string, Set<'all' | 'data' | 'media'>> = new Map();
 
   constructor(clock: MockClock = new MockClock({autoAdvance: true})) {
     this.#clock = clock;
@@ -59,17 +59,44 @@ export class MockEnvironment {
     return a.ip < b.ip ? `${a.ip}|${b.ip}` : `${b.ip}|${a.ip}`;
   }
 
-  blockWebRTC(a: MockClient, b: MockClient, blocked = true): void {
+  blockWebRTC(
+    a: MockClient,
+    b: MockClient,
+    blocked = true,
+    kind: 'all' | 'data' | 'media' = 'all'
+  ): void {
     const key = this.#pairKey(a, b);
     if (blocked) {
-      this.#blockedWebRtcPairs.add(key);
+      let kinds = this.#blockedWebRtcPairs.get(key);
+      if (!kinds) {
+        kinds = new Set();
+        this.#blockedWebRtcPairs.set(key, kinds);
+      }
+      kinds.add(kind);
     } else {
-      this.#blockedWebRtcPairs.delete(key);
+      if (kind === 'all') {
+        this.#blockedWebRtcPairs.delete(key);
+      } else {
+        const kinds = this.#blockedWebRtcPairs.get(key);
+        if (kinds) {
+          kinds.delete(kind);
+          if (kinds.size === 0) {
+            this.#blockedWebRtcPairs.delete(key);
+          }
+        }
+      }
     }
   }
 
-  isWebRtcBlocked(a: MockClient, b: MockClient): boolean {
-    return this.#blockedWebRtcPairs.has(this.#pairKey(a, b));
+  isWebRtcBlocked(
+    a: MockClient,
+    b: MockClient,
+    kind: 'all' | 'data' | 'media' = 'all'
+  ): boolean {
+    const kinds = this.#blockedWebRtcPairs.get(this.#pairKey(a, b));
+    if (!kinds) return false;
+    if (kinds.has('all')) return true;
+    return kinds.has(kind);
   }
 
   /**
@@ -739,6 +766,9 @@ export class MockClient {
         | 'closed' {
         return this.#connectionState;
       }
+      _hasDataChannelsInternal(): boolean {
+        return this.#dataChannels.length > 0;
+      }
       _setConnectingInternal() {
         this.#connectionState = 'connecting';
       }
@@ -923,7 +953,17 @@ export class MockClient {
                 ) {
                   return;
                 }
-                if (client.#environment.isWebRtcBlocked(client, remoteClient)) {
+                const isMediaOnly =
+                  !this._hasDataChannelsInternal() &&
+                  !remoteConnection._hasDataChannelsInternal();
+                const pcKind = isMediaOnly ? 'media' : 'data';
+                if (
+                  client.#environment.isWebRtcBlocked(
+                    client,
+                    remoteClient,
+                    pcKind
+                  )
+                ) {
                   this._setFailedInternal();
                   remoteConnection._setFailedInternal();
                   return;
@@ -1082,8 +1122,12 @@ export class MockClient {
     configuration?: RTCConfiguration
   ) => RTCPeerConnectionInterface;
 
+  setLatencyTo(client: MockClient, latencyMs: number): void {
+    this.#latency.set(client, latencyMs);
+  }
+
   latencyTo(client: MockClient): number {
-    return this.#latency.get(client) ||
+    return this.#latency.get(client) ??
         // Each direction assumes half of the client's latency to the internet,
         // and half to the other client.
         (this.#options.latency * 0.5 + client.#options.latency * 0.5);

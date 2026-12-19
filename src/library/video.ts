@@ -1,8 +1,10 @@
-import type {
-  MediaStreamLike,
-  MediaStreamTrackLike,
-  RTCPeerConnectionConstructor,
-  RTCPeerConnectionInterface,
+import {
+  defaultClockAPI,
+  type ClockAPI,
+  type MediaStreamLike,
+  type MediaStreamTrackLike,
+  type RTCPeerConnectionConstructor,
+  type RTCPeerConnectionInterface,
 } from '../common/interfaces.ts';
 import { NOOP_LOGGER, type LoggerInterface } from '../common/logger.ts';
 import type { PeerMesh } from './mesh.ts';
@@ -33,11 +35,13 @@ export interface ActiveVideoStream {
   streamId: string;
   stream: MediaStreamLike;
   hasAudio: boolean;
+  relayedBy?: string | null;
 }
 
 export interface VideoChatConfig {
   localClientId: string;
   mesh: PeerMesh;
+  clock?: ClockAPI;
   RTCPeerConnection: RTCPeerConnectionConstructor;
   rtcConfiguration?: RTCConfiguration;
   logger?: LoggerInterface;
@@ -50,6 +54,19 @@ export interface VideoChatConfig {
     video?: boolean | MediaTrackConstraints;
   }) => Promise<MediaStreamLike>;
   createMediaStream?: (tracks: MediaStreamTrackLike[]) => MediaStreamLike;
+  /** Watchdog timeout (ms) before retrying a stalled outbound video PC (default 6000 in browsers, 0 in Node). */
+  connectTimeoutMs?: number;
+  /** Base backoff delay (ms) between direct video retry attempts (default 1000). */
+  retryBaseDelayMs?: number;
+  /** Maximum direct retry attempts before falling back to P2P video track relay (default 2). */
+  maxDirectRetries?: number;
+  /** Optional connectivity-aware relay peer selector shared with LobbyRoom. */
+  selectRelayPeer?: (
+    originClientId: string,
+    targetClientId: string,
+    eligibleRelayIds: readonly string[],
+    excludeIds: ReadonlySet<string>
+  ) => string | null;
 }
 
 export interface VideoEventMap {
@@ -81,12 +98,67 @@ type VideoWireMessage =
       __lobbyVideo: 'stop';
       kind: VideoSourceKind;
       streamId: string;
+    }
+  | {
+      __lobbyVideo: 'retry-request';
+      kind: VideoSourceKind;
+      streamId: string;
+    }
+  | {
+      __lobbyVideo: 'relay-request';
+      originClientId: string;
+      targetClientId: string;
+      kind: VideoSourceKind;
+      streamId: string;
+    }
+  | {
+      __lobbyVideo: 'relay-reject';
+      originClientId: string;
+      targetClientId: string;
+      kind: VideoSourceKind;
+      streamId: string;
+      reason: string;
+    }
+  | {
+      __lobbyVideo: 'relay-offer';
+      originClientId: string;
+      kind: VideoSourceKind;
+      streamId: string;
+      sdp: RTCSessionDescriptionInit;
+    }
+  | {
+      __lobbyVideo: 'relay-answer';
+      originClientId: string;
+      kind: VideoSourceKind;
+      streamId: string;
+      sdp: RTCSessionDescriptionInit;
+    }
+  | {
+      __lobbyVideo: 'relay-ice';
+      originClientId: string;
+      kind: VideoSourceKind;
+      streamId: string;
+      direction: 'to-viewer' | 'to-relay';
+      candidate: RTCIceCandidateInit;
+    }
+  | {
+      __lobbyVideo: 'relay-stop';
+      originClientId: string;
+      targetClientId?: string;
+      kind: VideoSourceKind;
+      streamId: string;
     };
 
 interface OutboundPeerRecord {
-  pc: RTCPeerConnectionInterface;
+  pc: RTCPeerConnectionInterface | null;
   pendingIce: RTCIceCandidateInit[];
   lastMediaBytesSent: number;
+  connected: boolean;
+  directAttempts: number;
+  connectTimerId: number | null;
+  retryTimerId: number | null;
+  relayedBy: string | null;
+  failedRelays: Set<string>;
 }
 
 interface OutboundShare {
@@ -99,12 +171,25 @@ interface OutboundShare {
 }
 
 interface InboundShare {
+  ownerClientId: string;
   fromClientId: string;
+  relayedBy: string | null;
   kind: VideoSourceKind;
   streamId: string;
   pc: RTCPeerConnectionInterface;
   pendingIce: RTCIceCandidateInit[];
   stream: MediaStreamLike | null;
+}
+
+interface VideoRelayOutboundRecord {
+  key: string;
+  originClientId: string;
+  targetClientId: string;
+  kind: VideoSourceKind;
+  streamId: string;
+  pc: RTCPeerConnectionInterface;
+  pendingIce: RTCIceCandidateInit[];
+  lastMediaBytesSent: number;
 }
 
 export function supportsCamera(): boolean {
@@ -156,13 +241,20 @@ function isVideoWireMessage(data: unknown): data is VideoWireMessage {
  * - There is zero offer glare (the sharer always offers, viewers always answer).
  * - Multiple peers can simultaneously share camera and/or screen (with optional audio).
  * - Late-joining peers automatically receive offers for active shares on `onPeerReady`.
- * - Outbound video/screen bytes are reported to Lobby's P2P media bandwidth telemetry.
+ * - Failed or stalled direct video PCs automatically retry over `PeerMesh` and fall back
+ *   to forwarding tracks through a mutually connected peer when direct media is blocked.
+ * - Outbound (and relayed) video/screen bytes are reported to Lobby's P2P media bandwidth telemetry.
  */
 export class VideoChat {
   #config: VideoChatConfig;
+  #clock: ClockAPI;
   #logger: LoggerInterface;
+  #connectTimeoutMs: number;
+  #retryBaseDelayMs: number;
+  #maxDirectRetries: number;
   #outbound: Map<VideoSourceKind, OutboundShare> = new Map();
-  #inbound: Map<string, InboundShare> = new Map(); // key: `${fromClientId}:${kind}`
+  #inbound: Map<string, InboundShare> = new Map(); // key: `${ownerClientId}:${kind}`
+  #relayOutbound: Map<string, VideoRelayOutboundRecord> = new Map(); // key: `${origin}:${kind}->${target}`
   #facingMode: CameraFacingMode = 'user';
   #streamCounter: number = 0;
   #destroyed: boolean = false;
@@ -174,7 +266,12 @@ export class VideoChat {
 
   constructor(config: VideoChatConfig) {
     this.#config = config;
+    this.#clock = config.clock ?? defaultClockAPI;
     this.#logger = config.logger ?? NOOP_LOGGER;
+    this.#connectTimeoutMs =
+      config.connectTimeoutMs ?? (typeof window !== 'undefined' ? 6_000 : 0);
+    this.#retryBaseDelayMs = config.retryBaseDelayMs ?? 1_000;
+    this.#maxDirectRetries = config.maxDirectRetries ?? 2;
 
     this.#unsubMesh = [
       config.mesh.onMessage((fromClientId, channel, data) => {
@@ -188,7 +285,7 @@ export class VideoChat {
           return;
         }
         for (const share of this.#outbound.values()) {
-          void this.#offerShareToPeer(share, entry.clientId);
+          void this.#offerShareToPeer(share, entry.clientId, true);
         }
       }),
       config.mesh.onPeerLeft((clientId) => {
@@ -203,7 +300,7 @@ export class VideoChat {
   }
 
   get hasActiveOutbound(): boolean {
-    return this.#outbound.size > 0;
+    return this.#outbound.size > 0 || this.#relayOutbound.size > 0;
   }
 
   isSharing(kind: VideoSourceKind): boolean {
@@ -231,14 +328,15 @@ export class VideoChat {
         streamId: share.streamId,
         stream: share.stream,
         hasAudio: getStreamAudioTracks(share.stream).length > 0,
+        relayedBy: null,
       });
     }
     for (const [key, inbound] of this.#inbound.entries()) {
       if (!inbound.stream) continue;
-      const entry = this.#config.mesh.getPeerEntry(inbound.fromClientId);
+      const entry = this.#config.mesh.getPeerEntry(inbound.ownerClientId);
       result.push({
         key,
-        ownerClientId: inbound.fromClientId,
+        ownerClientId: inbound.ownerClientId,
         userId: entry?.userId,
         username: entry?.username,
         alias: entry?.alias,
@@ -247,6 +345,7 @@ export class VideoChat {
         streamId: inbound.streamId,
         stream: inbound.stream,
         hasAudio: getStreamAudioTracks(inbound.stream).length > 0,
+        relayedBy: inbound.relayedBy,
       });
     }
     return result;
@@ -390,11 +489,23 @@ export class VideoChat {
     for (const cleanup of share.endedCleanup) {
       cleanup();
     }
-    for (const rec of share.pcs.values()) {
-      try {
-        rec.pc.close();
-      } catch {
-        // Ignore close errors.
+    for (const [targetClientId, rec] of share.pcs.entries()) {
+      this.#clearOutboundTimers(rec);
+      if (rec.relayedBy && !this.#destroyed) {
+        this.#config.mesh.sendTo(rec.relayedBy, 'ordered', {
+          __lobbyVideo: 'relay-stop',
+          originClientId: this.#config.localClientId,
+          targetClientId,
+          kind,
+          streamId: share.streamId,
+        } satisfies VideoWireMessage);
+      }
+      if (rec.pc) {
+        try {
+          rec.pc.close();
+        } catch {
+          // Ignore close errors.
+        }
       }
     }
     share.pcs.clear();
@@ -439,42 +550,75 @@ export class VideoChat {
 
   /**
    * Collects and resets the delta of outbound P2P video/screen media bytes sent
-   * (`outbound-rtp` `bytesSent`) across all active outbound video peer connections.
+   * (`outbound-rtp` `bytesSent`) across all active outbound and relayed video PCs.
    */
   async consumeMediaBytesSentDelta(): Promise<number> {
-    if (this.#destroyed || this.#outbound.size === 0) {
+    if (
+      this.#destroyed ||
+      (this.#outbound.size === 0 && this.#relayOutbound.size === 0)
+    ) {
       return 0;
     }
     let totalDelta = 0;
+    const collect = async (
+      pc: RTCPeerConnectionInterface,
+      isCurrent: () => boolean,
+      getLast: () => number,
+      setLast: (b: number) => void
+    ) => {
+      if (typeof pc.getStats !== 'function') {
+        return;
+      }
+      try {
+        const report = await pc.getStats();
+        if (!isCurrent()) return;
+        let sentBytes = 0;
+        for (const [, stat] of report) {
+          if (
+            stat &&
+            stat.type === 'outbound-rtp' &&
+            typeof stat.bytesSent === 'number' &&
+            Number.isFinite(stat.bytesSent) &&
+            stat.bytesSent > 0
+          ) {
+            sentBytes += Math.floor(stat.bytesSent);
+          }
+        }
+        const delta = Math.max(0, sentBytes - getLast());
+        setLast(sentBytes);
+        totalDelta += delta;
+      } catch {
+        // Ignore getStats() errors on closing connections.
+      }
+    };
+
     for (const share of this.#outbound.values()) {
       for (const rec of share.pcs.values()) {
         const pc = rec.pc;
-        if (typeof pc.getStats !== 'function') {
-          continue;
-        }
-        try {
-          const report = await pc.getStats();
-          if (rec.pc !== pc) continue;
-          let sentBytes = 0;
-          for (const [, stat] of report) {
-            if (
-              stat &&
-              stat.type === 'outbound-rtp' &&
-              typeof stat.bytesSent === 'number' &&
-              Number.isFinite(stat.bytesSent) &&
-              stat.bytesSent > 0
-            ) {
-              sentBytes += Math.floor(stat.bytesSent);
-            }
+        if (!pc) continue;
+        await collect(
+          pc,
+          () => rec.pc === pc,
+          () => rec.lastMediaBytesSent,
+          (b) => {
+            rec.lastMediaBytesSent = b;
           }
-          const delta = Math.max(0, sentBytes - rec.lastMediaBytesSent);
-          rec.lastMediaBytesSent = sentBytes;
-          totalDelta += delta;
-        } catch {
-          // Ignore getStats() errors on closing connections.
-        }
+        );
       }
     }
+
+    for (const relay of this.#relayOutbound.values()) {
+      const pc = relay.pc;
+      await collect(
+        pc,
+        () => this.#relayOutbound.get(relay.key) === relay && relay.pc === pc,
+        () => relay.lastMediaBytesSent,
+        (b) => {
+          relay.lastMediaBytesSent = b;
+        }
+      );
+    }
+
     return totalDelta;
   }
 
@@ -483,6 +627,9 @@ export class VideoChat {
     this.#destroyed = true;
 
     this.stopAll();
+    for (const key of Array.from(this.#relayOutbound.keys())) {
+      this.#closeRelayOutbound(key, false);
+    }
     for (const inbound of this.#inbound.values()) {
       try {
         inbound.pc.close();
@@ -501,6 +648,17 @@ export class VideoChat {
   }
 
   // ---------------- Internals ----------------
+
+  #clearOutboundTimers(rec: OutboundPeerRecord): void {
+    if (rec.connectTimerId !== null) {
+      this.#clock.clearTimeout(rec.connectTimerId);
+      rec.connectTimerId = null;
+    }
+    if (rec.retryTimerId !== null) {
+      this.#clock.clearTimeout(rec.retryTimerId);
+      rec.retryTimerId = null;
+    }
+  }
 
   #activateOutboundShare(
     kind: VideoSourceKind,
@@ -541,34 +699,63 @@ export class VideoChat {
 
     for (const peerId of this.#config.mesh.getReadyPeerIds()) {
       if (peerId !== this.#config.localClientId) {
-        void this.#offerShareToPeer(share, peerId);
+        void this.#offerShareToPeer(share, peerId, true);
       }
     }
   }
 
   async #offerShareToPeer(
     share: OutboundShare,
-    targetClientId: string
+    targetClientId: string,
+    resetRetries: boolean
   ): Promise<void> {
     if (this.#destroyed || this.#outbound.get(share.kind) !== share) return;
 
-    const existing = share.pcs.get(targetClientId);
-    if (existing) {
-      try {
-        existing.pc.close();
-      } catch {
-        // Ignore.
+    let rec = share.pcs.get(targetClientId);
+    if (rec) {
+      this.#clearOutboundTimers(rec);
+      if (rec.pc) {
+        try {
+          rec.pc.close();
+        } catch {
+          // Ignore.
+        }
+        rec.pc = null;
       }
-      share.pcs.delete(targetClientId);
+      rec.pendingIce = [];
+      rec.connected = false;
+      rec.lastMediaBytesSent = 0;
+      if (resetRetries) {
+        rec.directAttempts = 0;
+        rec.failedRelays.clear();
+        if (rec.relayedBy) {
+          this.#config.mesh.sendTo(rec.relayedBy, 'ordered', {
+            __lobbyVideo: 'relay-stop',
+            originClientId: this.#config.localClientId,
+            targetClientId,
+            kind: share.kind,
+            streamId: share.streamId,
+          } satisfies VideoWireMessage);
+          rec.relayedBy = null;
+        }
+      }
+    } else {
+      rec = {
+        pc: null,
+        pendingIce: [],
+        lastMediaBytesSent: 0,
+        connected: false,
+        directAttempts: 0,
+        connectTimerId: null,
+        retryTimerId: null,
+        relayedBy: null,
+        failedRelays: new Set(),
+      };
+      share.pcs.set(targetClientId, rec);
     }
 
     const pc = new this.#config.RTCPeerConnection(this.#config.rtcConfiguration);
-    const rec: OutboundPeerRecord = {
-      pc,
-      pendingIce: [],
-      lastMediaBytesSent: 0,
-    };
-    share.pcs.set(targetClientId, rec);
+    rec.pc = pc;
 
     if (pc.addTrack) {
       for (const track of share.stream.getTracks()) {
@@ -592,6 +779,52 @@ export class VideoChat {
       }
     });
 
+    const onStateChange = () => {
+      if (
+        this.#destroyed ||
+        this.#outbound.get(share.kind) !== share ||
+        share.pcs.get(targetClientId)?.pc !== pc
+      ) {
+        return;
+      }
+      const st = pc.connectionState;
+      const iceSt = pc.iceConnectionState;
+      if (
+        st === 'connected' ||
+        iceSt === 'connected' ||
+        iceSt === 'completed'
+      ) {
+        this.#clearOutboundTimers(rec!);
+        rec!.connected = true;
+        rec!.directAttempts = 0;
+        rec!.failedRelays.clear();
+        if (rec!.relayedBy) {
+          this.#config.mesh.sendTo(rec!.relayedBy, 'ordered', {
+            __lobbyVideo: 'relay-stop',
+            originClientId: this.#config.localClientId,
+            targetClientId,
+            kind: share.kind,
+            streamId: share.streamId,
+          } satisfies VideoWireMessage);
+          rec!.relayedBy = null;
+        }
+        // Now that this viewer is directly connected, check if any viewer whose
+        // direct attempts failed can be relayed through this peer.
+        this.#maybeRetryUnconnectedViewersViaRelay(share);
+      } else if (
+        st === 'failed' ||
+        st === 'disconnected' ||
+        iceSt === 'failed' ||
+        iceSt === 'disconnected'
+      ) {
+        rec!.connected = false;
+        this.#clearOutboundTimers(rec!);
+        this.#scheduleOutboundRetryOrRelay(share, targetClientId, rec!);
+      }
+    };
+    pc.addEventListener('connectionstatechange', onStateChange);
+    pc.addEventListener('iceconnectionstatechange', onStateChange);
+
     try {
       const offer = await pc.createOffer();
       if (this.#destroyed || share.pcs.get(targetClientId)?.pc !== pc) return;
@@ -604,10 +837,156 @@ export class VideoChat {
         streamId: share.streamId,
         sdp: offer,
       } satisfies VideoWireMessage);
+
+      if (this.#connectTimeoutMs > 0) {
+        rec.connectTimerId = this.#clock.setTimeout(() => {
+          rec!.connectTimerId = null;
+          if (
+            this.#destroyed ||
+            this.#outbound.get(share.kind) !== share ||
+            share.pcs.get(targetClientId)?.pc !== pc ||
+            rec!.connected
+          ) {
+            return;
+          }
+          this.#logger.warn('outbound video PC stalled; retrying', {
+            targetClientId,
+            kind: share.kind,
+            attempts: rec!.directAttempts,
+          });
+          this.#scheduleOutboundRetryOrRelay(share, targetClientId, rec!);
+        }, this.#connectTimeoutMs);
+      }
     } catch {
       if (share.pcs.get(targetClientId)?.pc === pc) {
         pc.close();
-        share.pcs.delete(targetClientId);
+        rec.pc = null;
+        this.#scheduleOutboundRetryOrRelay(share, targetClientId, rec);
+      }
+    }
+  }
+
+  #scheduleOutboundRetryOrRelay(
+    share: OutboundShare,
+    targetClientId: string,
+    rec: OutboundPeerRecord
+  ): void {
+    if (
+      this.#destroyed ||
+      this.#outbound.get(share.kind) !== share ||
+      rec.connected ||
+      rec.relayedBy !== null ||
+      rec.retryTimerId !== null
+    ) {
+      return;
+    }
+
+    rec.directAttempts += 1;
+    if (rec.directAttempts <= this.#maxDirectRetries) {
+      const delayMs = this.#retryBaseDelayMs * rec.directAttempts;
+      this.#logger.info('scheduling video direct retry over PeerMesh', {
+        targetClientId,
+        kind: share.kind,
+        attempt: rec.directAttempts,
+        maxDirectRetries: this.#maxDirectRetries,
+        delayMs,
+      });
+      rec.retryTimerId = this.#clock.setTimeout(() => {
+        rec.retryTimerId = null;
+        if (
+          this.#destroyed ||
+          this.#outbound.get(share.kind) !== share ||
+          rec.connected ||
+          rec.relayedBy !== null
+        ) {
+          return;
+        }
+        void this.#offerShareToPeer(share, targetClientId, false);
+      }, delayMs);
+      return;
+    }
+
+    // Direct retries exhausted — close direct PC and try P2P track relay through a connected viewer.
+    if (rec.pc) {
+      const oldPc = rec.pc;
+      rec.pc = null;
+      try {
+        oldPc.close();
+      } catch {
+        // Ignore.
+      }
+    }
+    this.#tryFallbackRelayForViewer(share, targetClientId, rec);
+  }
+
+  #tryFallbackRelayForViewer(
+    share: OutboundShare,
+    targetClientId: string,
+    rec: OutboundPeerRecord
+  ): void {
+    if (
+      this.#destroyed ||
+      this.#outbound.get(share.kind) !== share ||
+      rec.connected
+    ) {
+      return;
+    }
+
+    const eligibleRelays: string[] = [];
+    for (const [peerId, peerRec] of share.pcs.entries()) {
+      if (peerId !== targetClientId && peerRec.connected) {
+        eligibleRelays.push(peerId);
+      }
+    }
+
+    let relayId: string | null = null;
+    if (this.#config.selectRelayPeer) {
+      relayId = this.#config.selectRelayPeer(
+        this.#config.localClientId,
+        targetClientId,
+        eligibleRelays,
+        rec.failedRelays
+      );
+    } else {
+      relayId = eligibleRelays.find((id) => !rec.failedRelays.has(id)) ?? null;
+    }
+
+    if (!relayId) {
+      this.#logger.warn('no eligible P2P video relay peer available', {
+        targetClientId,
+        kind: share.kind,
+        eligibleCount: eligibleRelays.length,
+      });
+      rec.relayedBy = null;
+      return;
+    }
+
+    rec.relayedBy = relayId;
+    this.#logger.info('requesting P2P video track relay', {
+      originClientId: this.#config.localClientId,
+      targetClientId,
+      relayClientId: relayId,
+      kind: share.kind,
+    });
+    this.#config.mesh.sendTo(relayId, 'ordered', {
+      __lobbyVideo: 'relay-request',
+      originClientId: this.#config.localClientId,
+      targetClientId,
+      kind: share.kind,
+      streamId: share.streamId,
+    } satisfies VideoWireMessage);
+  }
+
+  #maybeRetryUnconnectedViewersViaRelay(share: OutboundShare): void {
+    for (const [peerId, rec] of share.pcs.entries()) {
+      if (
+        !rec.connected &&
+        rec.relayedBy === null &&
+        rec.retryTimerId === null &&
+        rec.connectTimerId === null &&
+        rec.directAttempts > this.#maxDirectRetries
+      ) {
+        this.#tryFallbackRelayForViewer(share, peerId, rec);
       }
     }
   }
@@ -620,14 +999,21 @@ export class VideoChat {
 
     switch (msg.__lobbyVideo) {
       case 'offer': {
-        await this.#acceptOffer(fromClientId, msg.kind, msg.streamId, msg.sdp);
+        await this.#acceptOffer(
+          fromClientId,
+          fromClientId,
+          null,
+          msg.kind,
+          msg.streamId,
+          msg.sdp
+        );
         return;
       }
       case 'answer': {
         const share = this.#outbound.get(msg.kind);
         if (!share || share.streamId !== msg.streamId) return;
         const rec = share.pcs.get(fromClientId);
-        if (!rec) return;
+        if (!rec || !rec.pc) return;
         try {
           await rec.pc.setRemoteDescription(msg.sdp);
           await this.#flushIce(rec.pc, rec.pendingIce);
@@ -641,7 +1027,7 @@ export class VideoChat {
           const share = this.#outbound.get(msg.kind);
           if (!share || share.streamId !== msg.streamId) return;
           const rec = share.pcs.get(fromClientId);
-          if (!rec) return;
+          if (!rec || !rec.pc) return;
           if (rec.pc.remoteDescription) {
             try {
               await rec.pc.addIceCandidate(msg.candidate);
@@ -654,7 +1040,13 @@ export class VideoChat {
         } else {
           const key = `${fromClientId}:${msg.kind}`;
           const inbound = this.#inbound.get(key);
-          if (!inbound || inbound.streamId !== msg.streamId) return;
+          if (
+            !inbound ||
+            inbound.streamId !== msg.streamId ||
+            inbound.relayedBy !== null
+          ) {
+            return;
+          }
           if (inbound.pc.remoteDescription) {
             try {
               await inbound.pc.addIceCandidate(msg.candidate);
@@ -672,6 +1064,107 @@ export class VideoChat {
         const inbound = this.#inbound.get(key);
         if (inbound && inbound.streamId === msg.streamId) {
           this.#closeInbound(key);
+          this.#closeRelayOutboundsForOrigin(fromClientId, msg.kind, true);
+          this.#emit();
+        }
+        return;
+      }
+      case 'retry-request': {
+        const share = this.#outbound.get(msg.kind);
+        if (!share || share.streamId !== msg.streamId) return;
+        const rec = share.pcs.get(fromClientId);
+        if (rec && !rec.connected && rec.relayedBy === null) {
+          void this.#offerShareToPeer(share, fromClientId, false);
+        }
+        return;
+      }
+      case 'relay-request': {
+        await this.#handleRelayRequest(fromClientId, msg);
+        return;
+      }
+      case 'relay-reject': {
+        const share = this.#outbound.get(msg.kind);
+        if (!share || share.streamId !== msg.streamId) return;
+        const rec = share.pcs.get(msg.targetClientId);
+        if (!rec || rec.relayedBy !== fromClientId) return;
+        rec.failedRelays.add(fromClientId);
+        rec.relayedBy = null;
+        this.#tryFallbackRelayForViewer(share, msg.targetClientId, rec);
+        return;
+      }
+      case 'relay-offer': {
+        await this.#acceptOffer(
+          msg.originClientId,
+          fromClientId,
+          fromClientId,
+          msg.kind,
+          msg.streamId,
+          msg.sdp
+        );
+        return;
+      }
+      case 'relay-answer': {
+        const relayKey = `${msg.originClientId}:${msg.kind}->${fromClientId}`;
+        const relay = this.#relayOutbound.get(relayKey);
+        if (!relay || relay.streamId !== msg.streamId) return;
+        try {
+          await relay.pc.setRemoteDescription(msg.sdp);
+          await this.#flushIce(relay.pc, relay.pendingIce);
+        } catch {
+          // Ignore stale relay answer.
+        }
+        return;
+      }
+      case 'relay-ice': {
+        if (msg.direction === 'to-relay') {
+          const relayKey = `${msg.originClientId}:${msg.kind}->${fromClientId}`;
+          const relay = this.#relayOutbound.get(relayKey);
+          if (!relay || relay.streamId !== msg.streamId) return;
+          if (relay.pc.remoteDescription) {
+            try {
+              await relay.pc.addIceCandidate(msg.candidate);
+            } catch {
+              // Ignore stale ICE.
+            }
+          } else {
+            relay.pendingIce.push(msg.candidate);
+          }
+        } else {
+          const key = `${msg.originClientId}:${msg.kind}`;
+          const inbound = this.#inbound.get(key);
+          if (
+            !inbound ||
+            inbound.streamId !== msg.streamId ||
+            inbound.relayedBy !== fromClientId
+          ) {
+            return;
+          }
+          if (inbound.pc.remoteDescription) {
+            try {
+              await inbound.pc.addIceCandidate(msg.candidate);
+            } catch {
+              // Ignore stale ICE.
+            }
+          } else {
+            inbound.pendingIce.push(msg.candidate);
+          }
+        }
+        return;
+      }
+      case 'relay-stop': {
+        if (msg.targetClientId) {
+          const relayKey = `${msg.originClientId}:${msg.kind}->${msg.targetClientId}`;
+          this.#closeRelayOutbound(relayKey, false);
+          return;
+        }
+        const key = `${msg.originClientId}:${msg.kind}`;
+        const inbound = this.#inbound.get(key);
+        if (
+          inbound &&
+          inbound.streamId === msg.streamId &&
+          inbound.relayedBy === fromClientId
+        ) {
+          this.#closeInbound(key);
           this.#emit();
         }
         return;
@@ -679,18 +1172,135 @@ export class VideoChat {
     }
   }
 
+  async #handleRelayRequest(
+    requesterId: string,
+    msg: Extract<VideoWireMessage, { __lobbyVideo: 'relay-request' }>
+  ): Promise<void> {
+    const key = `${msg.originClientId}:${msg.kind}`;
+    const inbound = this.#inbound.get(key);
+    if (
+      !inbound ||
+      inbound.streamId !== msg.streamId ||
+      !inbound.stream ||
+      inbound.relayedBy !== null ||
+      msg.targetClientId === this.#config.localClientId
+    ) {
+      this.#config.mesh.sendTo(requesterId, 'ordered', {
+        __lobbyVideo: 'relay-reject',
+        originClientId: msg.originClientId,
+        targetClientId: msg.targetClientId,
+        kind: msg.kind,
+        streamId: msg.streamId,
+        reason: 'no-direct-stream',
+      } satisfies VideoWireMessage);
+      return;
+    }
+
+    const relayKey = `${msg.originClientId}:${msg.kind}->${msg.targetClientId}`;
+    this.#closeRelayOutbound(relayKey, false);
+
+    const pc = new this.#config.RTCPeerConnection(this.#config.rtcConfiguration);
+    const relay: VideoRelayOutboundRecord = {
+      key: relayKey,
+      originClientId: msg.originClientId,
+      targetClientId: msg.targetClientId,
+      kind: msg.kind,
+      streamId: msg.streamId,
+      pc,
+      pendingIce: [],
+      lastMediaBytesSent: 0,
+    };
+    this.#relayOutbound.set(relayKey, relay);
+
+    if (pc.addTrack) {
+      for (const track of inbound.stream.getTracks()) {
+        pc.addTrack(track, inbound.stream);
+      }
+    }
+
+    pc.addEventListener('icecandidate', (event) => {
+      if (
+        event.candidate &&
+        !this.#destroyed &&
+        this.#relayOutbound.get(relayKey) === relay
+      ) {
+        this.#config.mesh.sendTo(msg.targetClientId, 'ordered', {
+          __lobbyVideo: 'relay-ice',
+          originClientId: msg.originClientId,
+          kind: msg.kind,
+          streamId: msg.streamId,
+          direction: 'to-viewer',
+          candidate: event.candidate.toJSON(),
+        } satisfies VideoWireMessage);
+      }
+    });
+
+    const onState = () => {
+      if (this.#relayOutbound.get(relayKey) !== relay) return;
+      const st = pc.connectionState;
+      const iceSt = pc.iceConnectionState;
+      if (st === 'failed' || st === 'closed' || iceSt === 'failed') {
+        this.#closeRelayOutbound(relayKey, true);
+        if (!this.#destroyed) {
+          this.#config.mesh.sendTo(requesterId, 'ordered', {
+            __lobbyVideo: 'relay-reject',
+            originClientId: msg.originClientId,
+            targetClientId: msg.targetClientId,
+            kind: msg.kind,
+            streamId: msg.streamId,
+            reason: 'relay-pc-failed',
+          } satisfies VideoWireMessage);
+        }
+      }
+    };
+    pc.addEventListener('connectionstatechange', onState);
+    pc.addEventListener('iceconnectionstatechange', onState);
+
+    try {
+      const offer = await pc.createOffer();
+      if (this.#destroyed || this.#relayOutbound.get(relayKey) !== relay) {
+        return;
+      }
+      await pc.setLocalDescription(offer);
+      if (this.#destroyed || this.#relayOutbound.get(relayKey) !== relay) {
+        return;
+      }
+      this.#logger.info('forwarding video stream over P2P relay', {
+        originClientId: msg.originClientId,
+        targetClientId: msg.targetClientId,
+        kind: msg.kind,
+        streamId: msg.streamId,
+      });
+      this.#config.mesh.sendTo(msg.targetClientId, 'ordered', {
+        __lobbyVideo: 'relay-offer',
+        originClientId: msg.originClientId,
+        kind: msg.kind,
+        streamId: msg.streamId,
+        sdp: offer,
+      } satisfies VideoWireMessage);
+    } catch {
+      if (this.#relayOutbound.get(relayKey) === relay) {
+        this.#closeRelayOutbound(relayKey, true);
+      }
+    }
+  }
+
   async #acceptOffer(
+    ownerClientId: string,
     fromClientId: string,
+    relayedBy: string | null,
     kind: VideoSourceKind,
     streamId: string,
     offer: RTCSessionDescriptionInit
   ): Promise<void> {
-    const key = `${fromClientId}:${kind}`;
+    const key = `${ownerClientId}:${kind}`;
     this.#closeInbound(key);
 
     const pc = new this.#config.RTCPeerConnection(this.#config.rtcConfiguration);
     const inbound: InboundShare = {
+      ownerClientId,
       fromClientId,
+      relayedBy,
       kind,
       streamId,
       pc,
@@ -705,13 +1315,24 @@ export class VideoChat {
         !this.#destroyed &&
         this.#inbound.get(key) === inbound
       ) {
-        this.#config.mesh.sendTo(fromClientId, 'ordered', {
-          __lobbyVideo: 'ice',
-          kind,
-          streamId,
-          direction: 'to-sender',
-          candidate: event.candidate.toJSON(),
-        } satisfies VideoWireMessage);
+        if (relayedBy) {
+          this.#config.mesh.sendTo(fromClientId, 'ordered', {
+            __lobbyVideo: 'relay-ice',
+            originClientId: ownerClientId,
+            kind,
+            streamId,
+            direction: 'to-relay',
+            candidate: event.candidate.toJSON(),
+          } satisfies VideoWireMessage);
+        } else {
+          this.#config.mesh.sendTo(fromClientId, 'ordered', {
+            __lobbyVideo: 'ice',
+            kind,
+            streamId,
+            direction: 'to-sender',
+            candidate: event.candidate.toJSON(),
+          } satisfies VideoWireMessage);
+        }
       }
     });
 
@@ -745,7 +1366,8 @@ export class VideoChat {
         };
       }
       this.#logger.info('remote video track received', {
-        peerId: fromClientId,
+        peerId: ownerClientId,
+        relayedBy,
         kind,
         streamId,
       });
@@ -771,12 +1393,22 @@ export class VideoChat {
       const answer = await pc.createAnswer();
       if (this.#destroyed || this.#inbound.get(key) !== inbound) return;
       await pc.setLocalDescription(answer);
-      this.#config.mesh.sendTo(fromClientId, 'ordered', {
-        __lobbyVideo: 'answer',
-        kind,
-        streamId,
-        sdp: answer,
-      } satisfies VideoWireMessage);
+      if (relayedBy) {
+        this.#config.mesh.sendTo(fromClientId, 'ordered', {
+          __lobbyVideo: 'relay-answer',
+          originClientId: ownerClientId,
+          kind,
+          streamId,
+          sdp: answer,
+        } satisfies VideoWireMessage);
+      } else {
+        this.#config.mesh.sendTo(fromClientId, 'ordered', {
+          __lobbyVideo: 'answer',
+          kind,
+          streamId,
+          sdp: answer,
+        } satisfies VideoWireMessage);
+      }
     } catch {
       if (this.#inbound.get(key) === inbound) {
         this.#closeInbound(key);
@@ -810,26 +1442,85 @@ export class VideoChat {
     }
   }
 
+  #closeRelayOutbound(relayKey: string, notifyViewer: boolean): void {
+    const relay = this.#relayOutbound.get(relayKey);
+    if (!relay) return;
+    this.#relayOutbound.delete(relayKey);
+    try {
+      relay.pc.close();
+    } catch {
+      // Ignore close errors.
+    }
+    if (notifyViewer && !this.#destroyed) {
+      this.#config.mesh.sendTo(relay.targetClientId, 'ordered', {
+        __lobbyVideo: 'relay-stop',
+        originClientId: relay.originClientId,
+        kind: relay.kind,
+        streamId: relay.streamId,
+      } satisfies VideoWireMessage);
+    }
+  }
+
+  #closeRelayOutboundsForOrigin(
+    originClientId: string,
+    kind: VideoSourceKind | null,
+    notifyViewers: boolean
+  ): void {
+    for (const [relayKey, relay] of Array.from(this.#relayOutbound.entries())) {
+      if (
+        relay.originClientId === originClientId &&
+        (kind === null || relay.kind === kind)
+      ) {
+        this.#closeRelayOutbound(relayKey, notifyViewers);
+      }
+    }
+  }
+
   #handlePeerLeft(clientId: string): void {
     let changed = false;
     for (const share of this.#outbound.values()) {
       const rec = share.pcs.get(clientId);
       if (rec) {
+        this.#clearOutboundTimers(rec);
         share.pcs.delete(clientId);
-        try {
-          rec.pc.close();
-        } catch {
-          // Ignore.
+        if (rec.pc) {
+          try {
+            rec.pc.close();
+          } catch {
+            // Ignore.
+          }
+        }
+      }
+      // Fail over any viewers whose video was being relayed through the departed peer.
+      for (const [viewerId, viewerRec] of share.pcs.entries()) {
+        viewerRec.failedRelays.delete(clientId);
+        if (viewerRec.relayedBy === clientId) {
+          viewerRec.relayedBy = null;
+          this.#tryFallbackRelayForViewer(share, viewerId, viewerRec);
         }
       }
     }
-    for (const kind of ['camera', 'screen'] as const) {
-      const key = `${clientId}:${kind}`;
-      if (this.#inbound.has(key)) {
+
+    // Close any outbound relays originating from or targeting the departed peer.
+    for (const [relayKey, relay] of Array.from(this.#relayOutbound.entries())) {
+      if (relay.originClientId === clientId) {
+        this.#closeRelayOutbound(relayKey, true);
+      } else if (relay.targetClientId === clientId) {
+        this.#closeRelayOutbound(relayKey, false);
+      }
+    }
+
+    // Close any inbound streams owned by or relayed through the departed peer.
+    for (const [key, inbound] of Array.from(this.#inbound.entries())) {
+      if (
+        inbound.ownerClientId === clientId ||
+        inbound.relayedBy === clientId
+      ) {
         this.#closeInbound(key);
         changed = true;
       }
     }
+
     if (changed) {
       this.#emit();
     }
