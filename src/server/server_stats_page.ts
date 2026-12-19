@@ -45,7 +45,7 @@ export function renderServerStatsPage(): string {
         padding: 2rem 1.25rem;
       }
       main {
-        max-width: 1120px;
+        max-width: 1180px;
         margin: 0 auto;
       }
       header {
@@ -88,7 +88,7 @@ export function renderServerStatsPage(): string {
       .dot.offline { background: var(--red); }
       .grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
         gap: 1rem;
       }
       .card {
@@ -105,7 +105,7 @@ export function renderServerStatsPage(): string {
         margin-bottom: 0.4rem;
       }
       .value {
-        font-size: 1.9rem;
+        font-size: 1.85rem;
         font-weight: 700;
         color: var(--heading);
         font-variant-numeric: tabular-nums;
@@ -151,6 +151,8 @@ export function renderServerStatsPage(): string {
       }
       .section-card {
         margin-top: 1.25rem;
+      }
+      .table-wrap {
         overflow-x: auto;
       }
       .section-header {
@@ -158,8 +160,79 @@ export function renderServerStatsPage(): string {
         justify-content: space-between;
         align-items: center;
         flex-wrap: wrap;
-        gap: 0.5rem;
+        gap: 0.75rem;
         margin-bottom: 0.75rem;
+      }
+      .table-controls {
+        display: flex;
+        align-items: center;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+      }
+      .col-picker {
+        position: relative;
+      }
+      .col-picker-btn {
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 0.35rem 0.7rem;
+        font-size: 0.82rem;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .col-picker-btn:hover {
+        color: var(--heading);
+        border-color: var(--blue);
+      }
+      .col-picker-menu {
+        position: absolute;
+        right: 0;
+        top: calc(100% + 6px);
+        z-index: 20;
+        min-width: 220px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 0.55rem 0.65rem;
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      }
+      .col-picker-menu[hidden] {
+        display: none;
+      }
+      .col-picker-list {
+        display: grid;
+        gap: 0.35rem;
+        margin-bottom: 0.5rem;
+      }
+      .col-picker-item {
+        display: flex;
+        align-items: center;
+        gap: 0.45rem;
+        font-size: 0.84rem;
+        color: var(--text);
+        cursor: pointer;
+        user-select: none;
+      }
+      .col-picker-footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding-top: 0.45rem;
+        border-top: 1px solid var(--border);
+      }
+      .col-reset-btn {
+        background: transparent;
+        border: none;
+        color: var(--blue);
+        font-size: 0.8rem;
+        font-weight: 600;
+        cursor: pointer;
+        padding: 0;
+      }
+      .col-reset-btn:hover {
+        text-decoration: underline;
       }
       table {
         width: 100%;
@@ -173,8 +246,7 @@ export function renderServerStatsPage(): string {
         border-bottom: 1px solid var(--border);
         white-space: nowrap;
       }
-      th:first-child, td:first-child,
-      th:nth-child(2), td:nth-child(2) {
+      th.col-left, td.col-left {
         text-align: left;
       }
       th {
@@ -183,6 +255,22 @@ export function renderServerStatsPage(): string {
         font-size: 0.78rem;
         text-transform: uppercase;
         letter-spacing: 0.03em;
+      }
+      th.sortable {
+        cursor: pointer;
+        user-select: none;
+      }
+      th.sortable:hover {
+        color: var(--heading);
+      }
+      th.sort-active {
+        color: var(--heading);
+      }
+      .sort-ind {
+        display: inline-block;
+        margin-left: 0.3rem;
+        font-size: 0.7rem;
+        opacity: 0.85;
       }
       .badge {
         display: inline-block;
@@ -266,6 +354,11 @@ export function renderServerStatsPage(): string {
           <div class="value" id="media-bw-rate">0 B/s</div>
           <div class="sub" id="media-bw-total">0 B total (audio/video P2P)</div>
         </div>
+        <div class="card">
+          <div class="label">Stored Data</div>
+          <div class="value" id="stored-bytes-total">0 B</div>
+          <div class="sub" id="stored-events-total">0 events · 0 rooms</div>
+        </div>
       </section>
 
       <section class="charts">
@@ -292,32 +385,44 @@ export function renderServerStatsPage(): string {
 
       <section class="card section-card">
         <div class="section-header">
-          <div class="label" style="margin: 0;">Per-Origin (base_url) Traffic &amp; Relay Breakdown</div>
-          <div class="sub" style="margin: 0;">Sorted by relayed bytes &middot; downgrade noisy origins via <code>npm run policy</code></div>
+          <div>
+            <div class="label" style="margin: 0;">Per-Origin (base_url) Traffic, Storage &amp; Policy</div>
+            <div class="sub" style="margin: 0.2rem 0 0;">Click any column header to sort &middot; manage policies via <code>npm run policy</code></div>
+          </div>
+          <div class="table-controls">
+            <div class="col-picker" id="col-picker">
+              <button type="button" class="col-picker-btn" id="col-picker-btn" aria-expanded="false" aria-controls="col-picker-menu">
+                Columns &#9662;
+              </button>
+              <div class="col-picker-menu" id="col-picker-menu" hidden>
+                <div class="col-picker-list" id="col-picker-list"></div>
+                <div class="col-picker-footer">
+                  <button type="button" class="col-reset-btn" id="col-reset-btn">Reset defaults</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Base URL</th>
-              <th>Policy</th>
-              <th>Games / Players</th>
-              <th>Server Relay</th>
-              <th>Server Total</th>
-              <th>P2P Data</th>
-              <th>P2P Media</th>
-            </tr>
-          </thead>
-          <tbody id="origin-tbody">
-            <tr><td colspan="7" class="empty-row">Loading per-origin stats...</td></tr>
-          </tbody>
-        </table>
+        <div class="table-wrap">
+          <table id="origin-table">
+            <thead>
+              <tr id="origin-thead-row"></tr>
+            </thead>
+            <tbody id="origin-tbody">
+              <tr><td colspan="8" class="empty-row">Loading per-origin stats...</td></tr>
+            </tbody>
+          </table>
+        </div>
       </section>
     </main>
 
     <script>
       const MAX_POINTS = 60;
+      const STORAGE_KEY_COLS = 'lobby-serverstats:columns:v1';
+      const STORAGE_KEY_SORT = 'lobby-serverstats:sort:v1';
       let liveHistory = [];
       let liveBucketMs = 30000;
+      let latestOriginRows = [];
 
       function formatBytes(bytes) {
         if (!Number.isFinite(bytes) || bytes < 1024) return Math.round(bytes || 0) + ' B';
@@ -345,6 +450,256 @@ export function renderServerStatsPage(): string {
           .replace(/</g, '&lt;')
           .replace(/>/g, '&gt;')
           .replace(/"/g, '&quot;');
+      }
+
+      const ORIGIN_COLUMNS = [
+        {
+          id: 'baseUrl',
+          label: 'Base URL',
+          align: 'left',
+          type: 'string',
+          defaultVisible: true,
+          value: (r) => r.baseUrl || '',
+          render: (r) => '<span class="origin-cell">' + escapeHtml(r.baseUrl) + '</span>',
+        },
+        {
+          id: 'approvalLevel',
+          label: 'Policy',
+          align: 'left',
+          type: 'string',
+          defaultVisible: true,
+          value: (r) => r.approvalLevel || '',
+          render: (r) => {
+            const p = escapeHtml(r.approvalLevel);
+            return '<span class="badge badge-' + p + '">' + p + '</span>';
+          },
+        },
+        {
+          id: 'activePlayers',
+          label: 'Active Players',
+          align: 'right',
+          type: 'number',
+          defaultVisible: true,
+          value: (r) => r.activePlayers || 0,
+          render: (r) => (r.activePlayers || 0) + ' (' + (r.activeGames || 0) + 'g)',
+        },
+        {
+          id: 'activeGames',
+          label: 'Active Games',
+          align: 'right',
+          type: 'number',
+          defaultVisible: false,
+          value: (r) => r.activeGames || 0,
+          render: (r) => String(r.activeGames || 0),
+        },
+        {
+          id: 'relayBytesTotal',
+          label: 'Server Relay',
+          align: 'right',
+          type: 'number',
+          defaultVisible: true,
+          value: (r) => r.relayBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.relayBytesPerSec) + '/s (' + formatBytes(r.relayBytesTotal) + ' · ' + (r.relayMessagesTotal || 0).toLocaleString() + 'm)',
+        },
+        {
+          id: 'relayBytesPerSec',
+          label: 'Relay Rate',
+          align: 'right',
+          type: 'number',
+          defaultVisible: false,
+          value: (r) => r.relayBytesPerSec || 0,
+          render: (r) => formatBytes(r.relayBytesPerSec) + '/s',
+        },
+        {
+          id: 'serverBytesTotal',
+          label: 'Server Total',
+          align: 'right',
+          type: 'number',
+          defaultVisible: true,
+          value: (r) => r.serverBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.serverBytesPerSec) + '/s (' + formatBytes(r.serverBytesTotal) + ')',
+        },
+        {
+          id: 'serverBytesPerSec',
+          label: 'Server Rate',
+          align: 'right',
+          type: 'number',
+          defaultVisible: false,
+          value: (r) => r.serverBytesPerSec || 0,
+          render: (r) => formatBytes(r.serverBytesPerSec) + '/s',
+        },
+        {
+          id: 'p2pBytesTotal',
+          label: 'P2P Data',
+          align: 'right',
+          type: 'number',
+          defaultVisible: true,
+          value: (r) => r.p2pBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.p2pBytesPerSec) + '/s (' + formatBytes(r.p2pBytesTotal) + ')',
+        },
+        {
+          id: 'p2pBytesPerSec',
+          label: 'P2P Rate',
+          align: 'right',
+          type: 'number',
+          defaultVisible: false,
+          value: (r) => r.p2pBytesPerSec || 0,
+          render: (r) => formatBytes(r.p2pBytesPerSec) + '/s',
+        },
+        {
+          id: 'mediaBytesTotal',
+          label: 'P2P Media',
+          align: 'right',
+          type: 'number',
+          defaultVisible: true,
+          value: (r) => r.mediaBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.mediaBytesPerSec) + '/s (' + formatBytes(r.mediaBytesTotal) + ')',
+        },
+        {
+          id: 'mediaBytesPerSec',
+          label: 'Media Rate',
+          align: 'right',
+          type: 'number',
+          defaultVisible: false,
+          value: (r) => r.mediaBytesPerSec || 0,
+          render: (r) => formatBytes(r.mediaBytesPerSec) + '/s',
+        },
+        {
+          id: 'storedBytes',
+          label: 'Stored Data',
+          align: 'right',
+          type: 'number',
+          defaultVisible: true,
+          value: (r) => r.storedBytes || 0,
+          render: (r) =>
+            formatBytes(r.storedBytes || 0) + ' (' + (r.storedEvents || 0).toLocaleString() + ' ev)',
+        },
+        {
+          id: 'storedRooms',
+          label: 'Stored Rooms',
+          align: 'right',
+          type: 'number',
+          defaultVisible: false,
+          value: (r) => r.storedRooms || 0,
+          render: (r) => (r.storedRooms || 0).toLocaleString(),
+        },
+      ];
+
+      function defaultVisibleSet() {
+        return new Set(ORIGIN_COLUMNS.filter((c) => c.defaultVisible).map((c) => c.id));
+      }
+
+      function loadVisibleColumns() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY_COLS);
+          if (!raw) return defaultVisibleSet();
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return defaultVisibleSet();
+          const validIds = new Set(ORIGIN_COLUMNS.map((c) => c.id));
+          const filtered = parsed.filter((id) => validIds.has(id));
+          return filtered.length > 0 ? new Set(filtered) : defaultVisibleSet();
+        } catch {
+          return defaultVisibleSet();
+        }
+      }
+
+      function saveVisibleColumns() {
+        try {
+          localStorage.setItem(STORAGE_KEY_COLS, JSON.stringify(Array.from(visibleColumns)));
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+
+      function loadSortState() {
+        try {
+          const raw = localStorage.getItem(STORAGE_KEY_SORT);
+          if (!raw) return { key: 'relayBytesTotal', dir: 'desc' };
+          const parsed = JSON.parse(raw);
+          const col = ORIGIN_COLUMNS.find((c) => c.id === parsed?.key);
+          if (!col) return { key: 'relayBytesTotal', dir: 'desc' };
+          return { key: col.id, dir: parsed.dir === 'asc' ? 'asc' : 'desc' };
+        } catch {
+          return { key: 'relayBytesTotal', dir: 'desc' };
+        }
+      }
+
+      function saveSortState() {
+        try {
+          localStorage.setItem(STORAGE_KEY_SORT, JSON.stringify(sortState));
+        } catch {
+          // Ignore storage errors.
+        }
+      }
+
+      let visibleColumns = loadVisibleColumns();
+      let sortState = loadSortState();
+
+      function getActiveColumns() {
+        return ORIGIN_COLUMNS.filter((c) => visibleColumns.has(c.id));
+      }
+
+      function renderColumnPicker() {
+        const list = document.getElementById('col-picker-list');
+        if (!list) return;
+        list.innerHTML = ORIGIN_COLUMNS.map((col) => {
+          const checked = visibleColumns.has(col.id) ? ' checked' : '';
+          return (
+            '<label class="col-picker-item">' +
+            '<input type="checkbox" data-col-id="' + col.id + '"' + checked + ' />' +
+            '<span>' + escapeHtml(col.label) + '</span>' +
+            '</label>'
+          );
+        }).join('');
+        list.querySelectorAll('input[type="checkbox"]').forEach((input) => {
+          input.addEventListener('change', () => {
+            const id = input.getAttribute('data-col-id');
+            if (!id) return;
+            if (input.checked) {
+              visibleColumns.add(id);
+            } else if (visibleColumns.size > 1) {
+              visibleColumns.delete(id);
+            } else {
+              input.checked = true;
+              return;
+            }
+            saveVisibleColumns();
+            renderOrigins(latestOriginRows);
+          });
+        });
+      }
+
+      function toggleSort(colId) {
+        const col = ORIGIN_COLUMNS.find((c) => c.id === colId);
+        if (!col) return;
+        if (sortState.key === colId) {
+          sortState.dir = sortState.dir === 'asc' ? 'desc' : 'asc';
+        } else {
+          sortState = { key: colId, dir: col.type === 'string' ? 'asc' : 'desc' };
+        }
+        saveSortState();
+        renderOrigins(latestOriginRows);
+      }
+
+      function sortOriginRows(rows) {
+        const col = ORIGIN_COLUMNS.find((c) => c.id === sortState.key) || ORIGIN_COLUMNS[0];
+        const mul = sortState.dir === 'asc' ? 1 : -1;
+        return [...rows].sort((a, b) => {
+          const va = col.value(a);
+          const vb = col.value(b);
+          let cmp = 0;
+          if (col.type === 'string') {
+            cmp = String(va).localeCompare(String(vb));
+          } else {
+            cmp = Number(va) - Number(vb);
+          }
+          if (cmp !== 0) return cmp * mul;
+          return String(a.baseUrl || '').localeCompare(String(b.baseUrl || ''));
+        });
       }
 
       function renderSparkline(svgId, seriesList, maxSlots) {
@@ -420,23 +775,66 @@ export function renderServerStatsPage(): string {
       }
 
       function renderOrigins(rows) {
+        latestOriginRows = Array.isArray(rows) ? rows : [];
+        const cols = getActiveColumns();
+        const theadRow = document.getElementById('origin-thead-row');
         const tbody = document.getElementById('origin-tbody');
-        if (!rows || rows.length === 0) {
-          tbody.innerHTML = '<tr><td colspan="7" class="empty-row">No origin traffic or policies recorded yet.</td></tr>';
+
+        theadRow.innerHTML = cols
+          .map((col) => {
+            const isActive = sortState.key === col.id;
+            const ariaSort = isActive
+              ? sortState.dir === 'asc'
+                ? 'ascending'
+                : 'descending'
+              : 'none';
+            const ind = isActive ? (sortState.dir === 'asc' ? '&#9650;' : '&#9660;') : '';
+            const classes = [
+              'sortable',
+              col.align === 'left' ? 'col-left' : '',
+              isActive ? 'sort-active' : '',
+            ]
+              .filter(Boolean)
+              .join(' ');
+            return (
+              '<th class="' + classes + '" data-sort-key="' + col.id + '" aria-sort="' + ariaSort + '" tabindex="0">' +
+              escapeHtml(col.label) +
+              (ind ? '<span class="sort-ind">' + ind + '</span>' : '') +
+              '</th>'
+            );
+          })
+          .join('');
+
+        theadRow.querySelectorAll('th[data-sort-key]').forEach((th) => {
+          const key = th.getAttribute('data-sort-key');
+          th.addEventListener('click', () => toggleSort(key));
+          th.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleSort(key);
+            }
+          });
+        });
+
+        if (latestOriginRows.length === 0) {
+          tbody.innerHTML =
+            '<tr><td colspan="' +
+            cols.length +
+            '" class="empty-row">No origin traffic, storage, or policies recorded yet.</td></tr>';
           return;
         }
-        tbody.innerHTML = rows
-          .map(function (r) {
-            const policy = escapeHtml(r.approvalLevel);
+
+        const sorted = sortOriginRows(latestOriginRows);
+        tbody.innerHTML = sorted
+          .map((r) => {
             return (
               '<tr>' +
-              '<td class="origin-cell">' + escapeHtml(r.baseUrl) + '</td>' +
-              '<td><span class="badge badge-' + policy + '">' + policy + '</span></td>' +
-              '<td>' + r.activeGames + ' / ' + r.activePlayers + '</td>' +
-              '<td>' + formatBytes(r.relayBytesPerSec) + '/s (' + formatBytes(r.relayBytesTotal) + ' · ' + r.relayMessagesTotal.toLocaleString() + 'm)</td>' +
-              '<td>' + formatBytes(r.serverBytesPerSec) + '/s (' + formatBytes(r.serverBytesTotal) + ')</td>' +
-              '<td>' + formatBytes(r.p2pBytesPerSec) + '/s (' + formatBytes(r.p2pBytesTotal) + ')</td>' +
-              '<td>' + formatBytes(r.mediaBytesPerSec) + '/s (' + formatBytes(r.mediaBytesTotal) + ')</td>' +
+              cols
+                .map((col) => {
+                  const cls = col.align === 'left' ? ' class="col-left"' : '';
+                  return '<td' + cls + '>' + col.render(r) + '</td>';
+                })
+                .join('') +
               '</tr>'
             );
           })
@@ -487,6 +885,14 @@ export function renderServerStatsPage(): string {
         document.getElementById('media-bw-total').textContent =
           formatBytes(s.mediaBytesTotal || 0) + ' total (audio/video P2P)';
 
+        document.getElementById('stored-bytes-total').textContent =
+          formatBytes(s.storedBytesTotal || 0);
+        document.getElementById('stored-events-total').textContent =
+          (s.storedEventsTotal || 0).toLocaleString() +
+          ' events · ' +
+          (s.storedRoomsTotal || 0).toLocaleString() +
+          ' rooms';
+
         document.getElementById('uptime-label').textContent =
           formatUptime(s.uptimeMs) + ' · Updated ' + new Date().toLocaleTimeString();
 
@@ -523,6 +929,35 @@ export function renderServerStatsPage(): string {
       function setStatus(kind, label) {
         document.getElementById('status-dot').className = 'dot ' + kind;
         document.getElementById('status-text').textContent = label;
+      }
+
+      function setupColumnPickerEvents() {
+        const picker = document.getElementById('col-picker');
+        const btn = document.getElementById('col-picker-btn');
+        const menu = document.getElementById('col-picker-menu');
+        const resetBtn = document.getElementById('col-reset-btn');
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const open = menu.hidden;
+          menu.hidden = !open;
+          btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        });
+        menu.addEventListener('click', (e) => e.stopPropagation());
+        document.addEventListener('click', () => {
+          if (!menu.hidden) {
+            menu.hidden = true;
+            btn.setAttribute('aria-expanded', 'false');
+          }
+        });
+        resetBtn.addEventListener('click', () => {
+          visibleColumns = defaultVisibleSet();
+          saveVisibleColumns();
+          renderColumnPicker();
+          renderOrigins(latestOriginRows);
+        });
+        if (picker) {
+          renderColumnPicker();
+        }
       }
 
       async function loadInitial() {
@@ -563,6 +998,8 @@ export function renderServerStatsPage(): string {
       }
 
       window.addEventListener('resize', renderLiveCharts);
+      setupColumnPickerEvents();
+      renderOrigins([]);
       loadInitial();
       connectStream();
     </script>

@@ -210,6 +210,9 @@ export interface BaseUrlStatsEntry {
   p2pBytesPerSec: number;
   mediaBytesTotal: number;
   mediaBytesPerSec: number;
+  storedRooms: number;
+  storedEvents: number;
+  storedBytes: number;
 }
 
 export interface ServerStatsSnapshot extends Omit<LiveStatsSnapshot, 'history'> {
@@ -218,6 +221,9 @@ export interface ServerStatsSnapshot extends Omit<LiveStatsSnapshot, 'history'> 
   relayBytesTotal: number;
   relayMessagesPerSec: number;
   relayBytesPerSec: number;
+  storedRoomsTotal: number;
+  storedEventsTotal: number;
+  storedBytesTotal: number;
   byBaseUrl: BaseUrlStatsEntry[];
   history?: ServerStatsPoint[];
 }

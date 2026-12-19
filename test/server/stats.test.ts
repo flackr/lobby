@@ -658,6 +658,9 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     const html = await htmlResp.text();
     expect(html).toContain('Lobby Admin Server Stats');
     expect(html).toContain('Server Relayed Traffic');
+    expect(html).toContain('Stored Data');
+    expect(html).toContain('col-picker-btn');
+    expect(html).toContain('toggleSort');
     expect(html).toContain('/ws?stream=serverstats');
 
     const streamUpdates: ServerStatsSnapshot[] = [];
@@ -723,6 +726,134 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
 
     adminWs.close();
     await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('tracks per-room stored_events and stored_bytes across events.commit and snapshot compaction and sums by base_url on /api/serverstats', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+      statsStreamIntervalMs: 0,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const persistedBaseUrl = 'https://persisted-storage.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      persistedBaseUrl,
+      'storage-alice',
+      'alice'
+    );
+    await lobbyDb.query(
+      `UPDATE users SET access_level = 'admin' WHERE username = $1;`,
+      ['storage-alice']
+    );
+
+    const roomA = await alice.sdk.createRoom({
+      name: 'Persisted Room A',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+    const roomB = await alice.sdk.createRoom({
+      name: 'Persisted Room B',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+    });
+
+    const joinedA = await alice.sdk.joinRoom({ roomId: roomA.id });
+    const joinedB = await alice.sdk.joinRoom({ roomId: roomB.id });
+    await Promise.all([joinedA.state.ready, joinedB.state.ready]);
+
+    // Commit several large ordered events to room A and one to room B.
+    for (let i = 0; i < 4; i++) {
+      await joinedA.state.ordered.history.push({
+        idx: i,
+        blob: 'x'.repeat(250),
+      });
+    }
+    await joinedB.state.ordered.note.set('room-b-payload');
+    await clock.advanceUntilIdle();
+
+    const beforeSnapRowA = await lobbyDb.query<{
+      stored_events: number;
+      stored_bytes: string | number;
+    }>(`SELECT stored_events, stored_bytes FROM rooms WHERE id = $1;`, [
+      roomA.id,
+    ]);
+    const beforeSnapRowB = await lobbyDb.query<{
+      stored_events: number;
+      stored_bytes: string | number;
+    }>(`SELECT stored_events, stored_bytes FROM rooms WHERE id = $1;`, [
+      roomB.id,
+    ]);
+    expect(beforeSnapRowA.rows[0].stored_events).toBe(4);
+    expect(Number(beforeSnapRowA.rows[0].stored_bytes)).toBeGreaterThan(1000);
+    expect(beforeSnapRowB.rows[0].stored_events).toBe(1);
+    expect(Number(beforeSnapRowB.rows[0].stored_bytes)).toBeGreaterThan(50);
+
+    // /api/serverstats sums stored rooms, events, and bytes across both rooms for persistedBaseUrl.
+    const statsBeforeSnap = (await (
+      await alice.uiClient.fetch(`${address}/api/serverstats`)
+    ).json()) as ServerStatsSnapshot;
+    const originBefore = statsBeforeSnap.byBaseUrl.find(
+      (r) => r.baseUrl === persistedBaseUrl
+    );
+    expect(originBefore).toBeDefined();
+    expect(originBefore!.storedRooms).toBe(2);
+    expect(originBefore!.storedEvents).toBe(5);
+    expect(originBefore!.storedBytes).toBe(
+      Number(beforeSnapRowA.rows[0].stored_bytes) +
+        Number(beforeSnapRowB.rows[0].stored_bytes)
+    );
+
+    // Replace large history with a tiny value, then commit a snapshot on room A:
+    // superseded room_events rows must be pruned and room A's stored_events/stored_bytes must shrink!
+    await joinedA.state.ordered.history.set([]);
+    await clock.advanceUntilIdle();
+    await joinedA.commitSnapshot();
+    await clock.advanceUntilIdle();
+
+    const remainingEventsA = await lobbyDb.query<{ event_type: string }>(
+      `SELECT event_type FROM room_events WHERE room_id = $1;`,
+      [roomA.id]
+    );
+    expect(remainingEventsA.rows.map((r) => r.event_type)).toEqual(['snapshot']);
+
+    const afterSnapRowA = await lobbyDb.query<{
+      stored_events: number;
+      stored_bytes: string | number;
+    }>(`SELECT stored_events, stored_bytes FROM rooms WHERE id = $1;`, [
+      roomA.id,
+    ]);
+    expect(afterSnapRowA.rows[0].stored_events).toBe(1);
+    expect(Number(afterSnapRowA.rows[0].stored_bytes)).toBeLessThan(
+      Number(beforeSnapRowA.rows[0].stored_bytes)
+    );
+
+    // Even after Alice leaves both rooms, /api/serverstats still reports the stored totals for persistedBaseUrl.
+    await Promise.all([joinedA.leave(), joinedB.leave()]);
+    await clock.advanceUntilIdle();
+
+    const statsAfterLeave = (await (
+      await alice.uiClient.fetch(`${address}/api/serverstats`)
+    ).json()) as ServerStatsSnapshot;
+    const originAfter = statsAfterLeave.byBaseUrl.find(
+      (r) => r.baseUrl === persistedBaseUrl
+    );
+    expect(originAfter).toBeDefined();
+    expect(originAfter!.activeGames).toBe(0);
+    expect(originAfter!.storedRooms).toBe(2);
+    expect(originAfter!.storedEvents).toBe(2); // 1 snapshot in A + 1 event in B
+    expect(originAfter!.storedBytes).toBe(
+      Number(afterSnapRowA.rows[0].stored_bytes) +
+        Number(beforeSnapRowB.rows[0].stored_bytes)
+    );
+    expect(statsAfterLeave.storedBytesTotal).toBeGreaterThanOrEqual(
+      originAfter!.storedBytes
+    );
+
     await server.close();
   });
 });

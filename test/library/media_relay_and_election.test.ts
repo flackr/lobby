@@ -1,4 +1,4 @@
-import { describe, expect, test } from '@jest/globals';
+import { beforeAll, describe, expect, test } from '@jest/globals';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
 import {
   LobbyClient,
@@ -14,7 +14,7 @@ import type {
 } from '../../src/common/interfaces.ts';
 import type { MockClock } from '../mock/clock.ts';
 import { MockEnvironment, type MockClient } from '../mock/environment.ts';
-import { clock, createLobbyServer } from '../mock/lobby.ts';
+import { clock, createLobbyServer, lobbyDb } from '../mock/lobby.ts';
 
 class MockTrack implements MediaStreamTrackLike {
   id: string;
@@ -215,6 +215,10 @@ async function createPlayer(
 }
 
 describe('Media retry, P2P media track relay, and connectivity-aware broadcaster election', () => {
+  beforeAll(async () => {
+    await lobbyDb.initialized;
+  }, 15_000);
+
   test('VoiceChat recovers from getUserMedia startup race and transient non-broadcaster media failure via PeerMesh retries', async () => {
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world, {

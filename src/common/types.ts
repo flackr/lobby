@@ -128,6 +128,8 @@ export interface RoomSummary {
   persistence_mode: PersistenceMode;
   broadcaster_epoch: number;
   play_time_ms?: number;
+  stored_events?: number;
+  stored_bytes?: number;
   active_players?: number;
   created_at: Date;
   updated_at: Date;

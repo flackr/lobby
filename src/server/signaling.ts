@@ -464,6 +464,41 @@ export class SignalingHandler {
       allBaseUrls.add(policy.base_url);
     }
 
+    const storageRes = await this.#config.db.query<{
+      base_url: string;
+      stored_rooms: string | number;
+      stored_events: string | number;
+      stored_bytes: string | number;
+    }>(
+      `SELECT COALESCE(base_url, '(direct)') AS base_url,
+              COUNT(*)::INTEGER AS stored_rooms,
+              COALESCE(SUM(stored_events), 0)::BIGINT AS stored_events,
+              COALESCE(SUM(stored_bytes), 0)::BIGINT AS stored_bytes
+       FROM rooms
+       GROUP BY COALESCE(base_url, '(direct)');`
+    );
+    const storageByBaseUrl = new Map<
+      string,
+      { storedRooms: number; storedEvents: number; storedBytes: number }
+    >();
+    let storedRoomsTotal = 0;
+    let storedEventsTotal = 0;
+    let storedBytesTotal = 0;
+    for (const row of storageRes.rows) {
+      const storedRooms = Number(row.stored_rooms ?? 0);
+      const storedEvents = Number(row.stored_events ?? 0);
+      const storedBytes = Number(row.stored_bytes ?? 0);
+      storageByBaseUrl.set(row.base_url, {
+        storedRooms,
+        storedEvents,
+        storedBytes,
+      });
+      allBaseUrls.add(row.base_url);
+      storedRoomsTotal += storedRooms;
+      storedEventsTotal += storedEvents;
+      storedBytesTotal += storedBytes;
+    }
+
     const byBaseUrl: BaseUrlStatsEntry[] = [];
     for (const baseUrl of allBaseUrls) {
       const traffic = this.#baseUrlStats.get(baseUrl);
@@ -492,6 +527,11 @@ export class SignalingHandler {
         activeGames: 0,
         activePlayers: 0,
       };
+      const storage = storageByBaseUrl.get(baseUrl) ?? {
+        storedRooms: 0,
+        storedEvents: 0,
+        storedBytes: 0,
+      };
       const approvalLevel =
         baseUrl === '(direct)'
           ? this.#config.roomsHandler.defaultApprovalLevel
@@ -516,6 +556,9 @@ export class SignalingHandler {
         p2pBytesPerSec: Number((p2p.bytes / windowSec).toFixed(2)),
         mediaBytesTotal: traffic?.mediaBytesTotal ?? 0,
         mediaBytesPerSec: Number((med.bytes / windowSec).toFixed(2)),
+        storedRooms: storage.storedRooms,
+        storedEvents: storage.storedEvents,
+        storedBytes: storage.storedBytes,
       });
     }
 
@@ -525,6 +568,9 @@ export class SignalingHandler {
       }
       if (b.activePlayers !== a.activePlayers) {
         return b.activePlayers - a.activePlayers;
+      }
+      if (b.storedBytes !== a.storedBytes) {
+        return b.storedBytes - a.storedBytes;
       }
       if (b.serverBytesTotal !== a.serverBytesTotal) {
         return b.serverBytesTotal - a.serverBytesTotal;
@@ -539,6 +585,9 @@ export class SignalingHandler {
       relayBytesTotal: this.#relayBytesTotal,
       relayMessagesPerSec: Number((relayWindowMsgs / windowSec).toFixed(2)),
       relayBytesPerSec: Number((relayWindowBytes / windowSec).toFixed(2)),
+      storedRoomsTotal,
+      storedEventsTotal,
+      storedBytesTotal,
       byBaseUrl,
     };
     if (options?.includeHistory) {
@@ -1959,6 +2008,7 @@ export class SignalingHandler {
     }
 
     const persistedIds: (string | number)[] = [];
+    let addedBytes = 0;
     for (const item of payload.events) {
       const eventType: RoomEventType = item.eventType || 'action';
       const eventData = {
@@ -1968,20 +2018,37 @@ export class SignalingHandler {
         payload: item.payload,
         signature: item.signature,
       };
-      const inserted = await this.#config.db.query<{ id: string | number }>(
+      const inserted = await this.#config.db.query<{
+        id: string | number;
+        bytes: string | number;
+      }>(
         `INSERT INTO room_events (room_id, user_id, event_type, event_data)
          VALUES ($1, $2, $3, $4::jsonb)
-         RETURNING id;`,
+         RETURNING id, octet_length(event_data::text) AS bytes;`,
         [roomState.roomId, item.senderId, eventType, JSON.stringify(eventData)]
       );
       persistedIds.push(inserted.rows[0].id);
+      addedBytes += Number(inserted.rows[0].bytes ?? 0);
       roomState.lastSeq = item.seq;
     }
 
     await this.#config.db.query(
-      `UPDATE rooms SET play_time_ms = $1, updated_at = now() WHERE id = $2;`,
-      [this.#getRoomPlayTime(roomState), roomState.roomId]
+      `UPDATE rooms
+       SET play_time_ms = $1,
+           stored_events = stored_events + $2,
+           stored_bytes = stored_bytes + $3,
+           updated_at = now()
+       WHERE id = $4;`,
+      [
+        this.#getRoomPlayTime(roomState),
+        persistedIds.length,
+        addedBytes,
+        roomState.roomId,
+      ]
     );
+    if (this.#serverStatsSubscribers.size > 0) {
+      void this.#broadcastServerStatsUpdate();
+    }
 
     this.#send<EventsCommittedPayload>(client.socket, {
       v: PROTOCOL_VERSION,
@@ -2065,13 +2132,42 @@ export class SignalingHandler {
        RETURNING id;`,
       [roomState.roomId, client.userId, JSON.stringify(snapshotData)]
     );
+    const snapshotEventId = inserted.rows[0].id;
     if (payload.lastSeq > roomState.lastSeq) {
       roomState.lastSeq = payload.lastSeq;
     }
+
+    // Prune superseded prior snapshots and events already folded into this snapshot.
     await this.#config.db.query(
-      `UPDATE rooms SET play_time_ms = $1, updated_at = now() WHERE id = $2;`,
+      `DELETE FROM room_events
+       WHERE room_id = $1
+         AND id < $2
+         AND (
+           event_type = 'snapshot'
+           OR COALESCE((event_data->>'seq')::BIGINT, 0) <= $3
+         );`,
+      [roomState.roomId, snapshotEventId, payload.lastSeq]
+    );
+
+    // Recompute exact stored_events & stored_bytes for this room so counters never drift.
+    await this.#config.db.query(
+      `UPDATE rooms
+       SET play_time_ms = $1,
+           stored_events = agg.event_count,
+           stored_bytes = agg.byte_total,
+           updated_at = now()
+       FROM (
+         SELECT COUNT(*)::INTEGER AS event_count,
+                COALESCE(SUM(octet_length(event_data::text)), 0)::BIGINT AS byte_total
+         FROM room_events
+         WHERE room_id = $2
+       ) agg
+       WHERE rooms.id = $2;`,
       [this.#getRoomPlayTime(roomState), roomState.roomId]
     );
+    if (this.#serverStatsSubscribers.size > 0) {
+      void this.#broadcastServerStatsUpdate();
+    }
 
     this.#send<SnapshotCommittedPayload>(client.socket, {
       v: PROTOCOL_VERSION,
@@ -2081,7 +2177,7 @@ export class SignalingHandler {
       payload: {
         epoch: roomState.epoch,
         lastSeq: payload.lastSeq,
-        snapshotEventId: inserted.rows[0].id,
+        snapshotEventId,
       },
     });
   }

@@ -257,6 +257,31 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 8,
+    description: 'Add stored_events and stored_bytes columns on rooms with backfill',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN stored_events INTEGER NOT NULL DEFAULT 0;`
+      );
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN stored_bytes BIGINT NOT NULL DEFAULT 0;`
+      );
+      await client.query(`
+        UPDATE rooms r
+        SET stored_events = agg.event_count,
+            stored_bytes = agg.byte_total
+        FROM (
+          SELECT room_id,
+                 COUNT(*)::INTEGER AS event_count,
+                 COALESCE(SUM(octet_length(event_data::text)), 0)::BIGINT AS byte_total
+          FROM room_events
+          GROUP BY room_id
+        ) agg
+        WHERE r.id = agg.room_id;
+      `);
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {

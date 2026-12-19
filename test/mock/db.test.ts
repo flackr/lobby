@@ -133,4 +133,58 @@ describe('database', () => {
 
     await db.close();
   });
+
+  test('Migration v8 backfills stored_events and stored_bytes from existing room_events', async () => {
+    const clock = new MockClock();
+    const db = new MockDB({ clock });
+
+    // Apply migrations 1..7 first.
+    await runMigrations(
+      db,
+      migrations.filter((m) => m.version <= 7)
+    );
+
+    const userRes = await db.query<{ id: number }>(
+      `INSERT INTO users (username, alias, created_ip_address)
+       VALUES ('mig-user', 'alice', '127.0.0.1')
+       RETURNING id;`
+    );
+    const userId = userRes.rows[0].id;
+    const roomRes = await db.query<{ id: number }>(
+      `INSERT INTO rooms (creator_user_id, url, base_url, name, persistence_mode)
+       VALUES ($1, 'https://mig.example/game', 'https://mig.example', 'Backfill Room', 'persisted')
+       RETURNING id;`,
+      [userId]
+    );
+    const roomId = roomRes.rows[0].id;
+    await db.query(
+      `INSERT INTO room_events (room_id, user_id, event_type, event_data)
+       VALUES ($1, $2, 'action', '{"seq":1,"payload":"hello"}'::jsonb),
+              ($1, $2, 'action', '{"seq":2,"payload":"world-longer"}'::jsonb);`,
+      [roomId, userId]
+    );
+    const expectedRes = await db.query<{ bytes: string }>(
+      `SELECT SUM(octet_length(event_data::text))::BIGINT AS bytes
+       FROM room_events WHERE room_id = $1;`,
+      [roomId]
+    );
+
+    // Now apply migration v8 and verify backfill accuracy.
+    const applied = await runMigrations(db, migrations);
+    expect(applied).toEqual([8]);
+
+    const roomAfter = await db.query<{
+      stored_events: number;
+      stored_bytes: string | number;
+    }>(
+      `SELECT stored_events, stored_bytes FROM rooms WHERE id = $1;`,
+      [roomId]
+    );
+    expect(roomAfter.rows[0].stored_events).toBe(2);
+    expect(Number(roomAfter.rows[0].stored_bytes)).toBe(
+      Number(expectedRes.rows[0].bytes)
+    );
+
+    await db.close();
+  });
 });
