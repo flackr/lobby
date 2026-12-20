@@ -865,6 +865,35 @@ export class Server {
           })
         );
         return;
+      } else if (req.url == '/api/user/upgrade' && req.method == 'POST') {
+        let body: Record<string, string>;
+        try {
+          body = await this.#parseBody(req);
+        } catch (err) {
+          console.error(err);
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: 'Invalid request body' }));
+          return;
+        }
+        const result = await this.#authHandler.upgradeGuestAccount(
+          requestIp(req),
+          session,
+          {
+            username: body.username || '',
+            password: body.password || '',
+            alias: body.alias !== undefined ? body.alias : null,
+            email: body.email !== undefined ? body.email : null,
+          }
+        );
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ message: result.message }));
+        return;
       } else if (req.url == '/api/verify' && req.method == 'POST') {
         if (!isFirstPartySession(session)) {
           res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });

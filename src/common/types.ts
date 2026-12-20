@@ -86,6 +86,7 @@ export interface UserKeyBundle {
 
 export type UserInfo = {
   user: User;
+  isGuest?: boolean;
   sessions: Session[];
   activeKey: UserKeyBundle | null;
   baseUrl?: string | null;

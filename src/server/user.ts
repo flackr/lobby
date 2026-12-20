@@ -36,6 +36,12 @@ export type RegistrationData = {
   publicKeyJwk: JsonWebKey | null;
   privateKeyJwk: JsonWebKey | null;
 };
+export type UpgradeAccountData = {
+  username: string;
+  password: string;
+  alias?: string | null;
+  email?: string | null;
+};
 export type LoginData = {
   username: string;
   password: string;
@@ -502,6 +508,174 @@ export class AuthenticationHandler {
         publicKeyJwk: sanitizedPublicKey,
         privateKeyJwk: privateKeyJwk!,
       },
+    };
+  }
+
+  async upgradeGuestAccount(
+    address: string,
+    session: Session,
+    data: UpgradeAccountData
+  ): Promise<RegistrationResult> {
+    if (!isFirstPartySession(session)) {
+      return {
+        resultCode: 403,
+        message: 'Forbidden: First-party session required',
+      };
+    }
+
+    const existingResult = await this.#config.db.query<
+      Pick<
+        User,
+        'id' | 'username' | 'alias' | 'hashed_password' | 'email' | 'verification_email'
+      >
+    >(
+      `SELECT id, username, alias, hashed_password, email, verification_email
+       FROM users WHERE id = $1;`,
+      [session.user_id]
+    );
+    if (existingResult.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+    const existing = existingResult.rows[0];
+    if (existing.hashed_password !== null) {
+      return {
+        resultCode: 409,
+        message: 'Account is already a full account',
+      };
+    }
+
+    const username = (data.username || '').trim();
+    const password = data.password || '';
+    const alias =
+      data.alias !== undefined && data.alias !== null && data.alias.trim().length > 0
+        ? data.alias.trim()
+        : existing.alias;
+    const email =
+      data.email !== undefined && data.email !== null && data.email.trim().length > 0
+        ? data.email.trim()
+        : null;
+
+    if (
+      username.length < 3 ||
+      username.length > 50 ||
+      !/^[a-zA-Z0-9_-]+$/.test(username) ||
+      username.toLowerCase().startsWith('user-')
+    ) {
+      return {
+        resultCode: 400,
+        message: 'Invalid username',
+      };
+    }
+    if (password.length < 6 || password.length > 128) {
+      return {
+        resultCode: 400,
+        message: 'Invalid password',
+      };
+    }
+    if (
+      email &&
+      (email.length > 255 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+    ) {
+      return {
+        resultCode: 400,
+        message: 'Invalid email address',
+      };
+    }
+    if (alias.length < 2 || alias.length > 50) {
+      return {
+        resultCode: 400,
+        message: 'Invalid alias',
+      };
+    }
+
+    // Check safe name if enabled (always allow default "Guest" alias).
+    if (this.#config.safeNames && alias.toLowerCase() !== 'guest') {
+      const safeNameCheck = await this.#config.db.query(
+        `SELECT 1 FROM safe_names WHERE name = $1;`,
+        [alias.toLowerCase()]
+      );
+      if (safeNameCheck.rows.length === 0) {
+        return {
+          resultCode: 400,
+          message: 'Alias is not allowed',
+        };
+      }
+    }
+
+    // Check whether username is already taken by another user.
+    const takenCheck = await this.#config.db.query<{ id: number }>(
+      `SELECT id FROM users WHERE username = $1 AND id <> $2;`,
+      [username, session.user_id]
+    );
+    if (takenCheck.rows.length > 0) {
+      return {
+        resultCode: 409,
+        message: 'Username is already taken',
+      };
+    }
+
+    if (email) {
+      const emailLimit = await this.#checkVerificationEmailLimits(address, email);
+      if (!emailLimit.allowed) {
+        return {
+          resultCode: 429,
+          message: emailLimit.message || 'Too many verification emails',
+        };
+      }
+    }
+
+    const hash = await bcrypt.hash(
+      password,
+      this.#config.bcryptSaltRounds ?? SALT_ROUNDS
+    );
+
+    let updated: { rows: { id: number }[] };
+    try {
+      updated = await this.#config.db.query<{ id: number }>(
+        `UPDATE users
+         SET username = $1,
+             hashed_password = $2,
+             alias = $3,
+             verification_email = $4,
+             active_at = now()
+         WHERE id = $5 AND hashed_password IS NULL
+         RETURNING id;`,
+        [
+          username,
+          hash,
+          alias,
+          email ?? existing.verification_email,
+          session.user_id,
+        ]
+      );
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === '23505') {
+        return {
+          resultCode: 409,
+          message: 'Username is already taken',
+        };
+      }
+      throw err;
+    }
+
+    if (updated.rows.length === 0) {
+      return {
+        resultCode: 409,
+        message: 'Account is already a full account',
+      };
+    }
+
+    if (email) {
+      await this.sendVerificationEmail(address, email, username);
+    }
+
+    return {
+      resultCode: 200,
+      message: 'Account upgraded successfully.',
     };
   }
 
@@ -980,8 +1154,9 @@ Enjoy!`;
   }
 
   async getUserInfo(session: Session): Promise<UserInfo> {
-    const userData = await this.#config.db.query<User>(
-      `SELECT id, email, username, alias, verification_email, created_ip_address, created_at, active_at
+    const userData = await this.#config.db.query<User & { is_guest: boolean }>(
+      `SELECT id, email, username, alias, verification_email, created_ip_address, created_at, active_at,
+              (hashed_password IS NULL) AS is_guest
       FROM users WHERE id = $1;`,
       [session.user_id]
     );
@@ -989,11 +1164,13 @@ Enjoy!`;
       throw new Error('User not found');
     }
 
+    const { is_guest: isGuest, ...userRow } = userData.rows[0];
     const activeKey = await this.#getActiveKeyBundle(session.user_id);
 
     if (!isFirstPartySession(session)) {
       return {
-        user: userData.rows[0],
+        user: userRow,
+        isGuest: Boolean(isGuest),
         sessions: [],
         activeKey,
         baseUrl: session.url ?? null,
@@ -1010,7 +1187,8 @@ Enjoy!`;
     );
 
     return {
-      user: userData.rows[0],
+      user: userRow,
+      isGuest: Boolean(isGuest),
       sessions: sessions.rows,
       activeKey,
       baseUrl: null,

@@ -151,6 +151,35 @@
                 </div>
               </dl>
 
+              <div id="upgrade-account-section" class="upgrade-account-box hidden">
+                <h3 class="upgrade-account-title">Upgrade to a Full Account</h3>
+                <p class="upgrade-account-desc">
+                  You're currently signed in as a guest on this browser only. Choose a username and password to use the <strong>same account on other devices</strong>, keep your friends and rooms, and avoid losing access if you clear your browser data.
+                </p>
+                <form id="upgrade-account-form" class="upgrade-account-form">
+                  <div>
+                    <label for="upgrade-username">Username</label>
+                    <input type="text" id="upgrade-username" name="username" autocomplete="username" placeholder="jane" required>
+                  </div>
+                  <div>
+                    <label for="upgrade-password">Password</label>
+                    <input type="password" id="upgrade-password" name="password" autocomplete="new-password" minlength="6" placeholder="********" required>
+                  </div>
+                  <div>
+                    <label for="upgrade-alias">Display Name</label>
+                    <input type="text" id="upgrade-alias" name="alias" autocomplete="given-name" placeholder="Jane" required>
+                  </div>
+                  <div>
+                    <label for="upgrade-email">Email Address (optional)</label>
+                    <input type="email" id="upgrade-email" name="email" autocomplete="email" placeholder="you@example.com">
+                  </div>
+                  <button type="submit" id="upgrade-account-btn" class="btn btn-primary btn-small">
+                    Upgrade Account
+                  </button>
+                </form>
+                <p id="upgrade-account-message" class="text-sm message"></p>
+              </div>
+
               <div id="verify-email-section" class="verify-email-box hidden">
                 <p id="verify-email-prompt" class="verify-email-prompt">
                   Your email address is not verified yet. Enter the verification code sent to your inbox, or request a new email.
@@ -252,6 +281,9 @@
 
           <p class="text-center text-sm text-gray-400" style="margin-top: 1.25rem; margin-bottom: 0;">
             <a href="#login" id="switch-account-link">Use a different account</a>
+          </p>
+          <p id="authorize-guest-upgrade-note" class="text-center text-xs text-gray-400 hidden" style="margin-top: 0.75rem; margin-bottom: 0;">
+            Signed in as a guest on this browser only. <a href="#profile" id="upgrade-account-link">Upgrade account</a> to use it on other devices.
           </p>
         </div>
       </section>

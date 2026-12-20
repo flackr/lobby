@@ -235,6 +235,41 @@ a:hover {
   color: var(--color-text-header);
 }
 
+.upgrade-account-box {
+  margin-top: 1.5rem;
+  padding: 1.25rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--color-primary);
+  background-color: var(--color-bg-primary);
+}
+.upgrade-account-title {
+  margin: 0 0 0.5rem 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+  color: var(--color-text-header);
+}
+.upgrade-account-desc {
+  margin: 0 0 1rem 0;
+  font-size: 0.875rem;
+  line-height: 1.45;
+  color: var(--color-secondary-text);
+}
+.upgrade-account-desc strong {
+  color: var(--color-text-header);
+}
+.upgrade-account-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.upgrade-account-form input {
+  box-sizing: border-box;
+}
+.upgrade-account-box .message {
+  margin: 0.75rem 0 0 0;
+  font-size: 0.875rem;
+}
+
 .verify-email-box {
   margin-top: 1.5rem;
   padding-top: 1.25rem;

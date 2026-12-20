@@ -635,4 +635,221 @@ describe('user management', () => {
 
     await server.close();
   });
+
+  test('Guest users can upgrade in place to a full account and sign in on another device', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server, transport } = createLobbyServer(world);
+    const address = await server.listen();
+
+    const guestDevice = world.createClient();
+    const otherDevice = world.createClient();
+    const existingUserClient = world.createClient();
+    const anonClient = world.createClient();
+
+    // Create another user so we can test duplicate-username rejection.
+    expect(
+      (
+        await tryCreate(existingUserClient, address, {
+          username: 'taken-upgrade-name',
+          password: 'supersecret',
+          alias: 'Bob',
+        })
+      ).status
+    ).toBe(200);
+
+    // 1. Register as a guest (no username, no password, no email).
+    const guestReg = await tryCreate(guestDevice, address, {
+      username: null,
+      password: null,
+      alias: 'Guest',
+      email: null,
+    });
+    expect(guestReg.status).toBe(200);
+    const guestRegBody = (await guestReg.json()) as {
+      key: UserKeyBundle;
+    };
+
+    const beforeResp = await guestDevice.fetch(`${address}/api/userinfo`);
+    expect(beforeResp.status).toBe(200);
+    const beforeInfo = (await beforeResp.json()) as UserInfo;
+    expect(beforeInfo.isGuest).toBe(true);
+    expect(beforeInfo.user.username).toBe(`user-${beforeInfo.user.id}`);
+    expect(beforeInfo.user.alias).toBe('Guest');
+    expect(beforeInfo.activeKey?.kid).toBe(guestRegBody.key.kid);
+
+    // Also obtain a delegated OAuth token for this guest to confirm delegated tokens cannot upgrade.
+    const authResp = await guestDevice.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: 'https://game.example/cb',
+        base_url: 'https://game.example',
+        scope: 'profile rooms',
+      }),
+    });
+    expect(authResp.status).toBe(200);
+    const { code } = (await authResp.json()) as { code: string };
+    const tokenResp = await anonClient.fetch(`${address}/api/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        code,
+        redirect_uri: 'https://game.example/cb',
+      }),
+    });
+    expect(tokenResp.status).toBe(200);
+    const { token: delegatedToken } = (await tokenResp.json()) as {
+      token: string;
+    };
+
+    // 2. Auth & validation checks.
+    expect(
+      (
+        await anonClient.fetch(`${address}/api/user/upgrade`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'upgraded-guest',
+            password: 'newpassword123',
+          }),
+        })
+      ).status
+    ).toBe(401);
+
+    expect(
+      (
+        await anonClient.fetch(`${address}/api/user/upgrade`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${delegatedToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            username: 'upgraded-guest',
+            password: 'newpassword123',
+          }),
+        })
+      ).status
+    ).toBe(403);
+
+    // Reserved user-* username rejected (400).
+    expect(
+      (
+        await guestDevice.fetch(`${address}/api/user/upgrade`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'user-999',
+            password: 'newpassword123',
+          }),
+        })
+      ).status
+    ).toBe(400);
+
+    // Short password rejected (400).
+    expect(
+      (
+        await guestDevice.fetch(`${address}/api/user/upgrade`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'upgraded-guest',
+            password: '123',
+          }),
+        })
+      ).status
+    ).toBe(400);
+
+    // Unsafe alias rejected (400).
+    expect(
+      (
+        await guestDevice.fetch(`${address}/api/user/upgrade`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'upgraded-guest',
+            password: 'newpassword123',
+            alias: 'NotInSafeNames',
+          }),
+        })
+      ).status
+    ).toBe(400);
+
+    // Taken username rejected (409).
+    expect(
+      (
+        await guestDevice.fetch(`${address}/api/user/upgrade`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'taken-upgrade-name',
+            password: 'newpassword123',
+            alias: 'Alice',
+          }),
+        })
+      ).status
+    ).toBe(409);
+
+    // 3. Successful upgrade preserving user ID, keys, and sessions + sending verification email.
+    const upgradeForm = new FormData();
+    upgradeForm.set('username', 'upgraded-guest');
+    upgradeForm.set('password', 'newpassword123');
+    upgradeForm.set('alias', 'Alice');
+    upgradeForm.set('email', 'upgraded-guest@example.com');
+    const upgradeResp = await guestDevice.fetch(`${address}/api/user/upgrade`, {
+      method: 'POST',
+      body: upgradeForm,
+    });
+    expect(upgradeResp.status).toBe(200);
+
+    const afterResp = await guestDevice.fetch(`${address}/api/userinfo`);
+    expect(afterResp.status).toBe(200);
+    const afterInfo = (await afterResp.json()) as UserInfo;
+    expect(afterInfo.isGuest).toBe(false);
+    expect(afterInfo.user.id).toBe(beforeInfo.user.id);
+    expect(afterInfo.user.username).toBe('upgraded-guest');
+    expect(afterInfo.user.alias).toBe('Alice');
+    expect(afterInfo.user.verification_email).toBe('upgraded-guest@example.com');
+    expect(afterInfo.activeKey).toEqual(beforeInfo.activeKey);
+    // Existing sessions (first-party + game session) remain intact.
+    expect(afterInfo.sessions.length).toBeGreaterThanOrEqual(2);
+
+    // Verification email was sent and can be verified.
+    const mail = transport.getLastMail();
+    expect(mail).not.toBeNull();
+    expect(mail!.to).toBe('upgraded-guest@example.com');
+
+    // 4. Another device can now log into the exact same account & receive the same key!
+    const loginResp = await tryLogin(
+      otherDevice,
+      address,
+      'upgraded-guest',
+      'newpassword123'
+    );
+    expect(loginResp.status).toBe(200);
+    const loginBody = (await loginResp.json()) as { key: UserKeyBundle };
+    expect(loginBody.key).toEqual(guestRegBody.key);
+
+    const otherInfoResp = await otherDevice.fetch(`${address}/api/userinfo`);
+    const otherInfo = (await otherInfoResp.json()) as UserInfo;
+    expect(otherInfo.user.id).toBe(beforeInfo.user.id);
+    expect(otherInfo.isGuest).toBe(false);
+
+    // 5. Already-upgraded account cannot be upgraded again (409).
+    expect(
+      (
+        await guestDevice.fetch(`${address}/api/user/upgrade`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            username: 'another-name',
+            password: 'newpassword123',
+          }),
+        })
+      ).status
+    ).toBe(409);
+
+    await server.close();
+  });
 });

@@ -121,7 +121,9 @@ async function renderProfileScreen() {
   const emailEl = document.getElementById('profile-email');
   const idEl = document.getElementById('profile-user-id');
   if (nameEl) {
-    nameEl.textContent = `${userInfo.user.alias} (@${userInfo.user.username})`;
+    nameEl.textContent = userInfo.isGuest
+      ? `${userInfo.user.alias} (Guest)`
+      : `${userInfo.user.alias} (@${userInfo.user.username})`;
   }
   if (emailEl) {
     emailEl.textContent =
@@ -132,6 +134,21 @@ async function renderProfileScreen() {
   }
   if (idEl) {
     idEl.textContent = String(userInfo.user.id);
+  }
+  const upgradeSection = document.getElementById('upgrade-account-section');
+  const upgradeAliasInput = document.getElementById(
+    'upgrade-alias'
+  ) as HTMLInputElement | null;
+  const upgradeMessage = document.getElementById('upgrade-account-message');
+  if (upgradeSection) {
+    upgradeSection.classList.toggle('hidden', !userInfo.isGuest);
+  }
+  if (upgradeAliasInput && userInfo.isGuest && !upgradeAliasInput.value) {
+    upgradeAliasInput.value = userInfo.user.alias;
+  }
+  if (upgradeMessage && !userInfo.isGuest) {
+    upgradeMessage.textContent = '';
+    upgradeMessage.classList.remove('error');
   }
   pendingVerificationEmail = userInfo.user.verification_email || null;
   const verifySection = document.getElementById('verify-email-section');
@@ -324,6 +341,12 @@ async function renderAuthorizeScreen() {
 
   if (titleEl) {
     titleEl.textContent = `Continue as ${userInfo.user.alias}`;
+  }
+  const guestUpgradeNote = document.getElementById(
+    'authorize-guest-upgrade-note'
+  );
+  if (guestUpgradeNote) {
+    guestUpgradeNote.classList.toggle('hidden', !userInfo.isGuest);
   }
 
   if (pendingAuthRequest) {
@@ -569,6 +592,52 @@ function initializeUI() {
     pendingAuthRequest = null;
     deliverAuthResult(req, params);
   });
+
+  // Upgrade guest account form
+  const upgradeForm = document.getElementById(
+    'upgrade-account-form'
+  ) as HTMLFormElement | null;
+  if (upgradeForm) {
+    upgradeForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const messageEl = document.getElementById('upgrade-account-message');
+      const submitBtn = document.getElementById(
+        'upgrade-account-btn'
+      ) as HTMLButtonElement | null;
+      if (messageEl) {
+        messageEl.textContent = '';
+        messageEl.classList.remove('error');
+      }
+      if (submitBtn) submitBtn.disabled = true;
+      upgradeForm.classList.add('loading');
+      try {
+        const formData = new FormData(upgradeForm);
+        const response = await fetch('/api/user/upgrade', {
+          method: 'POST',
+          body: formData,
+        });
+        if (!response.ok) {
+          if (messageEl) {
+            messageEl.classList.add('error');
+            messageEl.textContent = await readErrorMessage(
+              response,
+              'Could not upgrade account.'
+            );
+          }
+          return;
+        }
+        upgradeForm.reset();
+        if (pendingAuthRequest) {
+          navigateAfterAuth();
+        } else {
+          await renderProfileScreen();
+        }
+      } finally {
+        upgradeForm.classList.remove('loading');
+        if (submitBtn) submitBtn.disabled = false;
+      }
+    });
+  }
 
   // Email verification & resend
   const verifyForm = document.getElementById(
