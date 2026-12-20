@@ -22,6 +22,7 @@ import {
   renderAdminAuthErrorPage,
   renderServerStatsPage,
 } from './server_stats_page.ts';
+import { renderAdminUsersPage } from './admin_users_page.ts';
 import { MaintenanceHandler } from './maintenance.ts';
 import {
   VALID_APPROVAL_LEVELS,
@@ -29,6 +30,8 @@ import {
   type KeyAlgorithm,
   type PersistenceMode,
   type RoomVisibility,
+  type Session,
+  type UserAccessLevel,
 } from '../common/types.ts';
 
 // Default backlog size for http server listen calls.
@@ -410,7 +413,7 @@ export class Server {
     res: ServerResponseInterface | http.ServerResponse,
     headers: { [key: string]: number | string },
     isHtml: boolean = false
-  ): Promise<boolean> {
+  ): Promise<Session | null> {
     const token = this.#extractAuthToken(req);
     const session = await this.#authHandler.getSession(requestIp(req), token);
     if (!session) {
@@ -424,7 +427,7 @@ export class Server {
         res.writeHead(401, { ...headers, 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ message: 'Unauthorized' }));
       }
-      return false;
+      return null;
     }
     const isAdmin = await this.#authHandler.isAdminSession(session);
     if (!isAdmin) {
@@ -440,9 +443,9 @@ export class Server {
           JSON.stringify({ message: 'Forbidden: Admin access required' })
         );
       }
-      return false;
+      return null;
     }
-    return true;
+    return session;
   }
 
   #handleRequest = async (
@@ -489,6 +492,238 @@ export class Server {
       });
       res.end(JSON.stringify(usage));
       return;
+    }
+    if ((reqPath === '/admin' || reqPath === '/admin/') && req.method === 'GET') {
+      if (!(await this.#requireAdminSession(req, res, headers, true))) {
+        return;
+      }
+      res.writeHead(302, { ...headers, Location: '/admin/stats' });
+      res.end();
+      return;
+    }
+    if (
+      (reqPath === '/admin/users' || reqPath === '/admin/users/') &&
+      req.method === 'GET'
+    ) {
+      if (!(await this.#requireAdminSession(req, res, headers, true))) {
+        return;
+      }
+      res.writeHead(200, {
+        ...headers,
+        'Content-Type': 'text/html; charset=utf-8',
+      });
+      res.end(renderAdminUsersPage());
+      return;
+    }
+    if (reqPath === '/api/admin/users' && req.method === 'GET') {
+      if (!(await this.#requireAdminSession(req, res, headers))) {
+        return;
+      }
+      const parsedUrl = new URL(req.url || '/', 'http://localhost');
+      const pageParam = parseInt(parsedUrl.searchParams.get('page') || '1', 10);
+      const pageSizeParam = parseInt(
+        parsedUrl.searchParams.get('pageSize') || '50',
+        10
+      );
+      const result = await this.#authHandler.adminListUsers({
+        search: parsedUrl.searchParams.get('search') || '',
+        filter: parsedUrl.searchParams.get('filter') || 'all',
+        sort: parsedUrl.searchParams.get('sort') || 'active',
+        dir: parsedUrl.searchParams.get('dir') || 'desc',
+        page: Number.isFinite(pageParam) ? pageParam : 1,
+        pageSize: Number.isFinite(pageSizeParam) ? pageSizeParam : 50,
+        onlinePresence: this.#signalingHandler.getOnlineUserPresence(),
+      });
+      res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result));
+      return;
+    }
+    const adminUserMatch = reqPath.match(
+      /^\/api\/admin\/users\/(\d+)(?:\/(password|ban|access-level|profile|revoke-sessions))?$/
+    );
+    if (adminUserMatch) {
+      const targetUserId = parseInt(adminUserMatch[1], 10);
+      const action = adminUserMatch[2];
+      if (!action && req.method === 'GET') {
+        if (!(await this.#requireAdminSession(req, res, headers))) {
+          return;
+        }
+        const detail = await this.#authHandler.adminGetUserDetail(
+          targetUserId,
+          this.#signalingHandler.getOnlineUserPresence()
+        );
+        if (!detail) {
+          res.writeHead(404, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: 'User not found' }));
+          return;
+        }
+        res.writeHead(200, { ...headers, 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(detail));
+        return;
+      }
+      if (!action && req.method === 'DELETE') {
+        const adminSession = await this.#requireAdminSession(req, res, headers);
+        if (!adminSession) return;
+        const parsedUrl = new URL(req.url || '/', 'http://localhost');
+        const force =
+          parsedUrl.searchParams.get('force') === 'true' ||
+          parsedUrl.searchParams.get('force') === '1';
+        this.#signalingHandler.disconnectUser(
+          targetUserId,
+          'Account deleted by admin'
+        );
+        const result = await this.#authHandler.adminDeleteUser(
+          adminSession.user_id,
+          targetUserId,
+          {
+            force,
+            onEvictRoom: (roomId) => {
+              this.#signalingHandler.evictRoom(
+                roomId,
+                'Room removed with deleted user',
+                { clearTraffic: true }
+              );
+            },
+          }
+        );
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(JSON.stringify({ message: result.message }));
+        return;
+      }
+      if (action && req.method === 'POST') {
+        const adminSession = await this.#requireAdminSession(req, res, headers);
+        if (!adminSession) return;
+        let body: Record<string, string>;
+        try {
+          body = await this.#parseBody(req);
+        } catch {
+          res.writeHead(400, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: 'Invalid request body' }));
+          return;
+        }
+        if (action === 'password') {
+          const revokeSessions =
+            body.revokeSessions === 'true' || body.revokeSessions === '1';
+          const result = await this.#authHandler.adminSetUserPassword(
+            targetUserId,
+            body.password || '',
+            { revokeSessions }
+          );
+          if (result.resultCode === 200 && revokeSessions) {
+            this.#signalingHandler.disconnectUser(
+              targetUserId,
+              'Password reset by admin'
+            );
+          }
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify({
+              message: result.message,
+              revokedSessions: result.revokedSessions,
+            })
+          );
+          return;
+        }
+        if (action === 'ban') {
+          const banned = body.banned === 'true' || body.banned === '1';
+          const result = await this.#authHandler.adminSetUserBan(
+            adminSession.user_id,
+            targetUserId,
+            banned,
+            body.reason !== undefined ? body.reason : null
+          );
+          if (result.resultCode === 200 && banned) {
+            this.#signalingHandler.disconnectUser(
+              targetUserId,
+              'Account suspended'
+            );
+          }
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: result.message }));
+          return;
+        }
+        if (action === 'access-level') {
+          const result = await this.#authHandler.adminSetUserAccessLevel(
+            adminSession.user_id,
+            targetUserId,
+            (body.accessLevel || '') as UserAccessLevel
+          );
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: result.message }));
+          return;
+        }
+        if (action === 'profile') {
+          const result = await this.#authHandler.adminUpdateUserProfile(
+            targetUserId,
+            {
+              alias: body.alias !== undefined ? body.alias : undefined,
+              verifyEmail:
+                body.verifyEmail === 'true' || body.verifyEmail === '1',
+              clearPendingEmail:
+                body.clearPendingEmail === 'true' ||
+                body.clearPendingEmail === '1',
+            }
+          );
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: result.message }));
+          return;
+        }
+        if (action === 'revoke-sessions') {
+          const sessionId =
+            body.sessionId !== undefined && body.sessionId !== ''
+              ? parseInt(body.sessionId, 10)
+              : undefined;
+          const result = await this.#authHandler.adminRevokeUserSessions(
+            targetUserId,
+            Number.isFinite(sessionId) ? sessionId : undefined
+          );
+          if (result.resultCode === 200) {
+            if (sessionId !== undefined && Number.isFinite(sessionId)) {
+              this.#signalingHandler.disconnectSession(
+                sessionId,
+                'Session revoked by admin'
+              );
+            } else {
+              this.#signalingHandler.disconnectUser(
+                targetUserId,
+                'Signed out by admin'
+              );
+            }
+          }
+          res.writeHead(result.resultCode, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify({
+              message: result.message,
+              revokedCount: result.revokedCount,
+            })
+          );
+          return;
+        }
+      }
     }
     if (
       (reqPath === '/admin/stats' ||

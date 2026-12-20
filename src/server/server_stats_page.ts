@@ -491,13 +491,31 @@ export function renderServerStatsPage(): string {
         color: var(--muted);
         border-color: var(--muted);
       }
-      .nav-link {
-        color: var(--blue);
-        text-decoration: none;
-        font-size: 0.875rem;
-        font-weight: 600;
+      .admin-nav {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.35rem;
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        padding: 0.2rem 0.35rem;
       }
-      .nav-link:hover { text-decoration: underline; }
+      .nav-link {
+        color: var(--muted);
+        text-decoration: none;
+        font-size: 0.84rem;
+        font-weight: 600;
+        padding: 0.25rem 0.65rem;
+        border-radius: 999px;
+      }
+      .nav-link:hover {
+        color: var(--text);
+        background: rgba(255, 255, 255, 0.06);
+      }
+      .nav-link.active {
+        color: #ffffff;
+        background: rgba(88, 166, 255, 0.22);
+      }
       .empty-row {
         text-align: center !important;
         color: var(--muted);
@@ -513,7 +531,11 @@ export function renderServerStatsPage(): string {
           <div class="sub" id="uptime-label">Connecting to admin stream...</div>
         </div>
         <div class="header-right">
-          <a class="nav-link" href="/stats">Public /stats</a>
+          <nav class="admin-nav" aria-label="Admin navigation">
+            <a class="nav-link active" href="/admin/stats">Stats</a>
+            <a class="nav-link" href="/admin/users">Users</a>
+            <a class="nav-link" href="/stats">Public /stats</a>
+          </nav>
           <div class="status-pill">
             <span>Default Policy:</span>
             <span id="default-policy-badge" class="badge badge-relayed">relayed</span>

@@ -47,6 +47,7 @@ import {
   WS_CLOSE_UNSUPPORTED_VERSION,
 } from '../common/protocol.ts';
 import type {
+  AdminOnlineRoomEntry,
   PersistenceMode,
   RoomEventType,
   RoomSummary,
@@ -648,6 +649,86 @@ export class SignalingHandler {
       this.#roomTrafficStats.delete(roomId);
     }
     this.#broadcastStatsUpdate();
+  }
+
+  /**
+   * Returns a snapshot of currently connected signaling WebSocket users and
+   * which rooms each user is actively participating in.
+   */
+  getOnlineUserPresence(): Map<
+    number,
+    { connections: number; rooms: AdminOnlineRoomEntry[] }
+  > {
+    const result = new Map<
+      number,
+      { connections: number; rooms: AdminOnlineRoomEntry[] }
+    >();
+    for (const client of this.#clients.values()) {
+      if (client.closed) continue;
+      let entry = result.get(client.userId);
+      if (!entry) {
+        entry = { connections: 0, rooms: [] };
+        result.set(client.userId, entry);
+      }
+      entry.connections += 1;
+      for (const roomId of client.rooms) {
+        const roomState = this.#rooms.get(roomId);
+        if (!roomState) continue;
+        const alreadyListed = entry.rooms.some((r) => r.roomId === roomId);
+        if (!alreadyListed) {
+          entry.rooms.push({
+            roomId,
+            baseUrl: roomState.baseUrl,
+            isBroadcaster: roomState.broadcasterClientId === client.clientId,
+          });
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Force-disconnects all active signaling WebSockets belonging to `userId`.
+   */
+  disconnectUser(
+    userId: number,
+    reason: string = 'Disconnected by admin'
+  ): number {
+    let closedCount = 0;
+    for (const client of Array.from(this.#clients.values())) {
+      if (client.userId !== userId || client.closed) continue;
+      closedCount += 1;
+      if (client.socket.readyState === 0 || client.socket.readyState === 1) {
+        try {
+          client.socket.close(WS_CLOSE_FORBIDDEN, reason);
+        } catch {
+          // Ignore close errors on dead socket.
+        }
+      }
+    }
+    return closedCount;
+  }
+
+  /**
+   * Force-disconnects any active signaling WebSockets authenticated with `sessionId`.
+   */
+  disconnectSession(
+    sessionId: number,
+    reason: string = 'Session revoked'
+  ): number {
+    let closedCount = 0;
+    for (const client of Array.from(this.#clients.values())) {
+      if (client.session.id !== sessionId || client.closed) continue;
+      closedCount += 1;
+      if (client.socket.readyState === 0 || client.socket.readyState === 1) {
+        try {
+          client.socket.close(WS_CLOSE_UNAUTHORIZED, reason);
+        } catch {
+          // Ignore close errors on dead socket.
+        }
+      }
+    }
+    return closedCount;
   }
 
   #getOrCreateRoomTrafficStats(

@@ -292,6 +292,18 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 10,
+    description: 'Add banned_at and ban_reason columns on users for admin moderation',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE users ADD COLUMN banned_at TIMESTAMP WITH TIME ZONE NULL;`
+      );
+      await client.query(
+        `ALTER TABLE users ADD COLUMN ban_reason TEXT NULL;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {

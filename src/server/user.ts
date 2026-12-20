@@ -4,9 +4,17 @@ import { getRowCount, type PGInterface } from './types.ts';
 import type { TransportInterface, LimitsConfig } from './server.ts';
 import { randomBytes } from 'crypto';
 import type {
+  AdminOnlineRoomEntry,
+  AdminUserDetailResponse,
+  AdminUserEntry,
+  AdminUserRoomItem,
+  AdminUsersListResponse,
+  AdminUsersSummary,
   AuthScope,
   AuthTokenResponse,
   KeyAlgorithm,
+  PersistenceMode,
+  RoomVisibility,
   UserAccessLevel,
   UserInfo,
   User,
@@ -790,10 +798,14 @@ Enjoy!`;
       return null;
     }
     const session = await this.#config.db.query<Session>(
-      `UPDATE sessions
+      `UPDATE sessions s
        SET updated_at = now(), active_ip_address = $2
-       WHERE session_key = $1 AND updated_at >= now() - INTERVAL '7 days'
-       RETURNING *;`,
+       FROM users u
+       WHERE s.session_key = $1
+         AND s.updated_at >= now() - INTERVAL '7 days'
+         AND u.id = s.user_id
+         AND u.banned_at IS NULL
+       RETURNING s.*;`,
       [sessionId, address]
     );
     if (session.rows.length === 0) {
@@ -880,6 +892,14 @@ Enjoy!`;
       };
     }
     const user = userResult.rows[0];
+    if (user.banned_at) {
+      return {
+        resultCode: 403,
+        message: user.ban_reason
+          ? `Account is suspended: ${user.ban_reason}`
+          : 'Account is suspended',
+      };
+    }
     const sessionId = generateSessionId();
     const session = await this.#config.db.query<Session>(
       `INSERT INTO sessions (session_key, user_id, created_at, active_ip_address, updated_at)
@@ -1102,14 +1122,23 @@ Enjoy!`;
     }
 
     const userResult = await this.#config.db.query<
-      Pick<User, 'id' | 'username' | 'alias'>
-    >(`SELECT id, username, alias FROM users WHERE id = $1;`, [
-      authCode.user_id,
-    ]);
+      Pick<User, 'id' | 'username' | 'alias' | 'banned_at' | 'ban_reason'>
+    >(
+      `SELECT id, username, alias, banned_at, ban_reason FROM users WHERE id = $1;`,
+      [authCode.user_id]
+    );
     if (userResult.rows.length === 0) {
       return {
         resultCode: 400,
         message: 'User not found',
+      };
+    }
+    if (userResult.rows[0].banned_at) {
+      return {
+        resultCode: 403,
+        message: userResult.rows[0].ban_reason
+          ? `Account is suspended: ${userResult.rows[0].ban_reason}`
+          : 'Account is suspended',
       };
     }
 
@@ -1135,7 +1164,11 @@ Enjoy!`;
         tokenType: 'Bearer',
         baseUrl: authCode.base_url,
         scopes: authCode.scopes,
-        user: userResult.rows[0],
+        user: {
+          id: userResult.rows[0].id,
+          username: userResult.rows[0].username,
+          alias: userResult.rows[0].alias,
+        },
         key,
         serverTime: Number(authCode.server_time),
       },
@@ -1196,5 +1229,704 @@ Enjoy!`;
     };
   }
 
+  // ---------------- Admin User Management ----------------
 
+  async adminListUsers(options?: {
+    search?: string;
+    filter?: string;
+    sort?: string;
+    dir?: string;
+    page?: number;
+    pageSize?: number;
+    onlinePresence?: Map<
+      number,
+      { connections: number; rooms: AdminOnlineRoomEntry[] }
+    >;
+  }): Promise<AdminUsersListResponse> {
+    const rawSearch = (options?.search || '').trim();
+    const searchExact = rawSearch.length > 0 ? rawSearch : null;
+    const escapedLike = rawSearch
+      .replace(/\\/g, '\\\\')
+      .replace(/%/g, '\\%')
+      .replace(/_/g, '\\_');
+    const searchLike = rawSearch.length > 0 ? `%${escapedLike}%` : null;
+
+    const validFilters = [
+      'all',
+      'full',
+      'guest',
+      'admin',
+      'verified',
+      'unverified',
+      'banned',
+      'online',
+    ];
+    const filter =
+      options?.filter && validFilters.includes(options.filter)
+        ? options.filter
+        : 'all';
+
+    const validSortFields = ['active', 'created', 'username', 'id'];
+    const sortField =
+      options?.sort && validSortFields.includes(options.sort)
+        ? options.sort
+        : 'active';
+    const sortDir = options?.dir === 'asc' ? 'asc' : 'desc';
+    const sortKey = `${sortField}_${sortDir}`;
+
+    const pageSize = Math.min(
+      200,
+      Math.max(1, Math.floor(options?.pageSize ?? 50))
+    );
+    const page = Math.max(1, Math.floor(options?.page ?? 1));
+    const offset = (page - 1) * pageSize;
+
+    const presence = options?.onlinePresence ?? new Map();
+    const onlineUserIds = Array.from(presence.keys());
+
+    const summaryRes = await this.#config.db.query<{
+      total_users: string | number;
+      full_users: string | number;
+      guest_users: string | number;
+      verified_users: string | number;
+      admin_users: string | number;
+      banned_users: string | number;
+      active_24h: string | number;
+    }>(
+      `SELECT
+         COUNT(*) AS total_users,
+         COUNT(*) FILTER (WHERE hashed_password IS NOT NULL) AS full_users,
+         COUNT(*) FILTER (WHERE hashed_password IS NULL) AS guest_users,
+         COUNT(*) FILTER (WHERE email IS NOT NULL) AS verified_users,
+         COUNT(*) FILTER (WHERE access_level = 'admin') AS admin_users,
+         COUNT(*) FILTER (WHERE banned_at IS NOT NULL) AS banned_users,
+         COUNT(*) FILTER (WHERE active_at >= now() - INTERVAL '24 hours') AS active_24h
+       FROM users;`
+    );
+    const sRow = summaryRes.rows[0];
+    const summary: AdminUsersSummary = {
+      totalUsers: Number(sRow?.total_users ?? 0),
+      fullUsers: Number(sRow?.full_users ?? 0),
+      guestUsers: Number(sRow?.guest_users ?? 0),
+      verifiedUsers: Number(sRow?.verified_users ?? 0),
+      adminUsers: Number(sRow?.admin_users ?? 0),
+      bannedUsers: Number(sRow?.banned_users ?? 0),
+      active24h: Number(sRow?.active_24h ?? 0),
+      onlineUsers: onlineUserIds.length,
+    };
+
+    const countRes = await this.#config.db.query<{ total: string | number }>(
+      `SELECT COUNT(*) AS total
+       FROM users u
+       WHERE (
+         $1::text IS NULL
+         OR CAST(u.id AS TEXT) = $1
+         OR u.username ILIKE $2 ESCAPE '\\'
+         OR u.alias ILIKE $2 ESCAPE '\\'
+         OR COALESCE(u.email, '') ILIKE $2 ESCAPE '\\'
+         OR COALESCE(u.verification_email, '') ILIKE $2 ESCAPE '\\'
+         OR host(u.created_ip_address) ILIKE $2 ESCAPE '\\'
+       )
+       AND (
+         $3::text = 'all'
+         OR ($3 = 'full' AND u.hashed_password IS NOT NULL)
+         OR ($3 = 'guest' AND u.hashed_password IS NULL)
+         OR ($3 = 'admin' AND u.access_level = 'admin')
+         OR ($3 = 'verified' AND u.email IS NOT NULL)
+         OR ($3 = 'unverified' AND u.email IS NULL)
+         OR ($3 = 'banned' AND u.banned_at IS NOT NULL)
+         OR ($3 = 'online' AND u.id = ANY($4::integer[]))
+       );`,
+      [searchExact, searchLike, filter, onlineUserIds]
+    );
+    const totalMatching = Number(countRes.rows[0]?.total ?? 0);
+
+    const rowsRes = await this.#config.db.query<{
+      id: number;
+      username: string;
+      alias: string;
+      email: string | null;
+      verification_email: string | null;
+      access_level: UserAccessLevel;
+      is_guest: boolean;
+      banned_at: Date | string | null;
+      ban_reason: string | null;
+      created_ip: string;
+      created_at: Date | string;
+      active_at: Date | string;
+      session_count: string | number;
+      rooms_created: string | number;
+    }>(
+      `SELECT
+         u.id,
+         u.username,
+         u.alias,
+         u.email,
+         u.verification_email,
+         u.access_level,
+         (u.hashed_password IS NULL) AS is_guest,
+         u.banned_at,
+         u.ban_reason,
+         host(u.created_ip_address) AS created_ip,
+         u.created_at,
+         u.active_at,
+         (
+           SELECT COUNT(*)
+           FROM sessions s
+           WHERE s.user_id = u.id
+             AND s.updated_at >= now() - INTERVAL '7 days'
+         ) AS session_count,
+         (
+           SELECT COUNT(*)
+           FROM rooms r
+           WHERE r.creator_user_id = u.id
+         ) AS rooms_created
+       FROM users u
+       WHERE (
+         $1::text IS NULL
+         OR CAST(u.id AS TEXT) = $1
+         OR u.username ILIKE $2 ESCAPE '\\'
+         OR u.alias ILIKE $2 ESCAPE '\\'
+         OR COALESCE(u.email, '') ILIKE $2 ESCAPE '\\'
+         OR COALESCE(u.verification_email, '') ILIKE $2 ESCAPE '\\'
+         OR host(u.created_ip_address) ILIKE $2 ESCAPE '\\'
+       )
+       AND (
+         $3::text = 'all'
+         OR ($3 = 'full' AND u.hashed_password IS NOT NULL)
+         OR ($3 = 'guest' AND u.hashed_password IS NULL)
+         OR ($3 = 'admin' AND u.access_level = 'admin')
+         OR ($3 = 'verified' AND u.email IS NOT NULL)
+         OR ($3 = 'unverified' AND u.email IS NULL)
+         OR ($3 = 'banned' AND u.banned_at IS NOT NULL)
+         OR ($3 = 'online' AND u.id = ANY($4::integer[]))
+       )
+       ORDER BY
+         CASE WHEN $5 = 'id_asc' THEN u.id END ASC,
+         CASE WHEN $5 = 'id_desc' THEN u.id END DESC,
+         CASE WHEN $5 = 'username_asc' THEN lower(u.username) END ASC,
+         CASE WHEN $5 = 'username_desc' THEN lower(u.username) END DESC,
+         CASE WHEN $5 = 'created_asc' THEN u.created_at END ASC,
+         CASE WHEN $5 = 'created_desc' THEN u.created_at END DESC,
+         CASE WHEN $5 = 'active_asc' THEN u.active_at END ASC,
+         CASE WHEN $5 = 'active_desc' THEN u.active_at END DESC,
+         u.id DESC
+       LIMIT $6 OFFSET $7;`,
+      [searchExact, searchLike, filter, onlineUserIds, sortKey, pageSize, offset]
+    );
+
+    const toIso = (v: Date | string | null | undefined): string | null =>
+      v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString();
+
+    const users: AdminUserEntry[] = rowsRes.rows.map((row) => {
+      const live = presence.get(row.id);
+      return {
+        id: row.id,
+        username: row.username,
+        alias: row.alias,
+        email: row.email,
+        verificationEmail: row.verification_email,
+        accessLevel: row.access_level,
+        isGuest: Boolean(row.is_guest),
+        bannedAt: toIso(row.banned_at),
+        banReason: row.ban_reason,
+        createdIp: row.created_ip,
+        createdAt: toIso(row.created_at) || '',
+        activeAt: toIso(row.active_at) || '',
+        sessionCount: Number(row.session_count ?? 0),
+        roomsCreated: Number(row.rooms_created ?? 0),
+        onlineConnections: live?.connections ?? 0,
+        onlineRooms: live?.rooms ?? [],
+      };
+    });
+
+    return {
+      summary,
+      users,
+      totalMatching,
+      page,
+      pageSize,
+    };
+  }
+
+  async adminGetUserDetail(
+    userId: number,
+    onlinePresence?: Map<
+      number,
+      { connections: number; rooms: AdminOnlineRoomEntry[] }
+    >
+  ): Promise<AdminUserDetailResponse | null> {
+    const userRes = await this.#config.db.query<{
+      id: number;
+      username: string;
+      alias: string;
+      email: string | null;
+      verification_email: string | null;
+      access_level: UserAccessLevel;
+      is_guest: boolean;
+      banned_at: Date | string | null;
+      ban_reason: string | null;
+      created_ip: string;
+      created_at: Date | string;
+      active_at: Date | string;
+    }>(
+      `SELECT
+         id,
+         username,
+         alias,
+         email,
+         verification_email,
+         access_level,
+         (hashed_password IS NULL) AS is_guest,
+         banned_at,
+         ban_reason,
+         host(created_ip_address) AS created_ip,
+         created_at,
+         active_at
+       FROM users
+       WHERE id = $1;`,
+      [userId]
+    );
+    if (userRes.rows.length === 0) {
+      return null;
+    }
+    const row = userRes.rows[0];
+
+    const sessionsRes = await this.#config.db.query<Session>(
+      `SELECT id, url, scopes, user_id, created_at, active_ip_address, updated_at
+       FROM sessions
+       WHERE user_id = $1
+         AND updated_at >= now() - INTERVAL '7 days'
+       ORDER BY updated_at DESC;`,
+      [userId]
+    );
+
+    const keysRes = await this.#config.db.query<{
+      active_keys: string | number;
+      revoked_keys: string | number;
+    }>(
+      `SELECT
+         COUNT(*) FILTER (WHERE revoked_at IS NULL) AS active_keys,
+         COUNT(*) FILTER (WHERE revoked_at IS NOT NULL) AS revoked_keys
+       FROM user_keys
+       WHERE user_id = $1;`,
+      [userId]
+    );
+
+    const friendsRes = await this.#config.db.query<{ total: string | number }>(
+      `SELECT COUNT(*) AS total FROM user_friends WHERE user_id = $1;`,
+      [userId]
+    );
+
+    const roomsCountRes = await this.#config.db.query<{ total: string | number }>(
+      `SELECT COUNT(*) AS total FROM rooms WHERE creator_user_id = $1;`,
+      [userId]
+    );
+
+    const roomsRes = await this.#config.db.query<{
+      id: number;
+      name: string;
+      base_url: string | null;
+      visibility: RoomVisibility;
+      persistence_mode: PersistenceMode;
+      created_at: Date | string;
+      updated_at: Date | string;
+      closed_at: Date | string | null;
+    }>(
+      `SELECT id, name, base_url, visibility, persistence_mode, created_at, updated_at, closed_at
+       FROM rooms
+       WHERE creator_user_id = $1
+       ORDER BY updated_at DESC, id DESC
+       LIMIT 20;`,
+      [userId]
+    );
+
+    const toIso = (v: Date | string | null | undefined): string | null =>
+      v == null ? null : v instanceof Date ? v.toISOString() : new Date(v).toISOString();
+
+    const live = onlinePresence?.get(userId);
+    const user: AdminUserEntry = {
+      id: row.id,
+      username: row.username,
+      alias: row.alias,
+      email: row.email,
+      verificationEmail: row.verification_email,
+      accessLevel: row.access_level,
+      isGuest: Boolean(row.is_guest),
+      bannedAt: toIso(row.banned_at),
+      banReason: row.ban_reason,
+      createdIp: row.created_ip,
+      createdAt: toIso(row.created_at) || '',
+      activeAt: toIso(row.active_at) || '',
+      sessionCount: sessionsRes.rows.length,
+      roomsCreated: Number(roomsCountRes.rows[0]?.total ?? 0),
+      onlineConnections: live?.connections ?? 0,
+      onlineRooms: live?.rooms ?? [],
+    };
+
+    const recentRooms: AdminUserRoomItem[] = roomsRes.rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      baseUrl: r.base_url || '(direct)',
+      visibility: r.visibility,
+      persistenceMode: r.persistence_mode,
+      createdAt: toIso(r.created_at) || '',
+      updatedAt: toIso(r.updated_at) || '',
+      closedAt: toIso(r.closed_at),
+    }));
+
+    return {
+      user,
+      sessions: sessionsRes.rows,
+      activeKeyCount: Number(keysRes.rows[0]?.active_keys ?? 0),
+      revokedKeyCount: Number(keysRes.rows[0]?.revoked_keys ?? 0),
+      friendsCount: Number(friendsRes.rows[0]?.total ?? 0),
+      recentRooms,
+    };
+  }
+
+  async adminSetUserPassword(
+    targetUserId: number,
+    newPassword: string,
+    options?: { revokeSessions?: boolean }
+  ): Promise<{ resultCode: number; message: string; revokedSessions: number }> {
+    const password = newPassword || '';
+    if (password.length < 6 || password.length > 128) {
+      return {
+        resultCode: 400,
+        message: 'Password must be between 6 and 128 characters',
+        revokedSessions: 0,
+      };
+    }
+
+    const hash = await bcrypt.hash(
+      password,
+      this.#config.bcryptSaltRounds ?? SALT_ROUNDS
+    );
+    const updated = await this.#config.db.query<{ id: number }>(
+      `UPDATE users SET hashed_password = $1 WHERE id = $2 RETURNING id;`,
+      [hash, targetUserId]
+    );
+    if (updated.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+        revokedSessions: 0,
+      };
+    }
+
+    let revokedSessions = 0;
+    if (options?.revokeSessions) {
+      const del = await this.#config.db.query<{ id: number }>(
+        `DELETE FROM sessions WHERE user_id = $1 RETURNING id;`,
+        [targetUserId]
+      );
+      revokedSessions = del.rows.length;
+    }
+
+    return {
+      resultCode: 200,
+      message: 'Password updated.',
+      revokedSessions,
+    };
+  }
+
+  async adminSetUserBan(
+    adminUserId: number,
+    targetUserId: number,
+    banned: boolean,
+    reason?: string | null
+  ): Promise<{ resultCode: number; message: string }> {
+    if (banned && adminUserId === targetUserId) {
+      return {
+        resultCode: 400,
+        message: 'Cannot suspend your own account',
+      };
+    }
+
+    const trimmedReason =
+      reason !== undefined && reason !== null && reason.trim().length > 0
+        ? reason.trim().slice(0, 500)
+        : null;
+
+    const updated = banned
+      ? await this.#config.db.query<{ id: number }>(
+          `UPDATE users
+           SET banned_at = now(), ban_reason = $1
+           WHERE id = $2
+           RETURNING id;`,
+          [trimmedReason, targetUserId]
+        )
+      : await this.#config.db.query<{ id: number }>(
+          `UPDATE users
+           SET banned_at = NULL, ban_reason = NULL
+           WHERE id = $1
+           RETURNING id;`,
+          [targetUserId]
+        );
+
+    if (updated.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+
+    if (banned) {
+      await this.#config.db.query(
+        `DELETE FROM sessions WHERE user_id = $1;`,
+        [targetUserId]
+      );
+    }
+
+    return {
+      resultCode: 200,
+      message: banned ? 'User suspended.' : 'User suspension lifted.',
+    };
+  }
+
+  async adminSetUserAccessLevel(
+    adminUserId: number,
+    targetUserId: number,
+    accessLevel: UserAccessLevel
+  ): Promise<{ resultCode: number; message: string }> {
+    if (!VALID_USER_ACCESS_LEVELS.includes(accessLevel)) {
+      return {
+        resultCode: 400,
+        message: `Invalid access level. Expected one of: ${VALID_USER_ACCESS_LEVELS.join(', ')}`,
+      };
+    }
+    if (adminUserId === targetUserId && accessLevel !== 'admin') {
+      return {
+        resultCode: 400,
+        message: 'Cannot remove admin role from your own account',
+      };
+    }
+
+    if (accessLevel !== 'admin') {
+      const adminCount = await this.#config.db.query<{ total: string | number }>(
+        `SELECT COUNT(*) AS total FROM users WHERE access_level = 'admin' AND id <> $1;`,
+        [targetUserId]
+      );
+      if (Number(adminCount.rows[0]?.total ?? 0) === 0) {
+        return {
+          resultCode: 400,
+          message: 'Cannot demote the last admin account',
+        };
+      }
+    }
+
+    const updated = await this.setUserAccessLevel(targetUserId, accessLevel);
+    if (!updated) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+    return {
+      resultCode: 200,
+      message: `Access level updated to ${accessLevel}.`,
+    };
+  }
+
+  async adminUpdateUserProfile(
+    targetUserId: number,
+    patch: {
+      alias?: string | null;
+      verifyEmail?: boolean;
+      clearPendingEmail?: boolean;
+    }
+  ): Promise<{ resultCode: number; message: string }> {
+    const existingRes = await this.#config.db.query<{
+      id: number;
+      alias: string;
+      email: string | null;
+      verification_email: string | null;
+    }>(
+      `SELECT id, alias, email, verification_email FROM users WHERE id = $1;`,
+      [targetUserId]
+    );
+    if (existingRes.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+    const existing = existingRes.rows[0];
+
+    let nextAlias = existing.alias;
+    if (patch.alias !== undefined && patch.alias !== null) {
+      const trimmed = patch.alias.trim();
+      if (trimmed.length < 2 || trimmed.length > 50) {
+        return {
+          resultCode: 400,
+          message: 'Alias must be between 2 and 50 characters',
+        };
+      }
+      nextAlias = trimmed;
+    }
+
+    let nextEmail = existing.email;
+    let nextVerificationEmail = existing.verification_email;
+    if (patch.verifyEmail && existing.verification_email) {
+      nextEmail = existing.verification_email;
+      nextVerificationEmail = null;
+    } else if (patch.clearPendingEmail) {
+      nextVerificationEmail = null;
+    }
+
+    await this.#config.db.query(
+      `UPDATE users
+       SET alias = $1, email = $2, verification_email = $3
+       WHERE id = $4;`,
+      [nextAlias, nextEmail, nextVerificationEmail, targetUserId]
+    );
+    return {
+      resultCode: 200,
+      message: 'User profile updated.',
+    };
+  }
+
+  async adminRevokeUserSessions(
+    targetUserId: number,
+    sessionId?: number
+  ): Promise<{ resultCode: number; message: string; revokedCount: number }> {
+    const existsRes = await this.#config.db.query<{ id: number }>(
+      `SELECT id FROM users WHERE id = $1;`,
+      [targetUserId]
+    );
+    if (existsRes.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+        revokedCount: 0,
+      };
+    }
+
+    const del =
+      sessionId !== undefined
+        ? await this.#config.db.query<{ id: number }>(
+            `DELETE FROM sessions WHERE user_id = $1 AND id = $2 RETURNING id;`,
+            [targetUserId, sessionId]
+          )
+        : await this.#config.db.query<{ id: number }>(
+            `DELETE FROM sessions WHERE user_id = $1 RETURNING id;`,
+            [targetUserId]
+          );
+
+    return {
+      resultCode: 200,
+      message:
+        sessionId !== undefined
+          ? 'Session revoked.'
+          : 'All user sessions revoked.',
+      revokedCount: del.rows.length,
+    };
+  }
+
+  async adminDeleteUser(
+    adminUserId: number,
+    targetUserId: number,
+    options?: {
+      force?: boolean;
+      onEvictRoom?: (roomId: number) => void;
+    }
+  ): Promise<{ resultCode: number; message: string }> {
+    if (adminUserId === targetUserId) {
+      return {
+        resultCode: 400,
+        message: 'Cannot delete your own account',
+      };
+    }
+
+    const targetRes = await this.#config.db.query<{
+      id: number;
+      access_level: UserAccessLevel;
+    }>(`SELECT id, access_level FROM users WHERE id = $1;`, [targetUserId]);
+    if (targetRes.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+
+    if (targetRes.rows[0].access_level === 'admin') {
+      const otherAdmins = await this.#config.db.query<{
+        total: string | number;
+      }>(
+        `SELECT COUNT(*) AS total FROM users WHERE access_level = 'admin' AND id <> $1;`,
+        [targetUserId]
+      );
+      if (Number(otherAdmins.rows[0]?.total ?? 0) === 0) {
+        return {
+          resultCode: 400,
+          message: 'Cannot delete the last admin account',
+        };
+      }
+    }
+
+    const ownedRoomsRes = await this.#config.db.query<{ id: number }>(
+      `SELECT id FROM rooms WHERE creator_user_id = $1;`,
+      [targetUserId]
+    );
+    const roomUsersRes = await this.#config.db.query<{ total: string | number }>(
+      `SELECT COUNT(*) AS total FROM room_users WHERE user_id = $1;`,
+      [targetUserId]
+    );
+    const roomEventsRes = await this.#config.db.query<{
+      total: string | number;
+    }>(`SELECT COUNT(*) AS total FROM room_events WHERE user_id = $1;`, [
+      targetUserId,
+    ]);
+
+    const ownedRoomIds = ownedRoomsRes.rows.map((r) => r.id);
+    const memberships = Number(roomUsersRes.rows[0]?.total ?? 0);
+    const events = Number(roomEventsRes.rows[0]?.total ?? 0);
+
+    if (
+      !options?.force &&
+      (ownedRoomIds.length > 0 || memberships > 0 || events > 0)
+    ) {
+      return {
+        resultCode: 409,
+        message: `User has historical room data (${ownedRoomIds.length} owned room(s), ${memberships} membership(s), ${events} event(s)). Suspend the account instead, or use force delete to remove those references.`,
+      };
+    }
+
+    if (options?.force) {
+      for (const roomId of ownedRoomIds) {
+        options.onEvictRoom?.(roomId);
+      }
+      if (ownedRoomIds.length > 0) {
+        await this.#config.db.query(
+          `DELETE FROM room_events WHERE room_id = ANY($1::integer[]);`,
+          [ownedRoomIds]
+        );
+        await this.#config.db.query(
+          `DELETE FROM room_users WHERE room_id = ANY($1::integer[]);`,
+          [ownedRoomIds]
+        );
+        await this.#config.db.query(
+          `DELETE FROM rooms WHERE id = ANY($1::integer[]);`,
+          [ownedRoomIds]
+        );
+      }
+      await this.#config.db.query(
+        `UPDATE room_events SET user_id = NULL WHERE user_id = $1;`,
+        [targetUserId]
+      );
+      await this.#config.db.query(
+        `DELETE FROM room_users WHERE user_id = $1;`,
+        [targetUserId]
+      );
+    }
+
+    await this.#config.db.query(`DELETE FROM users WHERE id = $1;`, [
+      targetUserId,
+    ]);
+    return {
+      resultCode: 200,
+      message: 'User deleted.',
+    };
+  }
 };

@@ -52,6 +52,8 @@ export interface User {
   alias: string;
   verification_email: string | null;
   access_level?: UserAccessLevel;
+  banned_at?: Date | string | null;
+  ban_reason?: string | null;
   created_ip_address: string;
   created_at: Date;
   active_at: Date;
@@ -161,4 +163,68 @@ export interface RoomJoinResult {
   members: RoomMember[];
   snapshot: RoomEventRecord | null;
   events: RoomEventRecord[];
+}
+
+export interface AdminOnlineRoomEntry {
+  roomId: number;
+  baseUrl: string;
+  isBroadcaster: boolean;
+}
+
+export interface AdminUserEntry {
+  id: number;
+  username: string;
+  alias: string;
+  email: string | null;
+  verificationEmail: string | null;
+  accessLevel: UserAccessLevel;
+  isGuest: boolean;
+  bannedAt: string | null;
+  banReason: string | null;
+  createdIp: string;
+  createdAt: string;
+  activeAt: string;
+  sessionCount: number;
+  roomsCreated: number;
+  onlineConnections: number;
+  onlineRooms: AdminOnlineRoomEntry[];
+}
+
+export interface AdminUsersSummary {
+  totalUsers: number;
+  fullUsers: number;
+  guestUsers: number;
+  verifiedUsers: number;
+  adminUsers: number;
+  bannedUsers: number;
+  active24h: number;
+  onlineUsers: number;
+}
+
+export interface AdminUsersListResponse {
+  summary: AdminUsersSummary;
+  users: AdminUserEntry[];
+  totalMatching: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface AdminUserRoomItem {
+  id: number;
+  name: string;
+  baseUrl: string;
+  visibility: RoomVisibility;
+  persistenceMode: PersistenceMode;
+  createdAt: string;
+  updatedAt: string;
+  closedAt: string | null;
+}
+
+export interface AdminUserDetailResponse {
+  user: AdminUserEntry;
+  sessions: Session[];
+  activeKeyCount: number;
+  revokedKeyCount: number;
+  friendsCount: number;
+  recentRooms: AdminUserRoomItem[];
 }
