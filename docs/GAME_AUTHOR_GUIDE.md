@@ -8,10 +8,12 @@ Build multiplayer web games on top of **Lobby** without writing custom backend s
 
 ## 1. Load the Lobby Client SDK
 
-Include the bundled SDK (`lobby.min.js`) from your Lobby server (which serves `dist/` statically) or copy `dist/lobby.min.js` into your game:
+You don't need to run your own Lobby server to get started—you can use the hosted Lobby server at **`https://lobby.serializer.ca/`** directly (or swap in the URL of your own self-hosted Lobby instance later).
+
+Include the bundled SDK (`lobby.min.js`) directly from the Lobby server:
 
 ```html
-<script src="https://your-lobby-server.example/lobby.min.js"></script>
+<script src="https://lobby.serializer.ca/lobby.min.js"></script>
 ```
 
 Or import directly in a TypeScript/ESM project:
@@ -20,11 +22,11 @@ Or import directly in a TypeScript/ESM project:
 import { LobbyClient } from './src/library/index.ts';
 ```
 
-Initialize a client pointing at your Lobby server (pass `persistSession: true` so the player stays signed in across reloads):
+Initialize a client pointing at the Lobby server (pass `persistSession: true` so the player stays signed in across reloads):
 
 ```js
 const client = new lobby.LobbyClient({
-  serverUrl: 'https://your-lobby-server.example',
+  serverUrl: 'https://lobby.serializer.ca',
   persistSession: true,
 });
 ```
@@ -244,20 +246,17 @@ room.voice.disconnect();
 
 ---
 
-## 7. Running the Chat Example Locally
+## 7. Running the Chat Example
 
-1. Build the SDK bundle and start the Lobby server:
+The chat example in `examples/chat/` loads the SDK from `https://lobby.serializer.ca/lobby.min.js` and defaults to `https://lobby.serializer.ca`, so it works standalone without building or running a local Lobby server:
+
+1. Serve `examples/chat/` over HTTP (required for OAuth redirects and WebRTC):
    ```bash
-   npm run build
-   npm run initialize
-   npm run start
+   npx serve examples/chat -l 8080
    ```
-2. Add your local game origin (e.g. `ALLOWED_ORIGINS=http://localhost:8080`) in `.env` if serving the example on a different port, and ensure `DEFAULT_BASE_URL_APPROVAL=p2p_only` (or `persisted` to test async chat persistence).
-3. Serve the repository root (or `examples/chat/`):
-   ```bash
-   npx serve . -l 8080
-   ```
-4. Open `http://localhost:8080/examples/chat/` in two browser windows, sign in as two users (or guests), create a room in one window, and join by room list or code in the other!
+2. Open `http://localhost:8080/` in two browser windows, sign in as two users (or guests), create a room in one window, and join by room list or code in the other!
+
+> **Testing against a local self-hosted Lobby server:** If you prefer to run your own server (`npm run build && npm run initialize && npm run start`), add your local origin (e.g. `ALLOWED_ORIGINS=http://localhost:8080`) in `.env`, set the **Lobby Server** input in the chat UI to `http://localhost:8000`, and (if testing local SDK changes) swap the `<script>` tag in `examples/chat/index.html` to `../../dist/lobby.min.js`.
 
 ---
 

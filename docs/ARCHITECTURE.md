@@ -315,7 +315,7 @@ Game authors integrate `dist/lobby.min.js` (or ES module import in tests) to aut
 ### Conceptual Usage Pattern
 ```ts
 const client = new LobbyClient({
-  serverUrl: 'https://lobby.example.com',
+  serverUrl: 'https://lobby.serializer.ca',
   // Optional dependency injection for deterministic testing:
   // fetch, WebSocket, RTCPeerConnection, clock, crypto
 });

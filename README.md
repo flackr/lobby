@@ -5,6 +5,8 @@
 This repository contains the code for a robust and flexible lobby system designed to facilitate multiplayer games.
 It provides the foundation for features like user management, room creation, user joining, and handling real-time game events with persistence and different consistency levels.
 
+> **No server setup required:** You don't need to host your own Lobby server to build a multiplayer game or app. Include the client SDK directly from **`https://lobby.serializer.ca/lobby.min.js`** and point `LobbyClient` at **`https://lobby.serializer.ca`**. Self-hosting instructions below are only needed if you want to run your own server instance.
+
 ## Projects Using Lobby
 
   * **[Voice](https://voice.serializer.ca/)** ([source](https://github.com/flackr/voice)) — Installable peer-to-peer voice, video, screen share, and text chat PWA with friends and room invites.
@@ -49,7 +51,9 @@ It provides the foundation for features like user management, room creation, use
       * **WebRTC:**  For peer-to-peer data channel communication within game rooms.
       * **JavaScript/TypeScript:**  For frontend and library code.
 
-## Setup Instructions
+## Self-Hosting Setup Instructions *(Optional)*
+
+You only need these steps if you want to run your own Lobby server instead of using the hosted server at `https://lobby.serializer.ca/`.
 
 1.  **Prerequisites:**
 
@@ -103,10 +107,11 @@ It provides the foundation for features like user management, room creation, use
 Each game is identified by its `base_url` (origin, or origin + path prefix without a trailing slash, such as `https://chat.example.com` or `https://games.example.com/chat`). Every `base_url` has an approval level:
 
 - `denied` — cannot create rooms.
-- `p2p_only` — can create peer-to-peer rooms, but cannot persist events or snapshots to the server database (this is the default).
+- `p2p_only` — can create peer-to-peer rooms with direct WebRTC signaling only (no server relay fallback or database persistence).
+- `relayed` — can create P2P rooms with automatic WebSocket relay fallback when direct WebRTC fails, without server-side database persistence (this is the default).
 - `persisted` — can create both P2P and server-persisted rooms (events and snapshots stored in PostgreSQL for async/reconnectable games).
 
-Set the default level for unlisted games via `DEFAULT_BASE_URL_APPROVAL` in `.env` (defaults to `p2p_only`), and manage per-game overrides using the `policy` CLI helper:
+Set the default level for unlisted games via `DEFAULT_BASE_URL_APPROVAL` in `.env` (defaults to `relayed`), and manage per-game overrides using the `policy` CLI helper:
 
 ```bash
 # List the default level and all explicit base_url policies
@@ -174,13 +179,17 @@ location /ws {
 
 ## Usage/Example
 
-See the **[Game Author Guide (`docs/GAME_AUTHOR_GUIDE.md`)](docs/GAME_AUTHOR_GUIDE.md)** for a complete walkthrough of authenticating players, managing rooms, and defining shared state, along with the runnable **[P2P Chat Example (`examples/chat/`)](examples/chat/index.html)**.
+See the **[Game Author Guide (`docs/GAME_AUTHOR_GUIDE.md`)](docs/GAME_AUTHOR_GUIDE.md)** for a complete walkthrough of authenticating players, managing rooms, and defining shared state, along with the standalone **[P2P Chat Example (`examples/chat/`)](examples/chat/index.html)** (which connects to `https://lobby.serializer.ca/` out of the box—no local server required).
 
 **Quick Example:**
 
+```html
+<script src="https://lobby.serializer.ca/lobby.min.js"></script>
+```
+
 ```js
 const client = new lobby.LobbyClient({
-  serverUrl: 'http://localhost:8000',
+  serverUrl: 'https://lobby.serializer.ca',
   persistSession: true,
 });
 

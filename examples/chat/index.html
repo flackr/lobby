@@ -262,7 +262,7 @@
             id="server-url"
             class="grow"
             type="url"
-            value="http://localhost:8000"
+            value="https://lobby.serializer.ca"
           />
         </div>
         <div class="row">
@@ -479,11 +479,11 @@
     </main>
 
     <!--
-      Load the bundled Lobby SDK.
-      When served alongside Lobby, you can load it directly from the Lobby server
-      (e.g. http://localhost:8000/lobby.min.js) or from ../../dist/lobby.min.js.
+      Load the bundled Lobby SDK directly from the hosted Lobby server so this
+      example works standalone without a local build or server. For local SDK
+      development, you can swap this to ../../dist/lobby.min.js.
     -->
-    <script src="../../dist/lobby.min.js"></script>
+    <script src="https://lobby.serializer.ca/lobby.min.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>
