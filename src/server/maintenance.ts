@@ -7,6 +7,8 @@ export interface MaintenanceHandlerConfig {
   clock: ClockAPI;
   cleanupDelays: CleanupConfig;
   limits: LimitsConfig;
+  /** Optional callback returning room IDs with live connected peers to never delete mid-session. */
+  getActiveRoomIds?: () => number[];
 }
 
 export interface CleanupReport {
@@ -157,11 +159,26 @@ export class MaintenanceHandler {
     );
 
     // 4. Delete inactive rooms (cascades to room_users and room_events).
+    //    Non-persisted (`p2p_only`) rooms are cleaned up quickly once empty/inactive;
+    //    persisted rooms are retained for `inactiveRoomDays`. Active rooms are never deleted.
+    const activeRoomIds = this.#config.getActiveRoomIds?.() ?? [];
+    const inactiveP2pMinutes = Math.max(
+      0,
+      cleanupDelays.inactiveP2pRoomMinutes ?? 5
+    );
     const removedRoomsRes = await this.#config.db.query<{ id: number }>(
       `DELETE FROM rooms
-       WHERE updated_at < now() - ($1 * INTERVAL '1 day')
+       WHERE NOT (id = ANY($3::integer[]))
+         AND (
+           updated_at < now() - ($1 * INTERVAL '1 day')
+           OR (
+             persistence_mode = 'p2p_only'
+             AND $2 > 0
+             AND updated_at < now() - ($2 * INTERVAL '1 minute')
+           )
+         )
        RETURNING id;`,
-      [cleanupDelays.inactiveRoomDays]
+      [cleanupDelays.inactiveRoomDays, inactiveP2pMinutes, activeRoomIds]
     );
 
     // 5. Delete unverified users past unverifiedUserDays (preserving users referenced by active rooms/events).

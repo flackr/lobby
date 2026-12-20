@@ -107,6 +107,7 @@ interface ServerConfig {
   appLivenessIdleMs?: number;
   appLivenessProbeTimeoutMs?: number;
   appLivenessRecentThresholdMs?: number;
+  emptyP2pRoomCleanupMs?: number;
   iceServers?: RTCIceServer[];
   allowedOrigins?: string[];
   hostname?: string;
@@ -142,6 +143,7 @@ const defaultConfig: Partial<ServerConfig> = {
     inactiveSessionDays: 30,
     inactiveUserDays: 365,
     inactiveRoomDays: 60,
+    inactiveP2pRoomMinutes: 5,
   },
 };
 
@@ -161,6 +163,8 @@ export interface CleanupConfig {
   inactiveSessionDays: number;
   inactiveUserDays: number;
   inactiveRoomDays: number;
+  /** Minutes after becoming empty/inactive before deleting non-persisted (`p2p_only`) rooms (default 5; 0 disables). */
+  inactiveP2pRoomMinutes?: number;
 }
 
 export type ServerAddress = string;
@@ -246,12 +250,14 @@ export class Server {
       appLivenessIdleMs: this.#config.appLivenessIdleMs,
       appLivenessProbeTimeoutMs: this.#config.appLivenessProbeTimeoutMs,
       appLivenessRecentThresholdMs: this.#config.appLivenessRecentThresholdMs,
+      emptyP2pRoomCleanupMs: this.#config.emptyP2pRoomCleanupMs ?? 0,
     });
     this.#maintenanceHandler = new MaintenanceHandler({
       db: this.#config.db,
       clock: this.#config.clock,
       cleanupDelays: this.#config.cleanupDelays,
       limits: this.#config.limits,
+      getActiveRoomIds: () => this.#signalingHandler.getActiveRoomIds(),
     });
     if (
       this.#config.maintenanceIntervalMs &&

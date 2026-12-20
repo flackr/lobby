@@ -278,6 +278,7 @@ export interface SharedStateHost {
   localKid: string;
   localPrivateKey: CryptoKey;
   localPublicKeys: UserPublicKey[];
+  getKnownUserPublicKeys?: (userId: number) => readonly UserPublicKey[];
   clock: ClockAPI;
   crypto: Crypto;
   hlc: HybridLogicalClock;
@@ -5035,6 +5036,11 @@ export class SharedState {
             break;
           }
         }
+      }
+      if (!keyRecord && this.#host.getKnownUserPublicKeys) {
+        keyRecord = this.#host
+          .getKnownUserPublicKeys(envelope.senderId)
+          .find((k) => k.kid === envelope.kid && k.revoked_at === null);
       }
       if (!keyRecord) {
         return false;

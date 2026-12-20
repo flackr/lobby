@@ -418,7 +418,6 @@ export class RoomsHandler {
              SELECT 1 FROM room_users ru
              WHERE ru.room_id = r.id
                AND ru.user_id = $1
-               AND ru.left_at IS NULL
            )
          )
        ORDER BY r.updated_at DESC, r.id DESC;`,
@@ -516,10 +515,10 @@ export class RoomsHandler {
     }
 
     if (!allowed) {
-      // Existing active members may also rejoin.
+      // Existing or previously joined members may rejoin until the room is closed or cleaned up.
       const memberCheck = await this.#config.db.query(
         `SELECT 1 FROM room_users
-         WHERE room_id = $1 AND user_id = $2 AND left_at IS NULL;`,
+         WHERE room_id = $1 AND user_id = $2;`,
         [room.id, session.user_id]
       );
       allowed = memberCheck.rows.length > 0;
@@ -555,7 +554,7 @@ export class RoomsHandler {
       `SELECT ru.room_id, ru.user_id, u.username, ru.alias, ru.joined_at, ru.left_at
        FROM room_users ru
        JOIN users u ON u.id = ru.user_id
-       WHERE ru.room_id = $1 AND ru.left_at IS NULL
+       WHERE ru.room_id = $1
        ORDER BY ru.joined_at ASC;`,
       [room.id]
     );

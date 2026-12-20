@@ -34,6 +34,7 @@ export type LobbyServerOptions = {
   appLivenessIdleMs?: number;
   appLivenessProbeTimeoutMs?: number;
   appLivenessRecentThresholdMs?: number;
+  emptyP2pRoomCleanupMs?: number;
   clock?: ClockAPI;
 };
 
@@ -69,6 +70,7 @@ const createLobbyServer = (
       appLivenessIdleMs: options.appLivenessIdleMs,
       appLivenessProbeTimeoutMs: options.appLivenessProbeTimeoutMs,
       appLivenessRecentThresholdMs: options.appLivenessRecentThresholdMs,
+      emptyP2pRoomCleanupMs: options.emptyP2pRoomCleanupMs,
       /* Small limits to speed up limit testing */
       limits: {
         authCodeMinutes: 5,

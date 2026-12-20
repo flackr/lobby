@@ -67,6 +67,10 @@ async function run() {
       ? envApproval
       : undefined;
 
+  const inactiveP2pRoomMinutes =
+    process.env.CLEANUP_INACTIVE_P2P_ROOMS_MINUTES !== undefined
+      ? parseInt(process.env.CLEANUP_INACTIVE_P2P_ROOMS_MINUTES, 10)
+      : 5;
   const server = new Server({
     port: parseInt(process.env.PORT),
     emailFrom: process.env.EMAIL_FROM,
@@ -96,7 +100,17 @@ async function run() {
       inactiveSessionDays: parseInt(process.env.CLEANUP_INACTIVE_SESSIONS_DAYS, 10) || undefined,
       inactiveUserDays: parseInt(process.env.CLEANUP_INACTIVE_USERS_DAYS, 10) || undefined,
       inactiveRoomDays: parseInt(process.env.CLEANUP_INACTIVE_ROOMS_DAYS, 10) || undefined,
+      inactiveP2pRoomMinutes: Number.isFinite(inactiveP2pRoomMinutes)
+        ? inactiveP2pRoomMinutes
+        : 5,
     },
+    emptyP2pRoomCleanupMs:
+      Math.max(
+        0,
+        Number.isFinite(inactiveP2pRoomMinutes) ? inactiveP2pRoomMinutes : 5
+      ) *
+      60 *
+      1000,
     maintenanceIntervalMs:
       parseInt(process.env.MAINTENANCE_INTERVAL_MS, 10) || 60 * 60 * 1000,
     wsHeartbeatIntervalMs:

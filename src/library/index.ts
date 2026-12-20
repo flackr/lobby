@@ -68,6 +68,7 @@ import type {
   AuthTokenResponse,
   FriendEntry,
   PersistenceMode,
+  RoomMember,
   RoomSummary,
   RoomVisibility,
   UserPublicKey,
@@ -201,6 +202,21 @@ export type RoomReconnectReason =
   | 'server-ws-lost'
   | 'broadcaster-changed'
   | 'room-closed';
+
+export interface RoomMemberEntry {
+  userId: number;
+  username: string;
+  alias: string;
+  joinedAt: string;
+  /** ISO timestamp when this member explicitly left the room, or `null` if still a member. */
+  leftAt: string | null;
+  /** True while the member has not explicitly left (`leftAt === null`). */
+  active: boolean;
+  /** True if the member currently has at least one live WebSocket/mesh peer in the room. */
+  connected: boolean;
+  /** Live `clientId`s currently connected for this member (empty if offline or left). */
+  clientIds: string[];
+}
 
 export interface RoomConnectionEvent {
   status: RoomConnectionStatus;
@@ -490,6 +506,19 @@ export class LobbyRoom {
     new Set();
   #broadcasterAssignWaiter: ((clientId: string | null) => void) | null = null;
   #leaveListeners: Set<() => void> = new Set();
+  #memberListeners: Set<(members: RoomMemberEntry[]) => void> = new Set();
+  #members: Map<
+    number,
+    {
+      userId: number;
+      username: string;
+      alias: string;
+      joinedAt: string;
+      leftAt: string | null;
+    }
+  > = new Map();
+  #knownUserPublicKeys: Map<number, UserPublicKey[]> = new Map();
+  #leaveRoomHttp: (() => Promise<void>) | null = null;
   #descriptionValue: string | null = null;
   #descriptionPersistedValue: string | null = null;
   #descriptionHlc: HlcTimestamp | null = null;
@@ -568,6 +597,7 @@ export class LobbyRoom {
       video?: boolean | MediaTrackConstraints;
     }) => Promise<MediaStreamLike>;
     createAudioContext?: () => AudioContextLike;
+    leaveRoomHttp?: () => Promise<void>;
     earlyMessages?: string[];
     detachEarlyBuffer?: () => void;
   }) {
@@ -615,6 +645,7 @@ export class LobbyRoom {
         typeof document !== 'undefined' &&
         document.visibilityState === 'hidden');
     this.#wsKeepaliveIntervalMs = params.wsKeepaliveIntervalMs;
+    this.#leaveRoomHttp = params.leaveRoomHttp ?? null;
     this.#peerPingIntervalMs = params.peerPingIntervalMs;
     this.#maxPeerPingBytes = params.maxPeerPingBytes;
     this.#autoBroadcasterElection = params.autoBroadcasterElection;
@@ -845,7 +876,9 @@ export class LobbyRoom {
       }
     });
 
+    this.#syncMembersFromServer(params.joined.members, params.joined.peers, false);
     for (const peer of params.joined.peers) {
+      this.#rememberPeerPublicKeys(peer);
       this.#mesh.addPeer(peer);
     }
 
@@ -858,6 +891,8 @@ export class LobbyRoom {
         localKid: this.#kid,
         localPrivateKey: this.#privateKey,
         localPublicKeys: this.#localPublicKeys,
+        getKnownUserPublicKeys: (uid) =>
+          this.#knownUserPublicKeys.get(uid) ?? [],
         clock: this.#clock,
         crypto: this.#crypto,
         hlc: this.#hlc,
@@ -1175,6 +1210,144 @@ export class LobbyRoom {
 
   getPeers(): PeerDirectoryEntry[] {
     return this.#mesh.getAllPeerEntries();
+  }
+
+  /**
+   * Returns all room members — including members who have explicitly left the
+   * room (`includeLeft` defaults to `true`) so games can always resolve player
+   * names/identities for historical actions or persisted state without subtle
+   * missing-user bugs. Each entry includes `active`, `connected`, `leftAt`, and
+   * live `clientIds`.
+   */
+  getMembers(options?: { includeLeft?: boolean }): RoomMemberEntry[] {
+    const includeLeft = options?.includeLeft ?? true;
+    const liveClientsByUser = new Map<number, string[]>();
+    for (const peer of this.#mesh.getAllPeerEntries()) {
+      let ids = liveClientsByUser.get(peer.userId);
+      if (!ids) {
+        ids = [];
+        liveClientsByUser.set(peer.userId, ids);
+      }
+      if (!ids.includes(peer.clientId)) {
+        ids.push(peer.clientId);
+      }
+    }
+
+    const result: RoomMemberEntry[] = [];
+    for (const member of this.#members.values()) {
+      if (!includeLeft && member.leftAt !== null) {
+        continue;
+      }
+      const clientIds = liveClientsByUser.get(member.userId) ?? [];
+      result.push({
+        userId: member.userId,
+        username: member.username,
+        alias: member.alias,
+        joinedAt: member.joinedAt,
+        leftAt: member.leftAt,
+        active: member.leftAt === null,
+        connected: clientIds.length > 0,
+        clientIds,
+      });
+    }
+    return result;
+  }
+
+  /**
+   * Looks up any room member by `userId`, including members who are offline or
+   * have explicitly left the room.
+   */
+  getMember(userId: number): RoomMemberEntry | undefined {
+    const member = this.#members.get(userId);
+    if (!member) {
+      return undefined;
+    }
+    const clientIds: string[] = [];
+    for (const peer of this.#mesh.getAllPeerEntries()) {
+      if (peer.userId === userId && !clientIds.includes(peer.clientId)) {
+        clientIds.push(peer.clientId);
+      }
+    }
+    return {
+      userId: member.userId,
+      username: member.username,
+      alias: member.alias,
+      joinedAt: member.joinedAt,
+      leftAt: member.leftAt,
+      active: member.leftAt === null,
+      connected: clientIds.length > 0,
+      clientIds,
+    };
+  }
+
+  /**
+   * Subscribes to changes in the room's member directory (joins, reconnects,
+   * disconnects, and explicit leaves). Returns an unsubscribe function.
+   */
+  onMembersChange(
+    listener: (members: RoomMemberEntry[]) => void
+  ): () => void {
+    this.#memberListeners.add(listener);
+    return () => this.#memberListeners.delete(listener);
+  }
+
+  #rememberPeerPublicKeys(peer: PeerDirectoryEntry): void {
+    if (!peer.publicKeys || peer.publicKeys.length === 0) return;
+    const existing = this.#knownUserPublicKeys.get(peer.userId) ?? [];
+    const byKid = new Map<string, UserPublicKey>(
+      existing.map((k) => [k.kid, k])
+    );
+    for (const key of peer.publicKeys) {
+      byKid.set(key.kid, key);
+    }
+    this.#knownUserPublicKeys.set(peer.userId, Array.from(byKid.values()));
+  }
+
+  #syncMembersFromServer(
+    serverMembers: readonly RoomMember[] | undefined,
+    peers: readonly PeerDirectoryEntry[],
+    emit: boolean
+  ): void {
+    const toIso = (value: Date | string | null | undefined): string | null => {
+      if (value == null) return null;
+      return value instanceof Date
+        ? value.toISOString()
+        : new Date(value).toISOString();
+    };
+    const nowIso = new Date(this.#timeSync.now()).toISOString();
+
+    if (serverMembers) {
+      for (const m of serverMembers) {
+        this.#members.set(m.user_id, {
+          userId: m.user_id,
+          username: m.username,
+          alias: m.alias,
+          joinedAt: toIso(m.joined_at) ?? nowIso,
+          leftAt: toIso(m.left_at),
+        });
+      }
+    }
+    for (const peer of peers) {
+      const existing = this.#members.get(peer.userId);
+      this.#members.set(peer.userId, {
+        userId: peer.userId,
+        username: peer.username,
+        alias: peer.alias,
+        joinedAt: existing?.joinedAt ?? nowIso,
+        leftAt: null,
+      });
+    }
+    if (emit) {
+      this.#emitMembersChange();
+    }
+  }
+
+  #emitMembersChange(): void {
+    if (this.#memberListeners.size === 0) return;
+    const snapshot = this.getMembers();
+    for (const listener of Array.from(this.#memberListeners)) {
+      listener(snapshot);
+    }
   }
 
   get timeSync(): ServerTimeSync {
@@ -2553,10 +2726,12 @@ export class LobbyRoom {
             }
           }
 
-          // Ensure all active server peers are in the mesh directory.
+          // Ensure all active server peers and member records are synced.
           for (const peer of joined.peers) {
+            this.#rememberPeerPublicKeys(peer);
             this.#mesh.addPeer(peer);
           }
+          this.#syncMembersFromServer(joined.members, joined.peers, true);
 
           if (!targetBroadcaster) {
             // Server is in post-restart grace period waiting for the previous
@@ -2967,6 +3142,7 @@ export class LobbyRoom {
       listener();
     }
     this.#leaveListeners.clear();
+    this.#memberListeners.clear();
     this.#state.destroy();
     this.#voice.destroy();
     this.#video.destroy();
@@ -2978,6 +3154,10 @@ export class LobbyRoom {
         roomId: this.#room.id,
       });
       this.#ws.close(1000, 'Left room');
+    } else if (this.#detached && this.#leaveRoomHttp) {
+      await this.#leaveRoomHttp().catch(() => {
+        // Ignore best-effort HTTP leave errors on teardown.
+      });
     }
     this.#ws = null;
     this.#rejectAllPendingRequests('Left room');
@@ -3091,13 +3271,34 @@ export class LobbyRoom {
       case 'room.peer_joined': {
         const peer = msg.payload as PeerDirectoryEntry;
         this.#logger.debug('ws room.peer_joined', { clientId: peer.clientId });
+        this.#rememberPeerPublicKeys(peer);
         this.#mesh.addPeer(peer);
+        const existing = this.#members.get(peer.userId);
+        this.#members.set(peer.userId, {
+          userId: peer.userId,
+          username: peer.username,
+          alias: peer.alias,
+          joinedAt: existing?.joinedAt ?? new Date(this.#timeSync.now()).toISOString(),
+          leftAt: null,
+        });
+        this.#emitMembersChange();
         return;
       }
       case 'room.peer_left': {
         const left = msg.payload as PeerLeftPayload;
         this.#logger.info('ws room.peer_left', { clientId: left.clientId });
         this.#mesh.removePeer(left.clientId);
+        const existing = this.#members.get(left.userId);
+        if (existing && left.leftRoom) {
+          const stillConnected = this.#mesh
+            .getAllPeerEntries()
+            .some((p) => p.userId === left.userId);
+          if (!stillConnected) {
+            existing.leftAt =
+              left.leftAt ?? new Date(this.#timeSync.now()).toISOString();
+          }
+        }
+        this.#emitMembersChange();
         return;
       }
       case 'signal.offer':
@@ -3880,6 +4081,25 @@ export class LobbyClient {
     return body.room;
   }
 
+  async leaveRoom(roomId: number): Promise<void> {
+    const { session } = this.#requireAuth();
+    const response = await this.#fetch(
+      `${this.#serverUrl}/api/rooms/${encodeURIComponent(String(roomId))}/leave`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${session.token}` },
+      }
+    );
+    if (!response.ok) {
+      const err = (await response.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new Error(
+        err.message || `Failed to leave room (${response.status})`
+      );
+    }
+  }
+
   async closeRoom(roomId: number): Promise<RoomSummary> {
     const { session } = this.#requireAuth();
     const response = await this.#fetch(
@@ -4099,6 +4319,7 @@ export class LobbyClient {
       getUserMedia: this.#getUserMedia,
       getDisplayMedia: this.#getDisplayMedia,
       createAudioContext: this.#createAudioContext,
+      leaveRoomHttp: () => this.leaveRoom(joined.room.id),
       earlyMessages,
       detachEarlyBuffer: () => {
         ws.removeEventListener('message', bufferEarlyMessage);

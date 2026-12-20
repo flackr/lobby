@@ -90,6 +90,16 @@ const rooms = await client.listRooms();
 // Join by room ID or by shareable room code
 const room = await client.joinRoom({ roomId: created.id });
 // Or: const room = await client.joinRoom({ code: 'ABC123' });
+
+// Inspect all room members (includes departed members by default so historical
+// moves/messages by players who left still resolve cleanly by userId)
+const allMembers = room.getMembers(); // { userId, username, alias, active, connected, leftAt, clientIds }
+const activeMembers = room.getMembers({ includeLeft: false });
+const author = room.getMember(someUserId);
+const unsubMembers = room.onMembersChange((members) => renderMembers(members));
+
+// Explicitly leave a room (or call client.leaveRoom(roomId) when not connected)
+await room.leave();
 ```
 
 ### Visibility Rules
@@ -97,11 +107,11 @@ const room = await client.joinRoom({ roomId: created.id });
 | :--- | :--- | :--- |
 | **`public`** | Anyone authorized for your game | Anyone authorized for your game |
 | **`friends`** | Creator + players in the creator's friends list | Creator's friends, **or** anyone with the room `code` |
-| **`private`** | Creator & current members only | Anyone with the room `code` |
+| **`private`** | Creator & anyone who has joined the room (until closed/cleaned up) | Creator, previous members, or anyone with the room `code` |
 
 ### Persistence Modes & Server Operator Approval
 The Lobby server operator sets a default and per-`base_url` approval policy (`denied`, `p2p_only`, `relayed`, or `persisted`):
-- **`p2p_only` (direct P2P only):** Zero events saved on the server and no WebSocket message relay fallback (`signal.relay` disabled).
+- **`p2p_only` (direct P2P only):** Zero events saved on the server and no WebSocket message relay fallback (`signal.relay` disabled). Empty `p2p_only` rooms are automatically cleaned up shortly after all peers leave (default 5 minutes).
 - **`relayed` (ephemeral + WS relay fallback, default):** Zero events saved on the server, with automatic WebSocket relay fallback if direct WebRTC between two peers fails.
 - **`persisted` (async-capable):** The nominated broadcaster commits ordered events and periodic snapshots to PostgreSQL so players can close their tabs and resume days later.
 

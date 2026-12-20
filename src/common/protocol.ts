@@ -2,6 +2,7 @@ import type {
   ApprovalLevel,
   RoomEventRecord,
   RoomEventType,
+  RoomMember,
   RoomSummary,
   UserPublicKey,
 } from './types.ts';
@@ -76,6 +77,8 @@ export interface RoomJoinedPayload {
   room: RoomSummary;
   roomTime: number;
   peers: PeerDirectoryEntry[];
+  /** All room members (active and departed) from `room_users`, with `left_at` indicating departed members. */
+  members?: RoomMember[];
   broadcasterClientId: string | null;
   epoch: number;
   lastSeq: number;
@@ -88,6 +91,10 @@ export interface RoomJoinedPayload {
 export interface PeerLeftPayload {
   clientId: string;
   userId: number;
+  /** True when the peer explicitly left the room (`room.leave`), false on transient disconnect. */
+  leftRoom?: boolean;
+  /** ISO timestamp when the member left the room (present when `leftRoom` is true). */
+  leftAt?: string | null;
 }
 
 export interface SignalPayload {

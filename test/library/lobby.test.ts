@@ -993,4 +993,151 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     await Promise.all([aliceRoom.leave(), carolRoom.leave()]);
     await server.close();
   });
+
+  test('Standard member APIs include departed users for live peers and late joiners, distinguishing left vs disconnected', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://members-history.example/game';
+
+    const alice = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'member-alice',
+      'Alice',
+      { latency: 10 }
+    );
+    const bob = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'member-bob',
+      'Bob',
+      { latency: 10 }
+    );
+    const cathy = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'member-cathy',
+      'Cathy',
+      { latency: 10 }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Async Board Game',
+      visibility: 'private',
+      persistenceMode: 'persisted',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const memberSnapshots: Array<ReturnType<typeof aliceRoom.getMembers>> = [];
+    aliceRoom.onMembersChange((list) => memberSnapshots.push(list));
+
+    const bobRoom = await bob.sdk.joinRoom({ code: created.code! });
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+    await clock.advanceUntilIdle();
+
+    // Both Alice and Bob are active & connected members.
+    expect(aliceRoom.getMembers().map((m) => m.alias).sort()).toEqual([
+      'Alice',
+      'Bob',
+    ]);
+    const bobEntryOnline = aliceRoom.getMember(bobRoom.userId);
+    expect(bobEntryOnline).toBeDefined();
+    expect(bobEntryOnline!.active).toBe(true);
+    expect(bobEntryOnline!.connected).toBe(true);
+    expect(bobEntryOnline!.leftAt).toBeNull();
+    expect(bobEntryOnline!.clientIds).toEqual([bobRoom.clientId]);
+
+    // Bob records a persisted action keyed by his userId, then explicitly leaves the room.
+    const bobState = bobRoom.defineState({ moves: [] as Array<{ by: number; move: string }> });
+    await bobState.ready;
+    await bobState.ordered.moves.push({ by: bobRoom.userId, move: 'e2e4' });
+    await bobRoom.state.flush();
+
+    await bobRoom.leave();
+    await clock.advanceUntilIdle();
+
+    // Private room stays listed for Bob after leaving so he can easily rejoin if he left accidentally!
+    expect((await bob.sdk.listRooms()).some((r) => r.id === created.id)).toBe(
+      true
+    );
+
+    // Alice still sees Bob in standard getMembers() and getMember(userId) with leftAt set!
+    const bobEntryLeft = aliceRoom.getMember(bobRoom.userId);
+    expect(bobEntryLeft).toBeDefined();
+    expect(bobEntryLeft!.alias).toBe('Bob');
+    expect(bobEntryLeft!.username).toBe('member-bob');
+    expect(bobEntryLeft!.active).toBe(false);
+    expect(bobEntryLeft!.connected).toBe(false);
+    expect(bobEntryLeft!.leftAt).not.toBeNull();
+    expect(bobEntryLeft!.clientIds).toEqual([]);
+    expect(aliceRoom.getMembers().map((m) => m.alias).sort()).toEqual([
+      'Alice',
+      'Bob',
+    ]);
+    // Callers that want only active (non-left) members can pass { includeLeft: false }.
+    expect(
+      aliceRoom.getMembers({ includeLeft: false }).map((m) => m.alias)
+    ).toEqual(['Alice']);
+    expect(memberSnapshots.length).toBeGreaterThanOrEqual(2);
+
+    // Cathy joins LATER after Bob has already left: she hydrates Bob's persisted move
+    // AND can immediately resolve Bob's name via standard getMember / getMembers!
+    const cathyRoom = await cathy.sdk.joinRoom({ code: created.code! });
+    const cathyState = cathyRoom.defineState({
+      moves: [] as Array<{ by: number; move: string }>,
+    });
+    await cathyState.ready;
+
+    const moves = cathyState.moves.get();
+    expect(moves).toEqual([{ by: bobRoom.userId, move: 'e2e4' }]);
+
+    const bobSeenByCathy = cathyRoom.getMember(moves[0].by);
+    expect(bobSeenByCathy).toBeDefined();
+    expect(bobSeenByCathy!.alias).toBe('Bob');
+    expect(bobSeenByCathy!.username).toBe('member-bob');
+    expect(bobSeenByCathy!.active).toBe(false);
+    expect(bobSeenByCathy!.connected).toBe(false);
+    expect(bobSeenByCathy!.leftAt).not.toBeNull();
+    expect(cathyRoom.getMembers().map((m) => m.alias).sort()).toEqual([
+      'Alice',
+      'Bob',
+      'Cathy',
+    ]);
+
+    // If Cathy detaches her WS (broadcasterOnlyWs style) and calls leave(),
+    // HTTP fallback still marks her left_at in DB while keeping the room visible for rejoin.
+    cathyRoom.detachServerWs();
+    await cathyRoom.leave();
+    await clock.advanceUntilIdle();
+    const cathyRow = await lobbyDb.query<{ left_at: Date | null }>(
+      `SELECT left_at FROM room_users WHERE room_id = $1 AND user_id = $2;`,
+      [created.id, cathyRoom.userId]
+    );
+    expect(cathyRow.rows[0]?.left_at).not.toBeNull();
+    expect((await cathy.sdk.listRooms()).some((r) => r.id === created.id)).toBe(
+      true
+    );
+
+    // Bob can rejoin directly by roomId (without re-entering the room code) and
+    // transitions back to active: true, connected: true, leftAt: null.
+    const bobRejoined = await bob.sdk.joinRoom({ roomId: created.id });
+    await clock.advanceUntilIdle();
+    const bobAfterRejoin = aliceRoom.getMember(bobRejoined.userId);
+    expect(bobAfterRejoin!.active).toBe(true);
+    expect(bobAfterRejoin!.connected).toBe(true);
+    expect(bobAfterRejoin!.leftAt).toBeNull();
+
+    await Promise.all([aliceRoom.leave(), bobRejoined.leave()]);
+    await server.close();
+  });
 });

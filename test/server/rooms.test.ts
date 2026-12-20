@@ -399,7 +399,8 @@ describe('friends, base_url approval policies & room management', () => {
     });
     expect(resp.status).toBe(200);
 
-    // Bob removes himself from Alice's friends room, and Alice removes Bob as a friend -> Bob loses access.
+    // Bob leaves Alice's friends room -> it remains visible in listRooms and rejoinable
+    // (in case Bob left accidentally), even if Alice later unfriends Bob.
     resp = await bobGame.fetch(
       `${address}/api/rooms/${aliceFriendsRoom.id}/leave`,
       {
@@ -414,8 +415,44 @@ describe('friends, base_url approval policies & room management', () => {
     });
     expect(resp.status).toBe(200);
 
+    // Bob can still see and rejoin the room he previously joined.
+    resp = await bobGame.fetch(`${address}/api/rooms`, {
+      headers: { Authorization: `Bearer ${bobToken.token}` },
+    });
+    expect(
+      ((await resp.json()) as { rooms: RoomSummary[] }).rooms.some(
+        (r) => r.id === aliceFriendsRoom.id
+      )
+    ).toBe(true);
+
     resp = await bobGame.fetch(
       `${address}/api/rooms/${aliceFriendsRoom.id}/join`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${bobToken.token}` },
+      }
+    );
+    expect(resp.status).toBe(200);
+
+    // However, a brand-new friends-only room Alice creates after unfriending Bob is NOT accessible to Bob.
+    const aliceNewFriendsResp = await aliceGame.fetch(`${address}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${aliceToken.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Alice New Friends Room',
+        visibility: 'friends',
+        persistence_mode: 'p2p_only',
+      }),
+    });
+    expect(aliceNewFriendsResp.status).toBe(200);
+    const aliceNewFriendsRoom = (
+      (await aliceNewFriendsResp.json()) as { room: RoomSummary }
+    ).room;
+    resp = await bobGame.fetch(
+      `${address}/api/rooms/${aliceNewFriendsRoom.id}/join`,
       {
         method: 'POST',
         headers: { Authorization: `Bearer ${bobToken.token}` },

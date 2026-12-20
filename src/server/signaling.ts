@@ -96,6 +96,12 @@ export interface SignalingHandlerConfig {
    * many milliseconds (default 5000).
    */
   appLivenessRecentThresholdMs?: number;
+  /**
+   * Delay (ms) after the last peer leaves a non-persisted (`p2p_only`) room
+   * before automatically deleting it from PostgreSQL (default 300000 = 5 min;
+   * 0 disables automatic empty cleanup).
+   */
+  emptyP2pRoomCleanupMs?: number;
 }
 
 interface TrafficSample {
@@ -223,11 +229,13 @@ export class SignalingHandler {
   #appLivenessIdleMs: number;
   #appLivenessProbeTimeoutMs: number;
   #appLivenessRecentThresholdMs: number;
+  #emptyP2pRoomCleanupMs: number;
   #livenessTimerId: number | null = null;
   #healthProbeCounter: number = 0;
   #shuttingDown: boolean = false;
   #clients: Map<string, ConnectedClient> = new Map();
   #rooms: Map<number, RoomRuntimeState> = new Map();
+  #emptyP2pRoomTimers: Map<number, number> = new Map();
   #lastKnownPlayTimeMs: Map<number, number> = new Map();
   #statsSubscribers: Set<WebSocketInterface> = new Set();
   #serverStatsSubscribers: Set<WebSocketInterface> = new Set();
@@ -266,6 +274,7 @@ export class SignalingHandler {
     this.#appLivenessProbeTimeoutMs = config.appLivenessProbeTimeoutMs ?? 5_000;
     this.#appLivenessRecentThresholdMs =
       config.appLivenessRecentThresholdMs ?? 5_000;
+    this.#emptyP2pRoomCleanupMs = config.emptyP2pRoomCleanupMs ?? 0;
   }
 
   attach(wss: WebSocketServerInterface): void {
@@ -386,6 +395,10 @@ export class SignalingHandler {
       this.#clock.clearInterval(this.#livenessTimerId);
       this.#livenessTimerId = null;
     }
+    for (const timerId of this.#emptyP2pRoomTimers.values()) {
+      this.#clock.clearTimeout(timerId);
+    }
+    this.#emptyP2pRoomTimers.clear();
     for (const client of this.#clients.values()) {
       this.#clearPendingHealthProbe(client);
     }
@@ -625,6 +638,7 @@ export class SignalingHandler {
     reason: string = 'Room closed by admin',
     options?: { clearTraffic?: boolean }
   ): void {
+    this.#cancelEmptyP2pRoomCleanup(roomId);
     const roomState = this.#rooms.get(roomId);
     if (roomState) {
       if (roomState.broadcasterGraceTimerId !== null) {
@@ -649,6 +663,63 @@ export class SignalingHandler {
       this.#roomTrafficStats.delete(roomId);
     }
     this.#broadcastStatsUpdate();
+  }
+
+  /**
+   * Returns room IDs that currently have at least one connected signaling peer.
+   */
+  getActiveRoomIds(): number[] {
+    const active: number[] = [];
+    for (const [roomId, roomState] of this.#rooms.entries()) {
+      if (roomState.peers.size > 0) {
+        active.push(roomId);
+      }
+    }
+    return active;
+  }
+
+  #cancelEmptyP2pRoomCleanup(roomId: number): void {
+    const timerId = this.#emptyP2pRoomTimers.get(roomId);
+    if (timerId !== undefined) {
+      this.#clock.clearTimeout(timerId);
+      this.#emptyP2pRoomTimers.delete(roomId);
+    }
+  }
+
+  #scheduleEmptyP2pRoomCleanup(roomId: number): void {
+    if (this.#emptyP2pRoomCleanupMs <= 0 || this.#shuttingDown) {
+      return;
+    }
+    this.#cancelEmptyP2pRoomCleanup(roomId);
+    const timerId = this.#clock.setTimeout(() => {
+      this.#emptyP2pRoomTimers.delete(roomId);
+      return this.#cleanupEmptyP2pRoom(roomId);
+    }, this.#emptyP2pRoomCleanupMs);
+    this.#emptyP2pRoomTimers.set(roomId, timerId);
+  }
+
+  async #cleanupEmptyP2pRoom(roomId: number): Promise<void> {
+    if (this.#shuttingDown) return;
+    const current = this.#rooms.get(roomId);
+    if (current && current.peers.size > 0) {
+      return;
+    }
+    try {
+      const deleted = await this.#config.db.query<{ id: number }>(
+        `DELETE FROM rooms
+         WHERE id = $1 AND persistence_mode = 'p2p_only'
+         RETURNING id;`,
+        [roomId]
+      );
+      if (deleted.rows.length > 0) {
+        this.#rooms.delete(roomId);
+        this.#lastKnownPlayTimeMs.delete(roomId);
+        this.#roomTrafficStats.delete(roomId);
+        this.#broadcastStatsUpdate();
+      }
+    } catch {
+      // Ignore transient cleanup errors (maintenance sweep will retry).
+    }
   }
 
   /**
@@ -2057,7 +2128,7 @@ export class SignalingHandler {
       client.userId
     );
 
-    const { room, snapshot, events } = joinResult.data;
+    const { room, members, snapshot, events } = joinResult.data;
     const effectiveApproval = room.base_url
       ? await this.#config.roomsHandler.getEffectiveApprovalLevel(room.base_url)
       : 'p2p_only';
@@ -2080,6 +2151,7 @@ export class SignalingHandler {
 
     // Synchronously acquire or initialize room runtime state after all awaits
     // to prevent split-brain when multiple peers join or reconnect concurrently.
+    this.#cancelEmptyP2pRoomCleanup(room.id);
     let roomState = this.#rooms.get(room.id);
     const nowMs = this.#clock.performance.now();
     const graceRemainingMs = Math.max(
@@ -2203,6 +2275,7 @@ export class SignalingHandler {
         },
         roomTime,
         peers,
+        members,
         broadcasterClientId: roomState.broadcasterClientId,
         epoch: roomState.epoch,
         lastSeq: roomState.lastSeq,
@@ -2956,8 +3029,19 @@ export class SignalingHandler {
       );
     }
 
+    let leftAt: string | null = null;
     if (recordLeaveInDb) {
       await this.#config.roomsHandler.leaveRoom(client.session, roomId);
+      const leftRow = await this.#config.db.query<{ left_at: Date | string | null }>(
+        `SELECT left_at FROM room_users WHERE room_id = $1 AND user_id = $2;`,
+        [roomId, client.userId]
+      );
+      const rawLeft = leftRow.rows[0]?.left_at;
+      leftAt = rawLeft
+        ? rawLeft instanceof Date
+          ? rawLeft.toISOString()
+          : new Date(rawLeft).toISOString()
+        : new Date().toISOString();
     }
 
     for (const peer of roomState.peers.values()) {
@@ -2968,6 +3052,8 @@ export class SignalingHandler {
         payload: {
           clientId: client.clientId,
           userId: client.userId,
+          leftRoom: recordLeaveInDb,
+          ...(leftAt ? { leftAt } : {}),
         },
       });
     }
@@ -3011,12 +3097,16 @@ export class SignalingHandler {
         await this.#config.db.query(
           `UPDATE rooms
            SET play_time_ms = GREATEST(play_time_ms, $1),
-               broadcaster_client_id = NULL
+               broadcaster_client_id = NULL,
+               updated_at = now()
            WHERE id = $2;`,
           [frozenPlayTimeMs, roomId]
         );
         if (roomState.peers.size === 0) {
           this.#rooms.delete(roomId);
+          if (roomState.persistenceMode === 'p2p_only') {
+            this.#scheduleEmptyP2pRoomCleanup(roomId);
+          }
         }
       }
     } else if (roomState.peers.size === 0) {
@@ -3031,19 +3121,23 @@ export class SignalingHandler {
         // Still waiting in post-restart grace period for the previous broadcaster;
         // preserve broadcaster_client_id until the grace timer expires.
         await this.#config.db.query(
-          `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1) WHERE id = $2;`,
+          `UPDATE rooms SET play_time_ms = GREATEST(play_time_ms, $1), updated_at = now() WHERE id = $2;`,
           [frozenPlayTimeMs, roomId]
         );
       } else {
         await this.#config.db.query(
           `UPDATE rooms
            SET play_time_ms = GREATEST(play_time_ms, $1),
-               broadcaster_client_id = NULL
+               broadcaster_client_id = NULL,
+               updated_at = now()
            WHERE id = $2;`,
           [frozenPlayTimeMs, roomId]
         );
         if (roomState.peers.size === 0) {
           this.#rooms.delete(roomId);
+          if (roomState.persistenceMode === 'p2p_only') {
+            this.#scheduleEmptyP2pRoomCleanup(roomId);
+          }
         }
       }
     }
