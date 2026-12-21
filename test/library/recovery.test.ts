@@ -1569,6 +1569,8 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
     await clock.advanceUntilIdle();
 
     const pAlice = aliceState.ordered.log.push('from-alice');
+    await aliceState.flush();
+    await clock.advanceUntilIdle();
     const pBob = bobState.ordered.log.push('from-bob');
     await Promise.all([aliceState.flush(), bobState.flush()]);
     await clock.advanceUntilIdle();
