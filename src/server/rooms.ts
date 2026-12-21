@@ -15,6 +15,10 @@ import {
   VALID_PERSISTENCE_MODES,
   VALID_ROOM_VISIBILITIES,
 } from '../common/types.ts';
+import {
+  recordDeletedRoomStatistics,
+  type DeletedRoomStatsInfo,
+} from './maintenance.ts';
 
 export interface RoomsHandlerConfig {
   db: PGInterface;
@@ -257,10 +261,20 @@ export class RoomsHandler {
       `DELETE FROM room_events WHERE room_id = $1;`,
       [roomId]
     );
-    const deleted = await this.#config.db.query<{ id: number }>(
-      `DELETE FROM rooms WHERE id = $1 RETURNING id;`,
+    const deleted = await this.#config.db.query<
+      { id: number } & DeletedRoomStatsInfo
+    >(
+      `DELETE FROM rooms
+       WHERE id = $1
+       RETURNING
+         id,
+         (created_at >= date_trunc('day', now())) AS created_today,
+         (updated_at >= date_trunc('day', now())) AS active_today;`,
       [roomId]
     );
+    if (deleted.rows.length > 0) {
+      await recordDeletedRoomStatistics(this.#config.db, deleted.rows);
+    }
     return deleted.rows.length > 0;
   }
 

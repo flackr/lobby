@@ -28,6 +28,10 @@ import {
 } from '../common/types.ts';
 import type { VerificationEmail } from './db.ts';
 import {
+  recordDeletedRoomStatistics,
+  type DeletedRoomStatsInfo,
+} from './maintenance.ts';
+import {
   bytesToBase64Url,
   DEFAULT_KEY_ALGORITHM,
   sanitizePublicJwk,
@@ -1906,10 +1910,20 @@ Enjoy!`;
           `DELETE FROM room_users WHERE room_id = ANY($1::integer[]);`,
           [ownedRoomIds]
         );
-        await this.#config.db.query(
-          `DELETE FROM rooms WHERE id = ANY($1::integer[]);`,
+        const deletedRooms = await this.#config.db.query<
+          { id: number } & DeletedRoomStatsInfo
+        >(
+          `DELETE FROM rooms
+           WHERE id = ANY($1::integer[])
+           RETURNING
+             id,
+             (created_at >= date_trunc('day', now())) AS created_today,
+             (updated_at >= date_trunc('day', now())) AS active_today;`,
           [ownedRoomIds]
         );
+        if (deletedRooms.rows.length > 0) {
+          await recordDeletedRoomStatistics(this.#config.db, deletedRooms.rows);
+        }
       }
       await this.#config.db.query(
         `UPDATE room_events SET user_id = NULL WHERE user_id = $1;`,

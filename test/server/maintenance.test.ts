@@ -475,4 +475,232 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
     await server.close();
     await db.close();
   }, 15_000);
+
+  test('Preserves created and active room counts in daily_statistics when rooms are deleted', async () => {
+    const manualClock = new MockClock({ autoAdvance: false });
+    const db = new MockDB({
+      clock: manualClock,
+      baseDate: new Date('2026-08-01T10:00:00.000Z'),
+      setup: async (pg) => {
+        await initializeDatabase(pg);
+      },
+    });
+    await db.initialized;
+
+    const world = new MockEnvironment(manualClock);
+    const serverHost = world.createClient({ address: 'delstats.example.com' });
+    const server = new Server({
+      hostname: 'delstats.example.com',
+      port: 8000,
+      emailFrom: 'no-reply@delstats.example.com',
+      keyEncryptionSecret: 'delstats-secret',
+      bcryptSaltRounds: 4,
+      defaultBaseUrlApproval: 'persisted',
+      db,
+      clock: manualClock.api(),
+      transport: new MockTransport(),
+      createServer: serverHost.createServer,
+      WebSocketServer: serverHost.WebSocketServer,
+      statsStreamIntervalMs: 0,
+      emptyP2pRoomCleanupMs: 5 * 60 * 1000,
+      cleanupDelays: {
+        unverifiedUserDays: 7,
+        inactiveSessionDays: 30,
+        inactiveRoomDays: 60,
+        inactiveUserDays: 365,
+        inactiveP2pRoomMinutes: 5,
+      },
+    });
+
+    const run = async <T>(p: Promise<T>): Promise<T> => {
+      let done = false;
+      let result!: T;
+      let err: unknown;
+      p.then(
+        (v) => {
+          result = v;
+          done = true;
+        },
+        (e) => {
+          err = e;
+          done = true;
+        }
+      );
+      const maxVirtualMs = manualClock.now() + 200;
+      while (!done) {
+        await manualClock.advanceUntil((next) => next.when > maxVirtualMs);
+        if (!done) {
+          await new Promise<void>((r) => setImmediate(r));
+        }
+      }
+      if (err !== undefined) throw err;
+      return result;
+    };
+
+    const address = await server.listen();
+    const aliceClient = world.createClient();
+    await run(registerPlayer(aliceClient, address, 'stats-alice', 'Alice'));
+
+    const gameBaseUrl = 'https://delstats-game.example';
+    const redirectUri = `${gameBaseUrl}/cb`;
+    const authResp = await run(
+      aliceClient.fetch(`${address}/api/auth/authorize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ redirect_uri: redirectUri, scope: 'profile rooms' }),
+      })
+    );
+    const { code } = (await authResp.json()) as { code: string };
+    const sdk = new LobbyClient({
+      serverUrl: address,
+      baseUrl: gameBaseUrl,
+      fetch: aliceClient.fetch.bind(aliceClient),
+      WebSocket: aliceClient.WebSocket,
+      RTCPeerConnection: aliceClient.RTCPeerConnection,
+      clock: manualClock.api(),
+      logLevel: 'silent',
+    });
+    await run(sdk.exchangeAuthCode({ code, redirectUri }));
+
+    // Day 1 (2026-08-01): Create 4 rooms:
+    // 1. tempP2p: joined, emptied -> deleted by real-time empty-room timer
+    // 2. abandonedP2p: never joined -> deleted by maintenance runCleanup()
+    // 3. multiDayPersisted: survives to Day 2, active again on Day 2, then admin-deleted
+    // 4. dormantPersisted: survives to Day 2, NOT active on Day 2, then admin-deleted
+    const tempP2p = await run(
+      sdk.createRoom({
+        name: 'Temp P2P',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      })
+    );
+    await run(
+      sdk.createRoom({
+        name: 'Abandoned P2P',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      })
+    );
+    const multiDayPersisted = await run(
+      sdk.createRoom({
+        name: 'Multi-Day Persisted',
+        visibility: 'public',
+        persistenceMode: 'persisted',
+      })
+    );
+    const dormantPersisted = await run(
+      sdk.createRoom({
+        name: 'Dormant Persisted',
+        visibility: 'public',
+        persistenceMode: 'persisted',
+      })
+    );
+
+    const joinedTemp = await run(sdk.joinRoom({ roomId: tempP2p.id }));
+    await run(joinedTemp.leave());
+    for (let i = 0; i < 10; i++) {
+      await manualClock.advanceBy(20);
+      await new Promise<void>((r) => setImmediate(r));
+    }
+
+    // Advance 6 minutes -> tempP2p is auto-deleted by SignalingHandler timer.
+    await manualClock.advanceBy(6 * 60 * 1000);
+    // Sweep removes abandonedP2p.
+    const cleanupReport = await server.maintenance.runCleanup();
+    expect(cleanupReport.removedRooms).toBe(1);
+
+    // Live usage stats must still count all 4 rooms created & active on Day 1!
+    const day1Usage = await server.maintenance.getUsageStatistics();
+    expect(day1Usage.current.totalRooms).toBe(2);
+    expect(day1Usage.current.createdRoomsLast24h).toBe(4);
+    expect(day1Usage.current.dailyActiveRooms).toBe(4);
+    expect(day1Usage.current.weeklyActiveRooms).toBe(4);
+    expect(day1Usage.current.monthlyActiveRooms).toBe(4);
+    expect(day1Usage.daily[day1Usage.daily.length - 1].createdRooms).toBe(4);
+    expect(day1Usage.daily[day1Usage.daily.length - 1].activeRooms).toBe(4);
+
+    // Repeated rollups on Day 1 must be idempotent (no double-counting).
+    const day1Rollup1 = await server.maintenance.recordDailyStatistics();
+    const day1Rollup2 = await server.maintenance.recordDailyStatistics();
+    expect(day1Rollup1.created_rooms).toBe(4);
+    expect(day1Rollup1.daily_active_rooms).toBe(4);
+    expect(day1Rollup1.deleted_created_rooms).toBe(2);
+    expect(day1Rollup1.deleted_active_rooms).toBe(2);
+    expect(day1Rollup1.removed_rooms).toBe(2);
+    expect(day1Rollup2.created_rooms).toBe(4);
+    expect(day1Rollup2.daily_active_rooms).toBe(4);
+    expect(day1Rollup2.deleted_created_rooms).toBe(2);
+    expect(day1Rollup2.deleted_active_rooms).toBe(2);
+    expect(day1Rollup2.removed_rooms).toBe(2);
+
+    // Day 2 (2026-08-02): Advance 25 hours so Day 1 rooms are outside the rolling 24h window.
+    await manualClock.advanceBy(25 * 60 * 60 * 1000);
+
+    // Make multiDayPersisted active on Day 2, leave dormantPersisted untouched from Day 1.
+    await db.query(`UPDATE rooms SET updated_at = now() WHERE id = $1;`, [
+      multiDayPersisted.id,
+    ]);
+
+    // Admin deletes both rooms on Day 2.
+    expect(await server.rooms.adminDeleteRoom(multiDayPersisted.id)).toBe(true);
+    expect(await server.rooms.adminDeleteRoom(dormantPersisted.id)).toBe(true);
+
+    // Day 2 should count 0 created today, 1 active today (multiDayPersisted), 2 removed,
+    // and 3 weekly/monthly active rooms (2 deleted on Day 1 + 1 deleted on Day 2).
+    const day2Rollup = await server.maintenance.recordDailyStatistics();
+    expect(day2Rollup.created_rooms).toBe(0);
+    expect(day2Rollup.daily_active_rooms).toBe(1);
+    expect(day2Rollup.weekly_active_rooms).toBe(3);
+    expect(day2Rollup.monthly_active_rooms).toBe(3);
+    expect(day2Rollup.deleted_created_rooms).toBe(0);
+    expect(day2Rollup.deleted_active_rooms).toBe(1);
+    expect(day2Rollup.removed_rooms).toBe(2);
+
+    // Admin force-deleting a user who created a room on Day 2 preserves that room's Day 2 stats.
+    const bobClient = world.createClient();
+    await run(registerPlayer(bobClient, address, 'stats-bob', 'Bob'));
+    const bobRoomResp = await run(
+      bobClient.fetch(`${address}/api/rooms`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Bob Temp Room',
+          base_url: gameBaseUrl,
+          persistence_mode: 'persisted',
+        }),
+      })
+    );
+    expect(bobRoomResp.status).toBe(200);
+    const bobUserRes = await db.query<{ id: number }>(
+      `SELECT id FROM users WHERE username = 'stats-bob';`
+    );
+    const aliceUserRes = await db.query<{ id: number }>(
+      `SELECT id FROM users WHERE username = 'stats-alice';`
+    );
+    await db.query(
+      `UPDATE users SET access_level = 'admin' WHERE id = $1;`,
+      [aliceUserRes.rows[0].id]
+    );
+    const deleteUserResp = await run(
+      aliceClient.fetch(
+        `${address}/api/admin/users/${bobUserRes.rows[0].id}?force=true`,
+        { method: 'DELETE' }
+      )
+    );
+    expect(deleteUserResp.status).toBe(200);
+
+    const day2AfterUserDelete = await server.maintenance.getUsageStatistics();
+    expect(day2AfterUserDelete.current.totalRooms).toBe(0);
+    expect(day2AfterUserDelete.current.createdRoomsLast24h).toBe(1);
+    expect(day2AfterUserDelete.current.dailyActiveRooms).toBe(2);
+    expect(day2AfterUserDelete.current.weeklyActiveRooms).toBe(4);
+    expect(day2AfterUserDelete.daily.length).toBe(2);
+    expect(day2AfterUserDelete.daily[0].createdRooms).toBe(4);
+    expect(day2AfterUserDelete.daily[0].activeRooms).toBe(4);
+    expect(day2AfterUserDelete.daily[1].createdRooms).toBe(1);
+    expect(day2AfterUserDelete.daily[1].activeRooms).toBe(2);
+
+    await server.close();
+    await db.close();
+  }, 15_000);
 });

@@ -59,6 +59,10 @@ import type { PGInterface } from './types.ts';
 import type { WebSocketServerInterface } from './server.ts';
 import { hasScope, type AuthenticationHandler } from './user.ts';
 import type { RoomsHandler } from './rooms.ts';
+import {
+  recordDeletedRoomStatistics,
+  type DeletedRoomStatsInfo,
+} from './maintenance.ts';
 
 export interface SignalingHandlerConfig {
   db: PGInterface;
@@ -705,13 +709,19 @@ export class SignalingHandler {
       return;
     }
     try {
-      const deleted = await this.#config.db.query<{ id: number }>(
+      const deleted = await this.#config.db.query<
+        { id: number } & DeletedRoomStatsInfo
+      >(
         `DELETE FROM rooms
          WHERE id = $1 AND persistence_mode = 'p2p_only'
-         RETURNING id;`,
+         RETURNING
+           id,
+           (created_at >= date_trunc('day', now())) AS created_today,
+           (updated_at >= date_trunc('day', now())) AS active_today;`,
         [roomId]
       );
       if (deleted.rows.length > 0) {
+        await recordDeletedRoomStatistics(this.#config.db, deleted.rows);
         this.#rooms.delete(roomId);
         this.#lastKnownPlayTimeMs.delete(roomId);
         this.#roomTrafficStats.delete(roomId);

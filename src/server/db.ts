@@ -304,6 +304,19 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 11,
+    description:
+      'Add deleted_created_rooms and deleted_active_rooms counters to daily_statistics',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE daily_statistics ADD COLUMN deleted_created_rooms INTEGER NOT NULL DEFAULT 0;`
+      );
+      await client.query(
+        `ALTER TABLE daily_statistics ADD COLUMN deleted_active_rooms INTEGER NOT NULL DEFAULT 0;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {

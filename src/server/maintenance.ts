@@ -20,6 +20,11 @@ export interface CleanupReport {
   removedInactiveUsers: number;
 }
 
+export interface DeletedRoomStatsInfo {
+  created_today: boolean;
+  active_today: boolean;
+}
+
 export interface DailyStatisticsRow {
   time: Date;
   total_users: number;
@@ -32,6 +37,8 @@ export interface DailyStatisticsRow {
   created_rooms: number;
   removed_users: number;
   removed_rooms: number;
+  deleted_created_rooms: number;
+  deleted_active_rooms: number;
   verification_emails: number;
   recovery_emails: number;
   log: string;
@@ -82,6 +89,147 @@ function toUtcMonthKey(d: Date): string {
   return d.toISOString().slice(0, 7);
 }
 
+interface DailyStatsUpsertInput {
+  removedUsers?: number;
+  removedRooms?: number;
+  deletedCreatedRooms?: number;
+  deletedActiveRooms?: number;
+  log?: string;
+}
+
+async function upsertDailyStatisticsSnapshot(
+  db: PGInterface,
+  input: DailyStatsUpsertInput = {}
+): Promise<DailyStatisticsRow> {
+  const removedUsers = input.removedUsers ?? 0;
+  const removedRooms = input.removedRooms ?? 0;
+  const deletedCreatedRooms = input.deletedCreatedRooms ?? 0;
+  const deletedActiveRooms = input.deletedActiveRooms ?? 0;
+  const log = input.log ?? '';
+
+  const metricsRes = await db.query<{
+    total_users: string;
+    daily_active_users: string;
+    weekly_active_users: string;
+    monthly_active_users: string;
+    daily_active_rooms: string;
+    weekly_active_rooms: string;
+    monthly_active_rooms: string;
+    created_rooms: string;
+    verification_emails: string;
+    prev_6d_deleted_active_rooms: string;
+    prev_29d_deleted_active_rooms: string;
+  }>(`
+    SELECT
+      (SELECT COUNT(*) FROM users) AS total_users,
+      (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '1 day') AS daily_active_users,
+      (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '7 days') AS weekly_active_users,
+      (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '30 days') AS monthly_active_users,
+      (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '1 day') AS daily_active_rooms,
+      (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '7 days') AS weekly_active_rooms,
+      (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '30 days') AS monthly_active_rooms,
+      (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '1 day') AS created_rooms,
+      (SELECT COUNT(*) FROM verification_emails WHERE created_at >= now() - INTERVAL '1 day') AS verification_emails,
+      COALESCE(
+        (SELECT SUM(deleted_active_rooms)
+         FROM daily_statistics
+         WHERE time >= date_trunc('day', now()) - INTERVAL '6 days'
+           AND time < date_trunc('day', now())),
+        0
+      ) AS prev_6d_deleted_active_rooms,
+      COALESCE(
+        (SELECT SUM(deleted_active_rooms)
+         FROM daily_statistics
+         WHERE time >= date_trunc('day', now()) - INTERVAL '29 days'
+           AND time < date_trunc('day', now())),
+        0
+      ) AS prev_29d_deleted_active_rooms;
+  `);
+  const m = metricsRes.rows[0];
+  const prev6dDeletedActive = Number(m.prev_6d_deleted_active_rooms);
+  const prev29dDeletedActive = Number(m.prev_29d_deleted_active_rooms);
+
+  const upsertRes = await db.query<DailyStatisticsRow>(
+    `INSERT INTO daily_statistics (
+       time, total_users, daily_active_users, daily_active_rooms,
+       weekly_active_users, weekly_active_rooms,
+       monthly_active_users, monthly_active_rooms,
+       created_rooms, removed_users, removed_rooms,
+       deleted_created_rooms, deleted_active_rooms,
+       verification_emails, recovery_emails, log
+     )
+     VALUES (
+       date_trunc('day', now()), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, $14
+     )
+     ON CONFLICT (time) DO UPDATE SET
+       total_users = EXCLUDED.total_users,
+       daily_active_users = EXCLUDED.daily_active_users,
+       daily_active_rooms = EXCLUDED.daily_active_rooms + daily_statistics.deleted_active_rooms,
+       weekly_active_users = EXCLUDED.weekly_active_users,
+       weekly_active_rooms = EXCLUDED.weekly_active_rooms + daily_statistics.deleted_active_rooms,
+       monthly_active_users = EXCLUDED.monthly_active_users,
+       monthly_active_rooms = EXCLUDED.monthly_active_rooms + daily_statistics.deleted_active_rooms,
+       created_rooms = EXCLUDED.created_rooms + daily_statistics.deleted_created_rooms,
+       removed_users = daily_statistics.removed_users + EXCLUDED.removed_users,
+       removed_rooms = daily_statistics.removed_rooms + EXCLUDED.removed_rooms,
+       deleted_created_rooms = daily_statistics.deleted_created_rooms + EXCLUDED.deleted_created_rooms,
+       deleted_active_rooms = daily_statistics.deleted_active_rooms + EXCLUDED.deleted_active_rooms,
+       verification_emails = EXCLUDED.verification_emails,
+       log = CASE
+         WHEN daily_statistics.log = '' THEN EXCLUDED.log
+         WHEN EXCLUDED.log = '' THEN daily_statistics.log
+         ELSE daily_statistics.log || E'\\n' || EXCLUDED.log
+       END
+     RETURNING *;`,
+    [
+      Number(m.total_users),
+      Number(m.daily_active_users),
+      Number(m.daily_active_rooms) + deletedActiveRooms,
+      Number(m.weekly_active_users),
+      Number(m.weekly_active_rooms) + prev6dDeletedActive + deletedActiveRooms,
+      Number(m.monthly_active_users),
+      Number(m.monthly_active_rooms) + prev29dDeletedActive + deletedActiveRooms,
+      Number(m.created_rooms) + deletedCreatedRooms,
+      removedUsers,
+      removedRooms,
+      deletedCreatedRooms,
+      deletedActiveRooms,
+      Number(m.verification_emails),
+      log,
+    ]
+  );
+  return upsertRes.rows[0];
+}
+
+/**
+ * Records deleted rooms into today's `daily_statistics` row so rooms that were
+ * created and/or active today are preserved in daily, weekly, and monthly room
+ * metrics even after deletion (e.g. short-lived p2p_only rooms or admin cleanup).
+ */
+export async function recordDeletedRoomStatistics(
+  db: PGInterface,
+  deletedRooms: DeletedRoomStatsInfo[]
+): Promise<void> {
+  if (deletedRooms.length === 0) {
+    return;
+  }
+  let createdToday = 0;
+  let activeToday = 0;
+  for (const room of deletedRooms) {
+    if (room.created_today) {
+      createdToday += 1;
+    }
+    if (room.active_today) {
+      activeToday += 1;
+    }
+  }
+  await upsertDailyStatisticsSnapshot(db, {
+    removedRooms: deletedRooms.length,
+    deletedCreatedRooms: createdToday,
+    deletedActiveRooms: activeToday,
+  });
+}
+
 export class MaintenanceHandler {
   #config: MaintenanceHandlerConfig;
   #intervalId: number | null = null;
@@ -120,10 +268,8 @@ export class MaintenanceHandler {
       const cleanup = await this.runCleanup();
       const totalRemovedUsers =
         cleanup.removedUnverifiedUsers + cleanup.removedInactiveUsers;
-      const stats = await this.recordDailyStatistics(
-        totalRemovedUsers,
-        cleanup.removedRooms
-      );
+      // Removed rooms were already recorded into daily_statistics by runCleanup().
+      const stats = await this.recordDailyStatistics(totalRemovedUsers, 0);
       return { cleanup, stats };
     } finally {
       this.#running = false;
@@ -166,7 +312,9 @@ export class MaintenanceHandler {
       0,
       cleanupDelays.inactiveP2pRoomMinutes ?? 5
     );
-    const removedRoomsRes = await this.#config.db.query<{ id: number }>(
+    const removedRoomsRes = await this.#config.db.query<
+      { id: number } & DeletedRoomStatsInfo
+    >(
       `DELETE FROM rooms
        WHERE NOT (id = ANY($3::integer[]))
          AND (
@@ -177,9 +325,13 @@ export class MaintenanceHandler {
              AND updated_at < now() - ($2 * INTERVAL '1 minute')
            )
          )
-       RETURNING id;`,
+       RETURNING
+         id,
+         (created_at >= date_trunc('day', now())) AS created_today,
+         (updated_at >= date_trunc('day', now())) AS active_today;`,
       [cleanupDelays.inactiveRoomDays, inactiveP2pMinutes, activeRoomIds]
     );
+    await recordDeletedRoomStatistics(this.#config.db, removedRoomsRes.rows);
 
     // 5. Delete unverified users past unverifiedUserDays (preserving users referenced by active rooms/events).
     const removedUnverifiedRes = await this.#config.db.query<{ id: number }>(
@@ -219,75 +371,11 @@ export class MaintenanceHandler {
     removedRooms = 0,
     log = ''
   ): Promise<DailyStatisticsRow> {
-    const metricsRes = await this.#config.db.query<{
-      total_users: string;
-      daily_active_users: string;
-      weekly_active_users: string;
-      monthly_active_users: string;
-      daily_active_rooms: string;
-      weekly_active_rooms: string;
-      monthly_active_rooms: string;
-      created_rooms: string;
-      verification_emails: string;
-    }>(`
-      SELECT
-        (SELECT COUNT(*) FROM users) AS total_users,
-        (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '1 day') AS daily_active_users,
-        (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '7 days') AS weekly_active_users,
-        (SELECT COUNT(*) FROM users WHERE active_at >= now() - INTERVAL '30 days') AS monthly_active_users,
-        (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '1 day') AS daily_active_rooms,
-        (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '7 days') AS weekly_active_rooms,
-        (SELECT COUNT(*) FROM rooms WHERE updated_at >= now() - INTERVAL '30 days') AS monthly_active_rooms,
-        (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '1 day') AS created_rooms,
-        (SELECT COUNT(*) FROM verification_emails WHERE created_at >= now() - INTERVAL '1 day') AS verification_emails;
-    `);
-    const m = metricsRes.rows[0];
-
-    const upsertRes = await this.#config.db.query<DailyStatisticsRow>(
-      `INSERT INTO daily_statistics (
-         time, total_users, daily_active_users, daily_active_rooms,
-         weekly_active_users, weekly_active_rooms,
-         monthly_active_users, monthly_active_rooms,
-         created_rooms, removed_users, removed_rooms,
-         verification_emails, recovery_emails, log
-       )
-       VALUES (
-         date_trunc('day', now()), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 0, $12
-       )
-       ON CONFLICT (time) DO UPDATE SET
-         total_users = EXCLUDED.total_users,
-         daily_active_users = EXCLUDED.daily_active_users,
-         daily_active_rooms = EXCLUDED.daily_active_rooms,
-         weekly_active_users = EXCLUDED.weekly_active_users,
-         weekly_active_rooms = EXCLUDED.weekly_active_rooms,
-         monthly_active_users = EXCLUDED.monthly_active_users,
-         monthly_active_rooms = EXCLUDED.monthly_active_rooms,
-         created_rooms = EXCLUDED.created_rooms,
-         removed_users = daily_statistics.removed_users + EXCLUDED.removed_users,
-         removed_rooms = daily_statistics.removed_rooms + EXCLUDED.removed_rooms,
-         verification_emails = EXCLUDED.verification_emails,
-         log = CASE
-           WHEN daily_statistics.log = '' THEN EXCLUDED.log
-           WHEN EXCLUDED.log = '' THEN daily_statistics.log
-           ELSE daily_statistics.log || E'\\n' || EXCLUDED.log
-         END
-       RETURNING *;`,
-      [
-        Number(m.total_users),
-        Number(m.daily_active_users),
-        Number(m.daily_active_rooms),
-        Number(m.weekly_active_users),
-        Number(m.weekly_active_rooms),
-        Number(m.monthly_active_users),
-        Number(m.monthly_active_rooms),
-        Number(m.created_rooms),
-        removedUsers,
-        removedRooms,
-        Number(m.verification_emails),
-        log,
-      ]
-    );
-    return upsertRes.rows[0];
+    return upsertDailyStatisticsSnapshot(this.#config.db, {
+      removedUsers,
+      removedRooms,
+      log,
+    });
   }
 
   async getUsageStatistics(): Promise<UsageStatsSnapshot> {
@@ -303,6 +391,12 @@ export class MaintenanceHandler {
       created_rooms_24h: string;
       created_rooms_7d: string;
       created_rooms_30d: string;
+      deleted_daily_active_rooms: string;
+      deleted_weekly_active_rooms: string;
+      deleted_monthly_active_rooms: string;
+      deleted_created_rooms_24h: string;
+      deleted_created_rooms_7d: string;
+      deleted_created_rooms_30d: string;
       current_time: string | Date;
     }>(`
       SELECT
@@ -317,6 +411,46 @@ export class MaintenanceHandler {
         (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '1 day') AS created_rooms_24h,
         (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '7 days') AS created_rooms_7d,
         (SELECT COUNT(*) FROM rooms WHERE created_at >= now() - INTERVAL '30 days') AS created_rooms_30d,
+        COALESCE(
+          (SELECT deleted_active_rooms
+           FROM daily_statistics
+           WHERE time = date_trunc('day', now())),
+          0
+        ) AS deleted_daily_active_rooms,
+        COALESCE(
+          (SELECT SUM(deleted_active_rooms)
+           FROM daily_statistics
+           WHERE time >= date_trunc('day', now()) - INTERVAL '6 days'
+             AND time <= date_trunc('day', now())),
+          0
+        ) AS deleted_weekly_active_rooms,
+        COALESCE(
+          (SELECT SUM(deleted_active_rooms)
+           FROM daily_statistics
+           WHERE time >= date_trunc('day', now()) - INTERVAL '29 days'
+             AND time <= date_trunc('day', now())),
+          0
+        ) AS deleted_monthly_active_rooms,
+        COALESCE(
+          (SELECT deleted_created_rooms
+           FROM daily_statistics
+           WHERE time = date_trunc('day', now())),
+          0
+        ) AS deleted_created_rooms_24h,
+        COALESCE(
+          (SELECT SUM(deleted_created_rooms)
+           FROM daily_statistics
+           WHERE time >= date_trunc('day', now()) - INTERVAL '6 days'
+             AND time <= date_trunc('day', now())),
+          0
+        ) AS deleted_created_rooms_7d,
+        COALESCE(
+          (SELECT SUM(deleted_created_rooms)
+           FROM daily_statistics
+           WHERE time >= date_trunc('day', now()) - INTERVAL '29 days'
+             AND time <= date_trunc('day', now())),
+          0
+        ) AS deleted_created_rooms_30d,
         now() AS current_time;
     `);
     const cur = currentRes.rows[0];
@@ -325,14 +459,22 @@ export class MaintenanceHandler {
       totalUsers: Number(cur.total_users),
       totalRooms: Number(cur.total_rooms),
       dailyActiveUsers: Number(cur.daily_active_users),
-      dailyActiveRooms: Number(cur.daily_active_rooms),
+      dailyActiveRooms:
+        Number(cur.daily_active_rooms) + Number(cur.deleted_daily_active_rooms),
       weeklyActiveUsers: Number(cur.weekly_active_users),
-      weeklyActiveRooms: Number(cur.weekly_active_rooms),
+      weeklyActiveRooms:
+        Number(cur.weekly_active_rooms) +
+        Number(cur.deleted_weekly_active_rooms),
       monthlyActiveUsers: Number(cur.monthly_active_users),
-      monthlyActiveRooms: Number(cur.monthly_active_rooms),
-      createdRoomsLast24h: Number(cur.created_rooms_24h),
-      createdRoomsLast7d: Number(cur.created_rooms_7d),
-      createdRoomsLast30d: Number(cur.created_rooms_30d),
+      monthlyActiveRooms:
+        Number(cur.monthly_active_rooms) +
+        Number(cur.deleted_monthly_active_rooms),
+      createdRoomsLast24h:
+        Number(cur.created_rooms_24h) + Number(cur.deleted_created_rooms_24h),
+      createdRoomsLast7d:
+        Number(cur.created_rooms_7d) + Number(cur.deleted_created_rooms_7d),
+      createdRoomsLast30d:
+        Number(cur.created_rooms_30d) + Number(cur.deleted_created_rooms_30d),
     };
 
     const historyRes = await this.#config.db.query<DailyStatisticsRow>(
