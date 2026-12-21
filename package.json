@@ -24,7 +24,7 @@
     "@electric-sql/pglite": "^0.2.17",
     "@jest/globals": "^29.7.0",
     "@rollup/plugin-node-resolve": "^16.0.0",
-    "@rollup/plugin-terser": "^0.4.4",
+    "@rollup/plugin-terser": "^1.1.0",
     "@rollup/plugin-typescript": "^12.1.2",
     "@types/finalhandler": "^1.2.3",
     "@types/formidable": "^3.4.5",
