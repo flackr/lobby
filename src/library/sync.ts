@@ -1148,6 +1148,15 @@ export class SharedState {
       // the previous broadcaster), stay unready until onBroadcasterChanged().
     }
 
+    // Sync CRDT state to any peers already ready (e.g. via eager WS relay).
+    for (const readyPeerId of host.mesh.getReadyPeerIds()) {
+      const syncMsg: CrdtSyncWire = {
+        kind: 'crdt.sync',
+        tree: serializeTreeNode(this.#root),
+      };
+      host.mesh.sendTo(readyPeerId, 'eventual', syncMsg);
+    }
+
     this.#proxy = this.#createNodeProxy(
       [],
       'eventual',

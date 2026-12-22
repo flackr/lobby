@@ -103,6 +103,7 @@ interface ServerConfig {
   defaultBaseUrlApproval: ApprovalLevel;
   defaultTurnPolicy?: TurnPolicy;
   turnConfig?: ServerTurnConfig;
+  relayBeforeP2p?: boolean;
   bcryptSaltRounds?: number;
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
@@ -253,6 +254,7 @@ export class Server {
       clock: this.#config.clock,
       iceServers: this.#config.iceServers,
       turnConfig: this.#config.turnConfig,
+      relayBeforeP2p: this.#config.relayBeforeP2p,
       statsStreamIntervalMs: this.#config.statsStreamIntervalMs,
       statsRateWindowMs: this.#config.statsRateWindowMs,
       wsHeartbeatIntervalMs: this.#config.wsHeartbeatIntervalMs,

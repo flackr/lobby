@@ -97,6 +97,8 @@ export interface RoomJoinedPayload {
   events: RoomEventRecord[];
   /** Whether server WebSocket relay fallback (`signal.relay`) is allowed for this room's base_url policy. */
   relayAllowed?: boolean;
+  /** Whether clients should immediately route over WS relay while negotiating direct WebRTC P2P in the background. */
+  eagerRelay?: boolean;
   /** Server-issued TURN credentials and allowed scope for this room's base_url policy, when configured and permitted. */
   turn?: TurnCredentialsPayload;
 }

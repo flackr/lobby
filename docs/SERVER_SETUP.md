@@ -63,6 +63,9 @@ SMTP_SECURE=false
 
 # Default policy for unlisted game origins: denied | p2p_only | relayed | persisted
 DEFAULT_BASE_URL_APPROVAL=relayed
+# Optional: start relaying data over WS immediately while WebRTC connects in the background,
+# upgrading to direct P2P seamlessly once ready (only applies when relay is allowed).
+# RELAY_BEFORE_P2P=true
 # Default server TURN permissions for unlisted origins: data,audio (video off by default)
 DEFAULT_TURN_POLICY=data,audio
 ```

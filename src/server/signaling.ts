@@ -78,6 +78,8 @@ export interface SignalingHandlerConfig {
   clock?: ClockAPI;
   iceServers?: RTCIceServer[];
   turnConfig?: ServerTurnConfig;
+  /** When true (and relayAllowed is true for the room's base_url), instruct clients to relay over WS immediately and upgrade to P2P once WebRTC connects. */
+  relayBeforeP2p?: boolean;
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
   wsHeartbeatIntervalMs?: number;
@@ -2531,6 +2533,9 @@ export class SignalingHandler {
         snapshot,
         events,
         relayAllowed: roomState.relayAllowed,
+        ...(this.#config.relayBeforeP2p && roomState.relayAllowed
+          ? { eagerRelay: true }
+          : {}),
         ...(turn ? { turn } : {}),
       },
     });

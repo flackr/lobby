@@ -1,0 +1,596 @@
+import { beforeAll, describe, expect, test } from '@jest/globals';
+import { generateUserKeyPair } from '../../src/common/crypto.ts';
+import type {
+  RTCPeerConnectionConstructor,
+  RTCPeerConnectionInterface,
+  WebSocketInterface,
+} from '../../src/common/interfaces.ts';
+import { LobbyClient } from '../../src/library/index.ts';
+import { MockEnvironment } from '../mock/environment.ts';
+import { clock, createLobbyServer, lobbyDb } from '../mock/lobby.ts';
+
+function createGatedRTCPeerConnection(
+  BasePC: RTCPeerConnectionConstructor,
+  gate: {
+    released: boolean;
+    pending: Array<() => void>;
+    instances: RTCPeerConnectionInterface[];
+  }
+): RTCPeerConnectionConstructor {
+  return function GatedPC(config?: RTCConfiguration) {
+    const pc = new BasePC(config);
+    gate.instances.push(pc);
+
+    const origSetRemote = pc.setRemoteDescription.bind(pc);
+    pc.setRemoteDescription = async (desc: RTCSessionDescriptionInit) => {
+      if (!gate.released) {
+        await new Promise<void>((resolve) => {
+          gate.pending.push(resolve);
+        });
+      }
+      return origSetRemote(desc);
+    };
+
+    return pc;
+  } as unknown as RTCPeerConnectionConstructor;
+}
+
+function releaseGate(gate: {
+  released: boolean;
+  pending: Array<() => void>;
+}): void {
+  gate.released = true;
+  const callbacks = gate.pending.splice(0);
+  for (const cb of callbacks) {
+    cb();
+  }
+}
+
+async function createPlayer(
+  world: MockEnvironment,
+  address: string,
+  baseUrl: string,
+  username: string,
+  alias: string,
+  options: {
+    broadcasterOnlyWs?: boolean;
+    pcGate?: {
+      released: boolean;
+      pending: Array<() => void>;
+      instances: RTCPeerConnectionInterface[];
+    };
+    onWsSend?: (parsed: Record<string, unknown>) => void;
+  } = {}
+) {
+  const uiClient = world.createClient({ latency: 10 });
+  const netClient = world.createClient({ latency: 10 });
+  const keys = await generateUserKeyPair();
+
+  const form = new FormData();
+  form.set('username', username);
+  form.set('password', 'pw123456');
+  form.set('alias', alias);
+  form.set('algorithm', keys.algorithm);
+  form.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
+  form.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
+
+  const regResp = await uiClient.fetch(`${address}/api/register`, {
+    method: 'POST',
+    body: form,
+  });
+  expect(regResp.status).toBe(200);
+
+  const BaseWS = netClient.WebSocket;
+  const WebSocketCtor = options.onWsSend
+    ? (function WrappedWS(url: string, protocols?: string | string[]) {
+        const ws = new BaseWS(url, protocols);
+        const origSend = ws.send.bind(ws);
+        ws.send = (data: string) => {
+          try {
+            options.onWsSend?.(JSON.parse(data) as Record<string, unknown>);
+          } catch {
+            // Ignore non-JSON frames.
+          }
+          origSend(data);
+        };
+        return ws;
+      } as unknown as new (
+        url: string,
+        protocols?: string | string[]
+      ) => WebSocketInterface)
+    : BaseWS;
+
+  const RTCPeerConnectionCtor = options.pcGate
+    ? createGatedRTCPeerConnection(netClient.RTCPeerConnection, options.pcGate)
+    : netClient.RTCPeerConnection;
+
+  const sdk = new LobbyClient({
+    serverUrl: address,
+    fetch: netClient.fetch.bind(netClient),
+    WebSocket: WebSocketCtor,
+    RTCPeerConnection: RTCPeerConnectionCtor,
+    clock: world.clock.api(),
+    broadcasterOnlyWs: options.broadcasterOnlyWs,
+    autoStatsReporting: false,
+  });
+
+  const redirectUri = `${baseUrl}/cb`;
+  const authReq = await sdk.buildAuthorizeUrl({
+    redirectUri,
+    scopes: ['profile', 'rooms'],
+  });
+  const params = new URL(
+    authReq.url.replace('/#authorize?', '/authorize?')
+  ).searchParams;
+  const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      redirect_uri: redirectUri,
+      scope: 'profile rooms',
+      state: authReq.state,
+      code_challenge: params.get('code_challenge'),
+      code_challenge_method: 'S256',
+    }),
+  });
+  expect(approveResp.status).toBe(200);
+  const { code } = (await approveResp.json()) as { code: string };
+  await sdk.exchangeAuthCode({
+    code,
+    redirectUri,
+    codeVerifier: authReq.codeVerifier,
+  });
+
+  return { uiClient, netClient, sdk };
+}
+
+describe('Eager WS relay with seamless WebRTC P2P upgrade (RELAY_BEFORE_P2P)', () => {
+  beforeAll(async () => {
+    await lobbyDb.initialized;
+  });
+
+  test('routes messages immediately over WS relay then upgrades seamlessly to direct P2P', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      relayBeforeP2p: true,
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://eager-upgrade.example.com';
+
+    const gate = {
+      released: false,
+      pending: [] as Array<() => void>,
+      instances: [] as RTCPeerConnectionInterface[],
+    };
+    let relaySendCount = 0;
+    const onWsSend = (msg: Record<string, unknown>) => {
+      if (msg.type === 'signal.relay') {
+        relaySendCount += 1;
+      }
+    };
+
+    try {
+      const p1 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_u1',
+        'alice',
+        { pcGate: gate, onWsSend }
+      );
+      const p2 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_u2',
+        'bob',
+        { pcGate: gate, onWsSend }
+      );
+
+      const created = await p1.sdk.createRoom({
+        name: 'Eager Upgrade Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const room1 = await p1.sdk.joinRoom({ roomId: created.id });
+      const state1 = room1.defineState({ score: 0, note: 'init' });
+      await state1.ordered.score.set(1);
+
+      let room1ReadyCount = 0;
+      let room1UpgradeCount = 0;
+      room1.mesh.onPeerReady(() => {
+        room1ReadyCount += 1;
+      });
+      let resolveRoom1Upgraded!: () => void;
+      const room1Upgraded = new Promise<void>((r) => {
+        resolveRoom1Upgraded = r;
+      });
+      room1.mesh.onPeerUpgraded(() => {
+        room1UpgradeCount += 1;
+        resolveRoom1Upgraded();
+      });
+
+      const receivedOn1: unknown[] = [];
+      room1.mesh.onMessage((_from, ch, data) => {
+        if (
+          ch === 'ordered' &&
+          data &&
+          typeof data === 'object' &&
+          'tag' in data
+        ) {
+          receivedOn1.push((data as { tag: string }).tag);
+        }
+      });
+
+      const room2 = await p2.sdk.joinRoom({ code: created.code });
+      const state2 = room2.defineState({ score: 0, note: 'init' });
+
+      let room2UpgradeCount = 0;
+      let resolveRoom2Upgraded!: () => void;
+      const room2Upgraded = new Promise<void>((r) => {
+        resolveRoom2Upgraded = r;
+      });
+      room2.mesh.onPeerUpgraded(() => {
+        room2UpgradeCount += 1;
+        resolveRoom2Upgraded();
+      });
+      const receivedOn2: unknown[] = [];
+      room2.mesh.onMessage((_from, ch, data) => {
+        if (
+          ch === 'ordered' &&
+          data &&
+          typeof data === 'object' &&
+          'tag' in data
+        ) {
+          receivedOn2.push((data as { tag: string }).tag);
+        }
+      });
+
+      expect(room1.relayAllowed).toBe(true);
+      expect(room1.eagerRelay).toBe(true);
+      expect(room2.relayAllowed).toBe(true);
+      expect(room2.eagerRelay).toBe(true);
+
+      // Phase 1: WebRTC is still blocked by the gate, yet both peers are IMMEDIATELY ready via WS relay.
+      await room2.waitForBroadcaster();
+      await world.clock.advanceBy(100);
+
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerReady(room1.clientId)).toBe(true);
+      expect(room1.mesh.isPeerRelayed(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(true);
+      expect(room1ReadyCount).toBe(1);
+      expect(room1UpgradeCount).toBe(0);
+      expect(room2UpgradeCount).toBe(0);
+
+      // SharedState & raw mesh messages work immediately over WS relay.
+      await state2.ready;
+      expect(state2.ordered.score.get()).toBe(1);
+      const noteViaRelay = new Promise<void>((resolve) => {
+        const unsub = state1.eventual.note.on((node) => {
+          if (node.get() === 'via-relay') {
+            unsub();
+            resolve();
+          }
+        });
+      });
+      await state2.ordered.score.set(2);
+      await state2.eventual.note.set('via-relay');
+      room1.mesh.sendTo(room2.clientId, 'ordered', { tag: 'm1-from-1' });
+      room2.mesh.sendTo(room1.clientId, 'ordered', { tag: 'm1-from-2' });
+      await noteViaRelay;
+      await world.clock.advanceBy(100);
+
+      expect(state1.ordered.score.get()).toBe(2);
+      expect(state1.eventual.note.get()).toBe('via-relay');
+      expect(receivedOn1).toEqual(['m1-from-2']);
+      expect(receivedOn2).toEqual(['m1-from-1']);
+      expect(relaySendCount).toBeGreaterThan(0);
+      expect(room1.mesh.consumeP2pTrafficDelta().messages).toBe(0);
+      expect(room2.mesh.consumeP2pTrafficDelta().messages).toBe(0);
+
+      // Phase 2: Allow WebRTC signaling & ICE to complete -> seamless upgrade to direct P2P.
+      releaseGate(gate);
+      await Promise.all([room1Upgraded, room2Upgraded]);
+      await world.clock.advanceBy(100);
+
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerReady(room1.clientId)).toBe(true);
+      expect(room1.mesh.isPeerRelayed(room2.clientId)).toBe(false);
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(false);
+      // onPeerReady must NOT fire a duplicate event on upgrade.
+      expect(room1ReadyCount).toBe(1);
+      expect(room1UpgradeCount).toBe(1);
+      expect(room2UpgradeCount).toBe(1);
+
+      const relayCountAfterUpgrade = relaySendCount;
+      // Clear any ping traffic sent on upgrade before measuring post-upgrade traffic.
+      room1.mesh.consumeP2pTrafficDelta();
+      room2.mesh.consumeP2pTrafficDelta();
+
+      const noteViaP2p = new Promise<void>((resolve) => {
+        const unsub = state2.eventual.note.on((node) => {
+          if (node.get() === 'via-p2p') {
+            unsub();
+            resolve();
+          }
+        });
+      });
+      room1.mesh.sendTo(room2.clientId, 'ordered', { tag: 'm2-from-1' });
+      room2.mesh.sendTo(room1.clientId, 'ordered', { tag: 'm2-from-2' });
+      await state2.ordered.score.set(3);
+      await state1.eventual.note.set('via-p2p');
+      await noteViaP2p;
+      await world.clock.advanceBy(150);
+
+      expect(receivedOn1).toEqual(['m1-from-2', 'm2-from-2']);
+      expect(receivedOn2).toEqual(['m1-from-1', 'm2-from-1']);
+      expect(state1.ordered.score.get()).toBe(3);
+      expect(state2.eventual.note.get()).toBe('via-p2p');
+      // Zero additional WS relay frames after upgrade; traffic went over direct P2P!
+      expect(relaySendCount).toBe(relayCountAfterUpgrade);
+      expect(room1.mesh.consumeP2pTrafficDelta().messages).toBeGreaterThan(0);
+      expect(room2.mesh.consumeP2pTrafficDelta().messages).toBeGreaterThan(0);
+
+      await room2.leave();
+      await room1.leave();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('continues seamlessly on WS relay if background WebRTC fails', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      relayBeforeP2p: true,
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://eager-fail.example.com';
+
+    try {
+      const p1 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_f1',
+        'alice'
+      );
+      const p2 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_f2',
+        'bob'
+      );
+
+      // Block direct WebRTC (symmetric NAT without TURN) before joining.
+      world.blockWebRTC(p1.netClient, p2.netClient, true, 'all');
+
+      const created = await p1.sdk.createRoom({
+        name: 'Eager Fail Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const room1 = await p1.sdk.joinRoom({ roomId: created.id });
+      const room2 = await p2.sdk.joinRoom({ code: created.code });
+
+      let disconnects = 0;
+      room1.mesh.onPeerDisconnected(() => {
+        disconnects += 1;
+      });
+      room2.mesh.onPeerDisconnected(() => {
+        disconnects += 1;
+      });
+
+      const receivedOn1: string[] = [];
+      room1.mesh.onMessage((_from, ch, data) => {
+        if (
+          ch === 'ordered' &&
+          data &&
+          typeof data === 'object' &&
+          'msg' in data
+        ) {
+          receivedOn1.push((data as { msg: string }).msg);
+        }
+      });
+
+      await room2.waitForBroadcaster();
+      room2.mesh.sendTo(room1.clientId, 'ordered', { msg: 'before-ice-fail' });
+      await world.clock.advanceBy(300);
+
+      // Background WebRTC has failed and closed, yet both peers remain seamlessly on WS relay.
+      expect(disconnects).toBe(0);
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerReady(room1.clientId)).toBe(true);
+      expect(room1.mesh.isPeerRelayed(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(true);
+
+      room2.mesh.sendTo(room1.clientId, 'ordered', { msg: 'after-ice-fail' });
+      await world.clock.advanceBy(100);
+      expect(receivedOn1).toEqual(['before-ice-fail', 'after-ice-fail']);
+
+      await room2.leave();
+      await room1.leave();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('does not enable eager relay when origin policy is p2p_only', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      relayBeforeP2p: true,
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://eager-p2p-only.example.com';
+
+    const gate = {
+      released: false,
+      pending: [] as Array<() => void>,
+      instances: [] as RTCPeerConnectionInterface[],
+    };
+    let relaySendCount = 0;
+
+    try {
+      const p1 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_p1',
+        'alice',
+        {
+          pcGate: gate,
+          onWsSend: (msg) => {
+            if (msg.type === 'signal.relay') relaySendCount += 1;
+          },
+        }
+      );
+      const p2 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_p2',
+        'bob',
+        {
+          pcGate: gate,
+          onWsSend: (msg) => {
+            if (msg.type === 'signal.relay') relaySendCount += 1;
+          },
+        }
+      );
+
+      const created = await p1.sdk.createRoom({
+        name: 'P2P Only Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const room1 = await p1.sdk.joinRoom({ roomId: created.id });
+      const room2 = await p2.sdk.joinRoom({ code: created.code });
+
+      expect(room1.relayAllowed).toBe(false);
+      expect(room1.eagerRelay).toBe(false);
+      expect(room2.relayAllowed).toBe(false);
+      expect(room2.eagerRelay).toBe(false);
+
+      await world.clock.advanceBy(100);
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(false);
+      expect(room2.mesh.isPeerReady(room1.clientId)).toBe(false);
+      expect(relaySendCount).toBe(0);
+
+      releaseGate(gate);
+      await Promise.all([
+        room2.waitForBroadcaster(),
+        room1.mesh.waitForPeers([room2.clientId]),
+      ]);
+
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerReady(room1.clientId)).toBe(true);
+      expect(room1.mesh.isPeerRelayed(room2.clientId)).toBe(false);
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(false);
+      expect(relaySendCount).toBe(0);
+
+      await room2.leave();
+      await room1.leave();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('defers broadcasterOnlyWs detach until eager-relayed peer upgrades to direct P2P', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      relayBeforeP2p: true,
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://eager-detach.example.com';
+
+    const gate = {
+      released: false,
+      pending: [] as Array<() => void>,
+      instances: [] as RTCPeerConnectionInterface[],
+    };
+
+    try {
+      const p1 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_d1',
+        'alice',
+        { pcGate: gate }
+      );
+      const p2 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_d2',
+        'bob',
+        { pcGate: gate, broadcasterOnlyWs: true }
+      );
+
+      const created = await p1.sdk.createRoom({
+        name: 'Eager Detach Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const room1 = await p1.sdk.joinRoom({ roomId: created.id });
+      const room2 = await p2.sdk.joinRoom({ code: created.code });
+
+      let resolveRoom1Upgraded!: () => void;
+      const room1Upgraded = new Promise<void>((r) => {
+        resolveRoom1Upgraded = r;
+      });
+      room1.mesh.onPeerUpgraded(() => {
+        resolveRoom1Upgraded();
+      });
+
+      let resolveRoom2Upgraded!: () => void;
+      const room2Upgraded = new Promise<void>((r) => {
+        resolveRoom2Upgraded = r;
+      });
+      room2.mesh.onPeerUpgraded(() => {
+        resolveRoom2Upgraded();
+      });
+
+      await room2.waitForBroadcaster();
+      await world.clock.advanceBy(100);
+
+      // Still relayed -> must NOT detach server WS yet!
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(true);
+      expect(room2.isServerWsConnected).toBe(true);
+
+      // Release WebRTC -> upgrades to direct P2P -> deferred detach completes cleanly!
+      releaseGate(gate);
+      await Promise.all([room1Upgraded, room2Upgraded]);
+      await world.clock.advanceBy(100);
+
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(false);
+      expect(room2.isServerWsConnected).toBe(false);
+
+      // Direct P2P messaging still works after WS detach.
+      const received: string[] = [];
+      room1.mesh.onMessage((_from, ch, data) => {
+        if (
+          ch === 'ordered' &&
+          data &&
+          typeof data === 'object' &&
+          'ok' in data
+        ) {
+          received.push((data as { ok: string }).ok);
+        }
+      });
+      room2.mesh.sendTo(room1.clientId, 'ordered', { ok: 'post-detach-p2p' });
+      await world.clock.advanceBy(100);
+      expect(received).toEqual(['post-detach-p2p']);
+
+      await room2.leave();
+      await room1.leave();
+    } finally {
+      await server.close();
+    }
+  });
+});

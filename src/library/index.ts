@@ -471,6 +471,7 @@ export class LobbyRoom {
   #broadcasterClientId: string | null;
   #epoch: number;
   #relayAllowed: boolean;
+  #eagerRelay: boolean;
   #broadcasterOnlyWs: boolean;
   #statsReportIntervalMs: number;
   #autoStatsReporting: boolean;
@@ -482,6 +483,7 @@ export class LobbyRoom {
   #pendingRelayBytes: number = 0;
   #pendingRelayMediaBytes: number = 0;
   #detached: boolean = false;
+  #deferredDetachRequested: boolean = false;
   #reconnecting: boolean = false;
   #connectionStatus: RoomConnectionStatus = 'connected';
   #reconnectBaseDelayMs: number;
@@ -670,6 +672,7 @@ export class LobbyRoom {
       this.#connectionStatus = 'reconnecting';
     }
     this.#relayAllowed = params.joined.relayAllowed ?? true;
+    this.#eagerRelay = Boolean(this.#relayAllowed && params.joined.eagerRelay);
     this.#broadcasterOnlyWs = params.broadcasterOnlyWs;
     this.#reconnectBaseDelayMs = params.reconnectBaseDelayMs;
     this.#reconnectMaxDelayMs = params.reconnectMaxDelayMs;
@@ -767,6 +770,7 @@ export class LobbyRoom {
       },
       canRelay: () =>
         this.#relayAllowed && Boolean(this.#ws && this.#ws.readyState === 1),
+      eagerRelay: this.#eagerRelay,
       logger: this.#logger.child ? this.#logger.child('mesh') : this.#logger,
     });
 
@@ -928,8 +932,28 @@ export class LobbyRoom {
       }
     });
 
+    this.#mesh.onPeerUpgraded((peer) => {
+      if (this.#left) return;
+      this.#sendPeerPingTo(peer.clientId);
+      if (
+        this.#deferredDetachRequested &&
+        !this.isBroadcaster &&
+        this.#mesh.getRelayedPeerIds().length === 0
+      ) {
+        this.detachServerWs();
+      }
+    });
+
     this.#mesh.onPeerLeft((leftClientId) => {
       this.#clearPeerPing(leftClientId);
+      if (
+        this.#deferredDetachRequested &&
+        !this.#left &&
+        !this.isBroadcaster &&
+        this.#mesh.getRelayedPeerIds().length === 0
+      ) {
+        this.detachServerWs();
+      }
     });
 
     this.#mesh.onPeerDisconnected((disconnectedClientId) => {
@@ -1404,6 +1428,10 @@ export class LobbyRoom {
 
   get relayAllowed(): boolean {
     return this.#relayAllowed;
+  }
+
+  get eagerRelay(): boolean {
+    return this.#eagerRelay;
   }
 
   get connectionStatus(): RoomConnectionStatus {
@@ -2605,6 +2633,11 @@ export class LobbyRoom {
     if (this.#left || this.isBroadcaster || !this.#ws || this.#detached) {
       return;
     }
+    if (this.#mesh.getRelayedPeerIds().length > 0) {
+      this.#deferredDetachRequested = true;
+      return;
+    }
+    this.#deferredDetachRequested = false;
     this.#detached = true;
     this.#clearWsKeepalive();
     const ws = this.#ws;
@@ -2932,6 +2965,8 @@ export class LobbyRoom {
           if (typeof joined.relayAllowed === 'boolean') {
             this.#relayAllowed = joined.relayAllowed;
           }
+          this.#eagerRelay = Boolean(this.#relayAllowed && joined.eagerRelay);
+          this.#mesh.setEagerRelay(this.#eagerRelay);
           this.#applyServerTurnCredentials(joined.turn ?? null);
           if (typeof joined.roomTime === 'number') {
             const targetRoomTime = Math.max(joined.roomTime, this.now());

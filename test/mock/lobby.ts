@@ -25,6 +25,7 @@ export type LobbyServerOptions = {
   keyEncryptionSecret?: string;
   allowedOrigins?: string[];
   defaultBaseUrlApproval?: ApprovalLevel;
+  relayBeforeP2p?: boolean;
   limits?: Partial<LimitsConfig>;
   iceServers?: RTCIceServer[];
   statsStreamIntervalMs?: number;
@@ -56,6 +57,7 @@ const createLobbyServer = (
       safeNames: true,
       bcryptSaltRounds: 4,
       defaultBaseUrlApproval: options.defaultBaseUrlApproval,
+      relayBeforeP2p: options.relayBeforeP2p,
       db: lobbyDb,
       clock: options.clock ?? environment.clock.api(),
       transport: transport,

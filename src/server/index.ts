@@ -79,6 +79,9 @@ async function run() {
     process.env.DEFAULT_TURN_POLICY
   );
   const turnConfig = parseTurnConfigFromEnv(process.env);
+  const relayBeforeP2p = ['1', 'true', 'yes'].includes(
+    (process.env.RELAY_BEFORE_P2P || '').trim().toLowerCase()
+  );
   const server = new Server({
     port: parseInt(process.env.PORT),
     emailFrom: process.env.EMAIL_FROM,
@@ -89,6 +92,7 @@ async function run() {
     defaultBaseUrlApproval,
     defaultTurnPolicy,
     turnConfig,
+    relayBeforeP2p,
     iceServers: parseIceServers(process.env.ICE_SERVERS),
     allowedOrigins: process.env.ALLOWED_ORIGINS
       ? process.env.ALLOWED_ORIGINS.split(',')

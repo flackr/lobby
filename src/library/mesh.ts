@@ -52,6 +52,8 @@ export interface PeerMeshConfig {
     data: unknown
   ) => void;
   canRelay?: () => boolean;
+  /** When true (and relay is available), start relaying over WS immediately while negotiating WebRTC P2P in the background. */
+  eagerRelay?: boolean;
   logger?: LoggerInterface;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
@@ -99,6 +101,7 @@ interface PeerConnectionRecord {
   usedServerTurn: boolean;
   ready: boolean;
   everReady: boolean;
+  everDirectReady: boolean;
   offerPending: boolean;
   remoteSignaled: boolean;
   closed: boolean;
@@ -196,6 +199,7 @@ export class PeerMesh {
   > = new Map();
   #messageListeners: Set<MeshMessageListener> = new Set();
   #peerReadyListeners: Set<MeshPeerListener> = new Set();
+  #peerUpgradedListeners: Set<MeshPeerListener> = new Set();
   #peerLeftListeners: Set<MeshPeerLeftListener> = new Set();
   #peerDisconnectedListeners: Set<MeshPeerLeftListener> = new Set();
   #authFailedListeners: Set<(clientId: string) => void> = new Set();
@@ -207,15 +211,21 @@ export class PeerMesh {
   #turnRelaySentMessages: number = 0;
   #turnRelaySentBytes: number = 0;
   #serverTurnUrls: string[] = [];
+  #eagerRelay: boolean = false;
   #encoder: TextEncoder = new TextEncoder();
   #closed: boolean = false;
 
   constructor(config: PeerMeshConfig) {
     this.#config = config;
     this.#logger = config.logger ?? NOOP_LOGGER;
+    this.#eagerRelay = Boolean(config.eagerRelay);
     this.#serverTurnUrls = config.serverTurnUrls
       ? [...config.serverTurnUrls]
       : [];
+  }
+
+  setEagerRelay(enabled: boolean): void {
+    this.#eagerRelay = Boolean(enabled);
   }
 
   updateRtcConfiguration(
@@ -239,6 +249,11 @@ export class PeerMesh {
   onPeerReady(listener: MeshPeerListener): () => void {
     this.#peerReadyListeners.add(listener);
     return () => this.#peerReadyListeners.delete(listener);
+  }
+
+  onPeerUpgraded(listener: MeshPeerListener): () => void {
+    this.#peerUpgradedListeners.add(listener);
+    return () => this.#peerUpgradedListeners.delete(listener);
   }
 
   onPeerLeft(listener: MeshPeerLeftListener): () => void {
@@ -285,7 +300,17 @@ export class PeerMesh {
 
   isPeerRelayed(clientId: string): boolean {
     const rec = this.#peers.get(clientId);
-    return Boolean(rec && rec.viaRelay);
+    return Boolean(rec && !rec.closed && rec.viaRelay);
+  }
+
+  getRelayedPeerIds(): string[] {
+    const relayed: string[] = [];
+    for (const [clientId, rec] of this.#peers) {
+      if (rec.viaRelay && !rec.closed) {
+        relayed.push(clientId);
+      }
+    }
+    return relayed;
   }
 
   isPeerUsingTurn(clientId: string): boolean {
@@ -404,6 +429,7 @@ export class PeerMesh {
           void this.#acceptOffer(record, pendingOffer);
         }
       }
+      this.#maybeStartEagerRelay(record);
     }
   }
 
@@ -509,6 +535,27 @@ export class PeerMesh {
     }
     const record = this.#createPeerRecord(entry);
     void this.#initiateOffer(record);
+    this.#maybeStartEagerRelay(record);
+  }
+
+  #canRelayNow(): boolean {
+    return (
+      Boolean(this.#config.sendRelay) &&
+      (this.#config.canRelay ? this.#config.canRelay() : true)
+    );
+  }
+
+  #maybeStartEagerRelay(record: PeerConnectionRecord): void {
+    if (
+      !this.#eagerRelay ||
+      record.closed ||
+      record.ready ||
+      !this.#canRelayNow()
+    ) {
+      return;
+    }
+    record.viaRelay = true;
+    this.#promotePeerReady(record);
   }
 
   /**
@@ -601,11 +648,15 @@ export class PeerMesh {
           });
           return;
         }
-        if (record.offerPending || record.everReady || record.pc.remoteDescription) {
+        if (
+          record.offerPending ||
+          record.everDirectReady ||
+          record.pc.remoteDescription
+        ) {
           this.#logger.debug('replacing existing peer connection on incoming offer', {
             fromClientId,
             offerPending: record.offerPending,
-            everReady: record.everReady,
+            everDirectReady: record.everDirectReady,
           });
           this.#saveOutboundQueue(fromClientId, record.outboundQueue);
           this.#peers.delete(fromClientId);
@@ -615,6 +666,7 @@ export class PeerMesh {
         }
       } else if (!record) {
         record = this.#createPeerRecord(entry);
+        this.#maybeStartEagerRelay(record);
       }
       await this.#acceptOffer(record, data as RTCSessionDescriptionInit);
       return;
@@ -726,7 +778,7 @@ export class PeerMesh {
     record.outboundQueue.push({ channel, data });
     if (
       !this.#closed &&
-      record.everReady &&
+      record.everDirectReady &&
       (!dc || dc.readyState !== 'connecting')
     ) {
       const peerId = record.entry.clientId;
@@ -845,6 +897,7 @@ export class PeerMesh {
     this.#closeListeners.clear();
     this.#messageListeners.clear();
     this.#peerReadyListeners.clear();
+    this.#peerUpgradedListeners.clear();
     this.#peerLeftListeners.clear();
     this.#peerDisconnectedListeners.clear();
     this.#authFailedListeners.clear();
@@ -916,6 +969,7 @@ export class PeerMesh {
       usedServerTurn: false,
       ready: false,
       everReady: false,
+      everDirectReady: false,
       offerPending: false,
       remoteSignaled: false,
       closed: false,
@@ -959,10 +1013,23 @@ export class PeerMesh {
       }
 
       if (state === 'failed') {
-        const canRelay =
-          Boolean(this.#config.sendRelay) &&
-          (this.#config.canRelay ? this.#config.canRelay() : true);
-        if (!record.everReady && canRelay) {
+        if (record.viaRelay) {
+          // Background WebRTC upgrade failed while already running on WS relay ->
+          // close the failed peer connection and continue seamlessly on WS relay.
+          this.#logger.info(
+            'background WebRTC upgrade failed; continuing on WS relay',
+            { peerId: entry.clientId }
+          );
+          record.offerPending = false;
+          try {
+            pc.close();
+          } catch {
+            // Ignore close errors on failed peer connection.
+          }
+          return;
+        }
+        const canRelay = this.#canRelayNow();
+        if (!record.everDirectReady && canRelay) {
           // Initial direct WebRTC failed (e.g. symmetric NAT) -> fall back to server WebSocket relay.
           this.#logger.info('direct WebRTC failed; falling back to WS relay', {
             peerId: entry.clientId,
@@ -989,7 +1056,7 @@ export class PeerMesh {
         return;
       }
 
-      if (state === 'disconnected' && record.everReady && !record.viaRelay) {
+      if (state === 'disconnected' && record.everDirectReady && !record.viaRelay) {
         record.ready = false;
         record.closed = true;
         this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
@@ -1106,7 +1173,7 @@ export class PeerMesh {
         return;
       }
 
-      if (!record.ready) {
+      if (!record.verified || !record.ready) {
         if (name !== 'transient') {
           record.inboundBuffer.push({ channel: name, data: parsed });
         }
@@ -1117,7 +1184,12 @@ export class PeerMesh {
     });
 
     channel.addEventListener('close', () => {
-      if (record.closed || this.#closed || record.viaRelay || !record.everReady) {
+      if (
+        record.closed ||
+        this.#closed ||
+        record.viaRelay ||
+        !record.everDirectReady
+      ) {
         return;
       }
       if (name === 'ordered' || name === 'eventual') {
@@ -1243,7 +1315,7 @@ export class PeerMesh {
   }
 
   #maybePromotePeerReady(record: PeerConnectionRecord): void {
-    if (record.ready || record.closed || !record.verified) {
+    if (record.closed || !record.verified) {
       return;
     }
     const orderedOpen = record.channels.ordered?.readyState === 'open';
@@ -1252,7 +1324,40 @@ export class PeerMesh {
     if (!orderedOpen || !eventualOpen || !transientOpen) {
       return;
     }
-    this.#promotePeerReady(record);
+    if (!record.ready) {
+      this.#promotePeerReady(record);
+      return;
+    }
+    if (record.viaRelay) {
+      this.#upgradePeerToDirect(record);
+    }
+  }
+
+  #upgradePeerToDirect(record: PeerConnectionRecord): void {
+    if (record.closed || !record.viaRelay) {
+      return;
+    }
+    record.viaRelay = false;
+    record.everDirectReady = true;
+    record.offerPending = false;
+    void this.#detectTurnForRecord(record);
+    this.#logger.info('peer mesh upgraded from WS relay to direct WebRTC', {
+      peerId: record.entry.clientId,
+    });
+
+    const outbound = record.outboundQueue.splice(0);
+    for (const item of outbound) {
+      this.#sendDirect(record, item.channel, item.data);
+    }
+
+    for (const listener of this.#peerUpgradedListeners) {
+      listener(record.entry);
+    }
+
+    const inbound = record.inboundBuffer.splice(0);
+    for (const item of inbound) {
+      this.#deliverOrForward(record.entry.clientId, item.channel, item.data);
+    }
   }
 
   async #detectTurnForRecord(record: PeerConnectionRecord): Promise<void> {
@@ -1284,8 +1389,9 @@ export class PeerMesh {
     }
     record.ready = true;
     record.everReady = true;
-    record.offerPending = false;
     if (!record.viaRelay) {
+      record.everDirectReady = true;
+      record.offerPending = false;
       void this.#detectTurnForRecord(record);
     }
     this.#logger.info('peer mesh ready', {
