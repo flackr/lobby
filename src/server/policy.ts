@@ -6,9 +6,16 @@ import 'dotenv/config';
 import type { PGInterface } from './types.ts';
 import { RoomsHandler } from './rooms.ts';
 import {
+  DEFAULT_TURN_POLICY,
   VALID_APPROVAL_LEVELS,
   type ApprovalLevel,
+  type TurnPolicy,
 } from '../common/types.ts';
+import {
+  formatTurnPolicy,
+  parseTurnPolicyString,
+  resolveTurnPolicy,
+} from './turn.ts';
 
 const { Pool } = pg;
 
@@ -42,7 +49,8 @@ export function printPolicyUsage(io: PolicyIO): void {
       'Usage:',
       '  npm run policy -- list',
       '  npm run policy -- get <base_url>',
-      '  npm run policy -- set <base_url> <denied|p2p_only|relayed|persisted> [notes...]',
+      '  npm run policy -- set <base_url> <denied|p2p_only|relayed|persisted> [--turn=<none|all|default|data,audio,video>] [notes...]',
+      '  npm run policy -- turn <base_url> <none|all|default|data,audio,video>',
       '  npm run policy -- remove <base_url>',
     ].join('\n')
   );
@@ -53,6 +61,7 @@ export async function runPolicyCommand(
   args: string[],
   options: {
     defaultApproval?: ApprovalLevel;
+    defaultTurnPolicy?: TurnPolicy;
     io?: PolicyIO;
   } = {}
 ): Promise<number> {
@@ -62,9 +71,13 @@ export async function runPolicyCommand(
   };
   const defaultApproval: ApprovalLevel =
     options.defaultApproval ?? 'relayed';
+  const defaultTurnPolicy: TurnPolicy = {
+    ...(options.defaultTurnPolicy ?? DEFAULT_TURN_POLICY),
+  };
   const rooms = new RoomsHandler({
     db,
     defaultBaseUrlApproval: defaultApproval,
+    defaultTurnPolicy,
   });
 
   const [command, ...rest] = args;
@@ -79,20 +92,28 @@ export async function runPolicyCommand(
       base_url: string;
       approval_level: ApprovalLevel;
       notes: string | null;
+      turn_data: boolean | null;
+      turn_audio: boolean | null;
+      turn_video: boolean | null;
       updated_at: Date;
     }>(
-      `SELECT base_url, approval_level, notes, updated_at
+      `SELECT base_url, approval_level, notes, turn_data, turn_audio, turn_video, updated_at
        FROM base_url_policies
        ORDER BY base_url ASC;`
     );
     io.log(`Default approval level: ${defaultApproval}`);
+    io.log(`Default TURN policy: ${formatTurnPolicy(defaultTurnPolicy)}`);
     if (result.rows.length === 0) {
       io.log('No explicit base_url policies configured.');
       return 0;
     }
     for (const row of result.rows) {
+      const resolvedTurn = resolveTurnPolicy(row, defaultTurnPolicy);
+      const turnLabel = resolvedTurn.isDefault
+        ? `turn=${formatTurnPolicy(resolvedTurn.policy)}[default]`
+        : `turn=${formatTurnPolicy(resolvedTurn.policy)}`;
       const notesSuffix = row.notes ? `  # ${row.notes}` : '';
-      io.log(`${row.base_url}\t${row.approval_level}${notesSuffix}`);
+      io.log(`${row.base_url}\t${row.approval_level}\t${turnLabel}${notesSuffix}`);
     }
     return 0;
   }
@@ -112,22 +133,31 @@ export async function runPolicyCommand(
     const explicitRes = await db.query<{
       approval_level: ApprovalLevel;
       notes: string | null;
+      turn_data: boolean | null;
+      turn_audio: boolean | null;
+      turn_video: boolean | null;
     }>(
-      `SELECT approval_level, notes FROM base_url_policies WHERE base_url = $1;`,
+      `SELECT approval_level, notes, turn_data, turn_audio, turn_video
+       FROM base_url_policies
+       WHERE base_url = $1;`,
       [baseUrl]
     );
     if (explicitRes.rows.length > 0) {
       const row = explicitRes.rows[0];
+      const resolvedTurn = resolveTurnPolicy(row, defaultTurnPolicy);
+      const turnSuffix = ` turn=${formatTurnPolicy(resolvedTurn.policy)}${resolvedTurn.isDefault ? ' [default]' : ' [explicit]'}`;
       const notesSuffix = row.notes ? ` (${row.notes})` : '';
-      io.log(`${baseUrl}: ${row.approval_level} [explicit]${notesSuffix}`);
+      io.log(`${baseUrl}: ${row.approval_level} [explicit]${turnSuffix}${notesSuffix}`);
     } else {
-      io.log(`${baseUrl}: ${defaultApproval} [default]`);
+      io.log(
+        `${baseUrl}: ${defaultApproval} [default] turn=${formatTurnPolicy(defaultTurnPolicy)} [default]`
+      );
     }
     return 0;
   }
 
   if (command === 'set') {
-    const [rawUrl, level, ...noteParts] = rest;
+    const [rawUrl, level, ...extraParts] = rest;
     if (!rawUrl || !level) {
       io.error('Missing <base_url> or <approval_level>');
       printPolicyUsage(io);
@@ -144,9 +174,69 @@ export async function runPolicyCommand(
       );
       return 1;
     }
+    let turnPolicy: TurnPolicy | null | undefined = undefined;
+    const noteParts: string[] = [];
+    for (const part of extraParts) {
+      if (part.startsWith('--turn=')) {
+        const rawTurn = part.slice('--turn='.length).trim();
+        if (rawTurn === 'default') {
+          turnPolicy = null;
+        } else {
+          try {
+            turnPolicy = parseTurnPolicyString(rawTurn);
+          } catch (err) {
+            io.error(err instanceof Error ? err.message : String(err));
+            return 1;
+          }
+        }
+      } else {
+        noteParts.push(part);
+      }
+    }
     const notes = noteParts.length > 0 ? noteParts.join(' ') : null;
-    await rooms.setBaseUrlPolicy(baseUrl, level as ApprovalLevel, notes);
-    io.log(`Set policy for ${baseUrl} -> ${level}`);
+    await rooms.setBaseUrlPolicy(
+      baseUrl,
+      level as ApprovalLevel,
+      notes,
+      turnPolicy
+    );
+    const turnNote =
+      turnPolicy === undefined
+        ? ''
+        : turnPolicy === null
+          ? ' (TURN: default)'
+          : ` (TURN: ${formatTurnPolicy(turnPolicy)})`;
+    io.log(`Set policy for ${baseUrl} -> ${level}${turnNote}`);
+    return 0;
+  }
+
+  if (command === 'turn') {
+    const [rawUrl, rawTurn] = rest;
+    if (!rawUrl || !rawTurn) {
+      io.error('Missing <base_url> or <turn_policy>');
+      printPolicyUsage(io);
+      return 1;
+    }
+    const baseUrl = normalizePolicyBaseUrl(rawUrl);
+    if (!baseUrl) {
+      io.error(`Invalid base_url (must be http:// or https://): ${rawUrl}`);
+      return 1;
+    }
+    let turnPolicy: TurnPolicy | null;
+    if (rawTurn.trim().toLowerCase() === 'default') {
+      turnPolicy = null;
+    } else {
+      try {
+        turnPolicy = parseTurnPolicyString(rawTurn) ?? null;
+      } catch (err) {
+        io.error(err instanceof Error ? err.message : String(err));
+        return 1;
+      }
+    }
+    await rooms.setBaseUrlTurnPolicy(baseUrl, turnPolicy);
+    io.log(
+      `Set TURN policy for ${baseUrl} -> ${turnPolicy === null ? `default (${formatTurnPolicy(defaultTurnPolicy)})` : formatTurnPolicy(turnPolicy)}`
+    );
     return 0;
   }
 
@@ -211,10 +301,15 @@ async function main() {
       ? envApproval
       : 'relayed';
 
+  const defaultTurnPolicy = parseTurnPolicyString(
+    process.env.DEFAULT_TURN_POLICY
+  );
+
   const pool = new Pool(dbConfig);
   try {
     const exitCode = await runPolicyCommand(pool, args, {
       defaultApproval,
+      defaultTurnPolicy,
     });
     process.exitCode = exitCode;
   } finally {

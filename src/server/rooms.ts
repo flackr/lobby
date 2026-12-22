@@ -9,8 +9,10 @@ import type {
   RoomSummary,
   RoomVisibility,
   Session,
+  TurnPolicy,
 } from '../common/types.ts';
 import {
+  DEFAULT_TURN_POLICY,
   VALID_APPROVAL_LEVELS,
   VALID_PERSISTENCE_MODES,
   VALID_ROOM_VISIBILITIES,
@@ -19,10 +21,12 @@ import {
   recordDeletedRoomStatistics,
   type DeletedRoomStatsInfo,
 } from './maintenance.ts';
+import { resolveTurnPolicy } from './turn.ts';
 
 export interface RoomsHandlerConfig {
   db: PGInterface;
   defaultBaseUrlApproval: ApprovalLevel;
+  defaultTurnPolicy?: TurnPolicy;
 }
 
 export interface CreateRoomInput {
@@ -118,15 +122,31 @@ export class RoomsHandler {
     return this.#config.defaultBaseUrlApproval;
   }
 
+  get defaultTurnPolicy(): TurnPolicy {
+    return {
+      ...(this.#config.defaultTurnPolicy ?? DEFAULT_TURN_POLICY),
+    };
+  }
+
   async listBaseUrlPolicies(): Promise<
-    Array<{ base_url: string; approval_level: ApprovalLevel; notes: string | null }>
+    Array<{
+      base_url: string;
+      approval_level: ApprovalLevel;
+      notes: string | null;
+      turn_data: boolean | null;
+      turn_audio: boolean | null;
+      turn_video: boolean | null;
+    }>
   > {
     const result = await this.#config.db.query<{
       base_url: string;
       approval_level: ApprovalLevel;
       notes: string | null;
+      turn_data: boolean | null;
+      turn_audio: boolean | null;
+      turn_video: boolean | null;
     }>(
-      `SELECT base_url, approval_level, notes
+      `SELECT base_url, approval_level, notes, turn_data, turn_audio, turn_video
        FROM base_url_policies
        ORDER BY base_url ASC;`
     );
@@ -158,22 +178,119 @@ export class RoomsHandler {
     return this.#config.defaultBaseUrlApproval;
   }
 
+  async getEffectiveTurnPolicy(
+    baseUrl: string
+  ): Promise<{ policy: TurnPolicy; isDefault: boolean }> {
+    const defaults = this.defaultTurnPolicy;
+    const candidates = getBaseUrlPolicyCandidates(baseUrl);
+    const result = await this.#config.db.query<{
+      base_url: string;
+      turn_data: boolean | null;
+      turn_audio: boolean | null;
+      turn_video: boolean | null;
+    }>(
+      `SELECT base_url, turn_data, turn_audio, turn_video
+       FROM base_url_policies
+       WHERE base_url = ANY($1::text[]);`,
+      [candidates]
+    );
+    if (result.rows.length > 0) {
+      const byUrl = new Map(result.rows.map((row) => [row.base_url, row]));
+      for (const candidate of candidates) {
+        const row = byUrl.get(candidate);
+        if (
+          row &&
+          (row.turn_data !== null ||
+            row.turn_audio !== null ||
+            row.turn_video !== null)
+        ) {
+          return resolveTurnPolicy(row, defaults);
+        }
+      }
+    }
+    return { policy: defaults, isDefault: true };
+  }
+
   async setBaseUrlPolicy(
     baseUrl: string,
     approvalLevel: ApprovalLevel,
-    notes: string | null = null
+    notes: string | null = null,
+    turnPolicy?: TurnPolicy | null
   ): Promise<void> {
     if (!VALID_APPROVAL_LEVELS.includes(approvalLevel)) {
       throw new Error(`Invalid approval level: ${approvalLevel}`);
     }
+    if (turnPolicy === undefined) {
+      await this.#config.db.query(
+        `INSERT INTO base_url_policies (base_url, approval_level, notes, updated_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (base_url) DO UPDATE
+         SET approval_level = EXCLUDED.approval_level,
+             notes = EXCLUDED.notes,
+             updated_at = now();`,
+        [baseUrl, approvalLevel, notes]
+      );
+      return;
+    }
+    const turnData = turnPolicy ? Boolean(turnPolicy.data) : null;
+    const turnAudio = turnPolicy ? Boolean(turnPolicy.audio) : null;
+    const turnVideo = turnPolicy ? Boolean(turnPolicy.video) : null;
     await this.#config.db.query(
-      `INSERT INTO base_url_policies (base_url, approval_level, notes, updated_at)
-       VALUES ($1, $2, $3, now())
+      `INSERT INTO base_url_policies (
+         base_url, approval_level, notes, turn_data, turn_audio, turn_video, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, now())
        ON CONFLICT (base_url) DO UPDATE
        SET approval_level = EXCLUDED.approval_level,
            notes = EXCLUDED.notes,
+           turn_data = EXCLUDED.turn_data,
+           turn_audio = EXCLUDED.turn_audio,
+           turn_video = EXCLUDED.turn_video,
            updated_at = now();`,
-      [baseUrl, approvalLevel, notes]
+      [baseUrl, approvalLevel, notes, turnData, turnAudio, turnVideo]
+    );
+  }
+
+  async setBaseUrlTurnPolicy(
+    baseUrl: string,
+    turnPolicy: TurnPolicy | null
+  ): Promise<void> {
+    const turnData = turnPolicy ? Boolean(turnPolicy.data) : null;
+    const turnAudio = turnPolicy ? Boolean(turnPolicy.audio) : null;
+    const turnVideo = turnPolicy ? Boolean(turnPolicy.video) : null;
+    const existing = await this.#config.db.query<{
+      approval_level: ApprovalLevel;
+    }>(
+      `SELECT approval_level FROM base_url_policies WHERE base_url = $1;`,
+      [baseUrl]
+    );
+    if (existing.rows.length > 0) {
+      await this.#config.db.query(
+        `UPDATE base_url_policies
+         SET turn_data = $2,
+             turn_audio = $3,
+             turn_video = $4,
+             updated_at = now()
+         WHERE base_url = $1;`,
+        [baseUrl, turnData, turnAudio, turnVideo]
+      );
+      return;
+    }
+    if (turnPolicy === null) {
+      return;
+    }
+    await this.#config.db.query(
+      `INSERT INTO base_url_policies (
+         base_url, approval_level, notes, turn_data, turn_audio, turn_video, updated_at
+       )
+       VALUES ($1, $2, NULL, $3, $4, $5, now());`,
+      [
+        baseUrl,
+        this.#config.defaultBaseUrlApproval,
+        turnData,
+        turnAudio,
+        turnVideo,
+      ]
     );
   }
 

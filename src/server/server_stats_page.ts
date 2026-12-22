@@ -541,6 +541,10 @@ export function renderServerStatsPage(): string {
             <span id="default-policy-badge" class="badge badge-relayed">relayed</span>
           </div>
           <div class="status-pill">
+            <span>Default TURN:</span>
+            <span id="default-turn-badge" class="badge badge-p2p_only">not configured</span>
+          </div>
+          <div class="status-pill">
             <span id="status-dot" class="dot"></span>
             <span id="status-text">Connecting...</span>
           </div>
@@ -564,7 +568,7 @@ export function renderServerStatsPage(): string {
           <div class="sub" id="server-bw-total">0 B total</div>
         </div>
         <div class="card">
-          <div class="label">Server Relayed Traffic</div>
+          <div class="label">Server Relayed Traffic (WS + TURN)</div>
           <div class="value" id="relay-bw-rate">0 B/s</div>
           <div class="sub" id="relay-bw-total">0 B total · 0 msgs</div>
         </div>
@@ -679,9 +683,12 @@ export function renderServerStatsPage(): string {
       let liveBucketMs = 30000;
       let latestOriginRows = [];
       let currentDefaultApproval = 'relayed';
+      let currentDefaultTurn = { data: true, audio: true, video: false };
+      let currentTurnConfigured = false;
       let pendingPolicyOrigins = new Set();
       let pendingPurgeOrigins = new Set();
       let openPolicyOrigin = null;
+      let openPolicyMode = 'approval';
       let selectedOriginBaseUrl = null;
       let selectedOriginRooms = [];
       let roomsIncludeClosed = false;
@@ -764,6 +771,44 @@ export function renderServerStatsPage(): string {
               disabled +
               '>' +
               label +
+              ' &#9662;</button>'
+            );
+          },
+        },
+        {
+          id: 'turnPolicy',
+          label: 'TURN',
+          align: 'left',
+          type: 'string',
+          defaultVisible: true,
+          value: (r) => formatTurnSummary(r.turnPolicy || currentDefaultTurn),
+          render: (r) => {
+            const tp = r.turnPolicy || currentDefaultTurn;
+            const summary = formatTurnSummary(tp);
+            const label = r.isDefaultTurnPolicy ? 'default (' + summary + ')' : summary;
+            const editable =
+              (r.baseUrl || '').startsWith('http://') ||
+              (r.baseUrl || '').startsWith('https://');
+            const anyOn = Boolean(tp.data || tp.audio || tp.video);
+            const badgeClass = anyOn ? 'badge-relayed' : 'badge-p2p_only';
+            if (!editable) {
+              return '<span class="badge ' + badgeClass + '">' + escapeHtml(label) + '</span>';
+            }
+            const cls =
+              'badge ' +
+              badgeClass +
+              ' policy-btn' +
+              (r.isDefaultTurnPolicy ? ' is-default' : '');
+            const disabled = pendingPolicyOrigins.has(r.baseUrl) ? ' disabled' : '';
+            return (
+              '<button type="button" class="' +
+              cls +
+              '" data-turn-url="' +
+              escapeHtml(r.baseUrl) +
+              '" title="Click to configure server TURN permissions"' +
+              disabled +
+              '>' +
+              escapeHtml(label) +
               ' &#9662;</button>'
             );
           },
@@ -1179,6 +1224,17 @@ export function renderServerStatsPage(): string {
             const row = latestOriginRows.find((r) => r.baseUrl === baseUrl);
             if (!row) return;
             openPolicyMenu(btn, row);
+          });
+        });
+
+        tbody.querySelectorAll('button[data-turn-url]').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const baseUrl = btn.getAttribute('data-turn-url');
+            if (!baseUrl) return;
+            const row = latestOriginRows.find((r) => r.baseUrl === baseUrl);
+            if (!row) return;
+            openTurnMenu(btn, row);
           });
         });
 
@@ -1761,14 +1817,127 @@ export function renderServerStatsPage(): string {
         }
       }
 
-      function openPolicyMenu(anchorBtn, row) {
+      function formatTurnSummary(tp) {
+        if (!tp) return 'none';
+        const parts = [];
+        if (tp.data) parts.push('data');
+        if (tp.audio) parts.push('audio');
+        if (tp.video) parts.push('video');
+        return parts.length > 0 ? parts.join(',') : 'none';
+      }
+
+      async function updateOriginTurnPolicy(baseUrl, turnPolicy) {
+        closePolicyMenu();
+        showPolicyError('');
+        pendingPolicyOrigins.add(baseUrl);
+        renderOrigins(latestOriginRows);
+        try {
+          const res = await fetch('/api/admin/policy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ baseUrl, turnPolicy }),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.message || 'Failed to update TURN policy (' + res.status + ')');
+          }
+          const updated = await res.json();
+          pendingPolicyOrigins.delete(baseUrl);
+          renderStats(updated);
+        } catch (err) {
+          pendingPolicyOrigins.delete(baseUrl);
+          renderOrigins(latestOriginRows);
+          showPolicyError(err instanceof Error ? err.message : 'Failed to update TURN policy');
+        }
+      }
+
+      function openTurnMenu(anchorBtn, row) {
         const menu = document.getElementById('policy-menu');
         if (!menu) return;
-        if (!menu.hidden && openPolicyOrigin === row.baseUrl) {
+        if (!menu.hidden && openPolicyOrigin === row.baseUrl && openPolicyMode === 'turn') {
           closePolicyMenu();
           return;
         }
         openPolicyOrigin = row.baseUrl;
+        openPolicyMode = 'turn';
+        const tp = row.turnPolicy || currentDefaultTurn;
+        menu.innerHTML =
+          '<div class="policy-menu-header" title="' +
+          escapeHtml(row.baseUrl) +
+          '">TURN — ' +
+          escapeHtml(row.baseUrl) +
+          '</div>' +
+          '<button type="button" class="policy-option' +
+          (row.isDefaultTurnPolicy ? ' selected' : '') +
+          '" role="menuitem" data-turn-default="1">' +
+          '<span>Default (' +
+          escapeHtml(formatTurnSummary(currentDefaultTurn)) +
+          ')</span>' +
+          '<span>' +
+          (row.isDefaultTurnPolicy ? '&#10003;' : '') +
+          '</span>' +
+          '</button>' +
+          '<div class="policy-divider"></div>' +
+          ['data', 'audio', 'video']
+            .map(
+              (key) =>
+                '<label class="col-item"><input type="checkbox" data-turn-flag="' +
+                key +
+                '"' +
+                (tp[key] ? ' checked' : '') +
+                '><span>Allow TURN ' +
+                key +
+                '</span></label>'
+            )
+            .join('') +
+          '<div style="padding: 0.35rem 0.5rem 0.2rem; display: flex; justify-content: flex-end;">' +
+          '<button type="button" class="btn-small" data-turn-save="1">Save TURN</button>' +
+          '</div>';
+        menu.hidden = false;
+
+        const rect = anchorBtn.getBoundingClientRect();
+        const menuRect = menu.getBoundingClientRect();
+        const top =
+          rect.bottom + 6 + menuRect.height > window.innerHeight
+            ? Math.max(8, rect.top - menuRect.height - 6)
+            : rect.bottom + 6;
+        const left = Math.min(
+          Math.max(8, rect.left),
+          Math.max(8, window.innerWidth - menuRect.width - 8)
+        );
+        menu.style.top = top + 'px';
+        menu.style.left = left + 'px';
+
+        const defBtn = menu.querySelector('button[data-turn-default]');
+        if (defBtn) {
+          defBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            void updateOriginTurnPolicy(row.baseUrl, 'default');
+          });
+        }
+        const saveBtn = menu.querySelector('button[data-turn-save]');
+        if (saveBtn) {
+          saveBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const nextPolicy = { data: false, audio: false, video: false };
+            menu.querySelectorAll('input[data-turn-flag]').forEach((cb) => {
+              const flag = cb.getAttribute('data-turn-flag');
+              if (flag) nextPolicy[flag] = Boolean(cb.checked);
+            });
+            void updateOriginTurnPolicy(row.baseUrl, nextPolicy);
+          });
+        }
+      }
+
+      function openPolicyMenu(anchorBtn, row) {
+        const menu = document.getElementById('policy-menu');
+        if (!menu) return;
+        if (!menu.hidden && openPolicyOrigin === row.baseUrl && openPolicyMode === 'approval') {
+          closePolicyMenu();
+          return;
+        }
+        openPolicyOrigin = row.baseUrl;
+        openPolicyMode = 'approval';
         const explicitLevels = ['denied', 'p2p_only', 'relayed', 'persisted'];
         const optionsHtml =
           '<div class="policy-menu-header" title="' +
@@ -1845,6 +2014,23 @@ export function renderServerStatsPage(): string {
           currentDefaultApproval = s.defaultApprovalLevel;
           policyBadge.textContent = s.defaultApprovalLevel;
           policyBadge.className = 'badge badge-' + s.defaultApprovalLevel;
+        }
+
+        const turnBadge = document.getElementById('default-turn-badge');
+        if (s.defaultTurnPolicy) {
+          currentDefaultTurn = s.defaultTurnPolicy;
+        }
+        currentTurnConfigured = Boolean(s.turnConfigured);
+        if (turnBadge) {
+          if (currentTurnConfigured) {
+            const summary = formatTurnSummary(currentDefaultTurn);
+            turnBadge.textContent = summary;
+            turnBadge.className =
+              'badge ' + (summary === 'none' ? 'badge-p2p_only' : 'badge-relayed');
+          } else {
+            turnBadge.textContent = 'not configured';
+            turnBadge.className = 'badge badge-p2p_only';
+          }
         }
 
         document.getElementById('server-msg-rate').textContent =

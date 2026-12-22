@@ -71,6 +71,7 @@ describe('base_url policy CLI helper', () => {
     ).toBe(0);
     expect(emptyList.logs).toEqual([
       'Default approval level: p2p_only',
+      'Default TURN policy: data,audio',
       'No explicit base_url policies configured.',
     ]);
     expect(emptyList.errors).toEqual([]);
@@ -84,7 +85,7 @@ describe('base_url policy CLI helper', () => {
       })
     ).toBe(0);
     expect(defaultGet.logs).toEqual([
-      'https://chat.example.com: p2p_only [default]',
+      'https://chat.example.com: p2p_only [default] turn=data,audio [default]',
     ]);
 
     // Setting a policy normalizes trailing slash and saves notes.
@@ -116,7 +117,7 @@ describe('base_url policy CLI helper', () => {
       })
     ).toBe(0);
     expect(explicitGet.logs).toEqual([
-      'https://chat.example.com: persisted [explicit] (Official chat demo)',
+      'https://chat.example.com: persisted [explicit] turn=data,audio [default] (Official chat demo)',
     ]);
 
     // Setting a second policy and updating the first works.
@@ -148,8 +149,9 @@ describe('base_url policy CLI helper', () => {
     ).toBe(0);
     expect(populatedList.logs).toEqual([
       'Default approval level: denied',
-      'https://chat.example.com\trelayed  # Allow relay',
-      'https://games.example.com/chess\tdenied',
+      'Default TURN policy: data,audio',
+      'https://chat.example.com\trelayed\tturn=data,audio[default]  # Allow relay',
+      'https://games.example.com/chess\tdenied\tturn=data,audio[default]',
     ]);
 
     // Removing an explicit policy succeeds and reverts `get` to default.
@@ -172,7 +174,7 @@ describe('base_url policy CLI helper', () => {
       })
     ).toBe(0);
     expect(afterRemoveGet.logs).toEqual([
-      'https://chat.example.com: denied [default]',
+      'https://chat.example.com: denied [default] turn=data,audio [default]',
     ]);
 
     // Removing a non-existent policy returns exit code 1.

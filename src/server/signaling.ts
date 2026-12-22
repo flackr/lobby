@@ -36,6 +36,7 @@ import type {
   SnapshotCommittedPayload,
   SnapshotCommitPayload,
   StatsReportPayload,
+  TurnCredentialsPayload,
   WelcomePayload,
   WireMessage,
 } from '../common/protocol.ts';
@@ -63,6 +64,11 @@ import {
   recordDeletedRoomStatistics,
   type DeletedRoomStatsInfo,
 } from './maintenance.ts';
+import {
+  generateTurnCredentials,
+  hasTurnConfigured,
+  type ServerTurnConfig,
+} from './turn.ts';
 
 export interface SignalingHandlerConfig {
   db: PGInterface;
@@ -71,6 +77,7 @@ export interface SignalingHandlerConfig {
   roomsHandler: RoomsHandler;
   clock?: ClockAPI;
   iceServers?: RTCIceServer[];
+  turnConfig?: ServerTurnConfig;
   statsStreamIntervalMs?: number;
   statsRateWindowMs?: number;
   wsHeartbeatIntervalMs?: number;
@@ -472,11 +479,44 @@ export class SignalingHandler {
     return this.#getRoomPlayTime(room);
   }
 
+  async #issueTurnCredentialsForRoom(
+    baseUrl: string | null | undefined,
+    userId: number
+  ): Promise<TurnCredentialsPayload | null> {
+    if (!hasTurnConfigured(this.#config.turnConfig)) {
+      return null;
+    }
+    const normalizedBaseUrl =
+      baseUrl && baseUrl !== '(direct)' ? baseUrl : null;
+    const approval = normalizedBaseUrl
+      ? await this.#config.roomsHandler.getEffectiveApprovalLevel(
+          normalizedBaseUrl
+        )
+      : this.#config.roomsHandler.defaultApprovalLevel;
+    if (approval === 'denied') {
+      return null;
+    }
+    const { policy: turnPolicy } = normalizedBaseUrl
+      ? await this.#config.roomsHandler.getEffectiveTurnPolicy(
+          normalizedBaseUrl
+        )
+      : { policy: this.#config.roomsHandler.defaultTurnPolicy };
+    const nowMs = await this.#getServerTime();
+    return generateTurnCredentials(
+      this.#config.turnConfig,
+      turnPolicy,
+      `u${userId}`,
+      nowMs
+    );
+  }
+
   /**
-   * Re-evaluates `relayAllowed` for all currently active rooms after a
-   * `base_url_policies` change and pushes updated admin server stats.
+   * Re-evaluates `relayAllowed`, `persistenceAllowed`, and server TURN policies
+   * for all currently active rooms after a `base_url_policies` change and pushes
+   * updated TURN credentials and admin server stats.
    */
   async refreshRoomPolicies(): Promise<void> {
+    const turnConfigured = hasTurnConfigured(this.#config.turnConfig);
     for (const roomState of this.#rooms.values()) {
       const approval =
         roomState.baseUrl && roomState.baseUrl !== '(direct)'
@@ -487,6 +527,29 @@ export class SignalingHandler {
       roomState.relayAllowed =
         approval === 'relayed' || approval === 'persisted';
       roomState.persistenceAllowed = approval === 'persisted';
+      if (turnConfigured) {
+        for (const peer of roomState.peers.values()) {
+          if (peer.closed) continue;
+          const turn = await this.#issueTurnCredentialsForRoom(
+            roomState.baseUrl,
+            peer.userId
+          );
+          this.#send<TurnCredentialsPayload>(
+            peer.socket,
+            {
+              v: PROTOCOL_VERSION,
+              type: 'turn.credentials',
+              roomId: roomState.roomId,
+              payload: turn ?? {
+                iceServers: [],
+                expiresAt: null,
+                scope: { data: false, audio: false, video: false },
+              },
+            },
+            roomState.baseUrl
+          );
+        }
+      }
     }
     if (this.#serverStatsSubscribers.size > 0) {
       await this.#broadcastServerStatsUpdate();
@@ -1077,12 +1140,22 @@ export class SignalingHandler {
         baseUrl === '(direct)'
           ? this.#config.roomsHandler.defaultApprovalLevel
           : await this.#config.roomsHandler.getEffectiveApprovalLevel(baseUrl);
+      const effectiveTurn =
+        baseUrl === '(direct)'
+          ? {
+              policy: this.#config.roomsHandler.defaultTurnPolicy,
+              isDefault: true,
+            }
+          : await this.#config.roomsHandler.getEffectiveTurnPolicy(baseUrl);
 
       byBaseUrl.push({
         baseUrl,
         approvalLevel,
         isDefaultPolicy:
           baseUrl === '(direct)' || !explicitPolicyUrls.has(baseUrl),
+        turnPolicy: effectiveTurn.policy,
+        isDefaultTurnPolicy:
+          baseUrl === '(direct)' || effectiveTurn.isDefault,
         activeGames: active.activeGames,
         activePlayers: active.activePlayers,
         serverMessagesTotal: traffic?.serverMessagesTotal ?? 0,
@@ -1124,6 +1197,8 @@ export class SignalingHandler {
     const snapshot: ServerStatsSnapshot = {
       ...baseFields,
       defaultApprovalLevel: this.#config.roomsHandler.defaultApprovalLevel,
+      defaultTurnPolicy: this.#config.roomsHandler.defaultTurnPolicy,
+      turnConfigured: hasTurnConfigured(this.#config.turnConfig),
       relayMessagesTotal: this.#relayMessagesTotal,
       relayBytesTotal: this.#relayBytesTotal,
       relayMessagesPerSec: Number((relayWindowMsgs / windowSec).toFixed(2)),
@@ -1229,28 +1304,32 @@ export class SignalingHandler {
   #recordRelayTraffic(
     bytes: number,
     baseUrl?: string | null,
-    roomId?: number
+    roomId?: number,
+    messages: number = 1
   ): void {
+    if (messages <= 0 && bytes <= 0) {
+      return;
+    }
     const now = this.#clock.performance.now();
-    this.#relayMessagesTotal += 1;
+    this.#relayMessagesTotal += messages;
     this.#relayBytesTotal += bytes;
-    this.#relayTrafficWindow.push({ timeMs: now, messages: 1, bytes });
+    this.#relayTrafficWindow.push({ timeMs: now, messages, bytes });
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#relayTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
     this.#pruneWindow(this.#mediaTrafficWindow, now);
     if (baseUrl) {
       const entry = this.#getOrCreateBaseUrlStats(baseUrl);
-      entry.relayMessagesTotal += 1;
+      entry.relayMessagesTotal += messages;
       entry.relayBytesTotal += bytes;
-      entry.relayTrafficWindow.push({ timeMs: now, messages: 1, bytes });
+      entry.relayTrafficWindow.push({ timeMs: now, messages, bytes });
       this.#pruneWindow(entry.relayTrafficWindow, now);
     }
     if (roomId !== undefined) {
       const roomEntry = this.#getOrCreateRoomTrafficStats(roomId, baseUrl);
-      roomEntry.relayMessagesTotal += 1;
+      roomEntry.relayMessagesTotal += messages;
       roomEntry.relayBytesTotal += bytes;
-      roomEntry.relayTrafficWindow.push({ timeMs: now, messages: 1, bytes });
+      roomEntry.relayTrafficWindow.push({ timeMs: now, messages, bytes });
       this.#pruneWindow(roomEntry.relayTrafficWindow, now);
     }
     this.#recordCurrentRatesBucket(now);
@@ -1901,6 +1980,11 @@ export class SignalingHandler {
         return;
       }
 
+      case 'turn.refresh': {
+        await this.#handleTurnRefresh(client, msg);
+        return;
+      }
+
       default:
         this.#sendError(
           client.socket,
@@ -1953,6 +2037,18 @@ export class SignalingHandler {
       payload.mediaBytes >= 0
         ? Math.min(Math.floor(payload.mediaBytes), 10_000_000_000)
         : 0;
+    const relayMessages =
+      typeof payload.relayMessages === 'number' &&
+      Number.isFinite(payload.relayMessages) &&
+      payload.relayMessages >= 0
+        ? Math.min(Math.floor(payload.relayMessages), 1_000_000)
+        : 0;
+    const relayBytes =
+      typeof payload.relayBytes === 'number' &&
+      Number.isFinite(payload.relayBytes) &&
+      payload.relayBytes >= 0
+        ? Math.min(Math.floor(payload.relayBytes), 10_000_000_000)
+        : 0;
     if (
       typeof payload.activePeers === 'number' &&
       Number.isFinite(payload.activePeers) &&
@@ -1975,7 +2071,55 @@ export class SignalingHandler {
       roomState.baseUrl,
       roomState.roomId
     );
+    if (relayMessages > 0 || relayBytes > 0) {
+      this.#recordRelayTraffic(
+        relayBytes,
+        roomState.baseUrl,
+        roomState.roomId,
+        relayMessages
+      );
+    }
     this.#broadcastStatsUpdate();
+  }
+
+  async #handleTurnRefresh(
+    client: ConnectedClient,
+    msg: WireMessage
+  ): Promise<void> {
+    if (msg.roomId === undefined) {
+      this.#sendError(client.socket, 400, 'Missing roomId', msg.id);
+      return;
+    }
+    const roomState = this.#rooms.get(msg.roomId);
+    if (!roomState || !roomState.peers.has(client.clientId)) {
+      this.#sendError(
+        client.socket,
+        403,
+        'Not joined to room',
+        msg.id,
+        msg.roomId
+      );
+      return;
+    }
+    const turn = await this.#issueTurnCredentialsForRoom(
+      roomState.baseUrl,
+      client.userId
+    );
+    this.#send<TurnCredentialsPayload>(
+      client.socket,
+      {
+        v: PROTOCOL_VERSION,
+        type: 'turn.credentials',
+        ...(msg.id ? { id: msg.id } : {}),
+        roomId: roomState.roomId,
+        payload: turn ?? {
+          iceServers: [],
+          expiresAt: null,
+          scope: { data: false, audio: false, video: false },
+        },
+      },
+      roomState.baseUrl
+    );
   }
 
   async #handleRoomUpdate(
@@ -2271,6 +2415,10 @@ export class SignalingHandler {
     const peers = Array.from(roomState.peers.values()).map((peer) =>
       this.#toPeerDirectoryEntry(peer)
     );
+    const turn = await this.#issueTurnCredentialsForRoom(
+      room.base_url,
+      client.userId
+    );
 
     this.#send<RoomJoinedPayload>(client.socket, {
       v: PROTOCOL_VERSION,
@@ -2292,6 +2440,7 @@ export class SignalingHandler {
         snapshot,
         events,
         relayAllowed: roomState.relayAllowed,
+        ...(turn ? { turn } : {}),
       },
     });
 

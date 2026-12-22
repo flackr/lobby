@@ -4,6 +4,7 @@ import type {
   RoomEventType,
   RoomMember,
   RoomSummary,
+  TurnPolicy,
   UserPublicKey,
 } from './types.ts';
 
@@ -73,6 +74,16 @@ export interface PeerDirectoryEntry {
   publicKeys: UserPublicKey[];
 }
 
+export interface TurnCredentialsPayload {
+  iceServers: RTCIceServer[];
+  /** Optional separate high-bandwidth TURN servers used exclusively for video when `scope.video` is true. */
+  videoIceServers?: RTCIceServer[];
+  /** Unix epoch timestamp (ms) when credentials expire, or null for static credentials. */
+  expiresAt: number | null;
+  /** Subsystems allowed to use these server-issued TURN credentials. */
+  scope: TurnPolicy;
+}
+
 export interface RoomJoinedPayload {
   room: RoomSummary;
   roomTime: number;
@@ -86,6 +97,8 @@ export interface RoomJoinedPayload {
   events: RoomEventRecord[];
   /** Whether server WebSocket relay fallback (`signal.relay`) is allowed for this room's base_url policy. */
   relayAllowed?: boolean;
+  /** Server-issued TURN credentials and allowed scope for this room's base_url policy, when configured and permitted. */
+  turn?: TurnCredentialsPayload;
 }
 
 export interface PeerLeftPayload {
@@ -176,6 +189,9 @@ export interface StatsReportPayload {
   p2pMessages: number;
   p2pBytes: number;
   mediaBytes?: number;
+  /** Optional server-TURN-relayed data/media traffic reported by peers. */
+  relayMessages?: number;
+  relayBytes?: number;
   activePeers?: number;
   /** Optional connectivity-ranked backup peer IDs (best first) for instant failover. */
   rankedPeers?: string[];
@@ -220,6 +236,8 @@ export interface BaseUrlStatsEntry {
   baseUrl: string;
   approvalLevel: ApprovalLevel;
   isDefaultPolicy: boolean;
+  turnPolicy: TurnPolicy;
+  isDefaultTurnPolicy: boolean;
   activeGames: number;
   activePlayers: number;
   serverMessagesTotal: number;
@@ -243,6 +261,8 @@ export interface BaseUrlStatsEntry {
 
 export interface ServerStatsSnapshot extends Omit<LiveStatsSnapshot, 'history'> {
   defaultApprovalLevel: ApprovalLevel;
+  defaultTurnPolicy: TurnPolicy;
+  turnConfigured: boolean;
   relayMessagesTotal: number;
   relayBytesTotal: number;
   relayMessagesPerSec: number;

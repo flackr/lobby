@@ -12,6 +12,10 @@ import type {
 import { NOOP_LOGGER, type LoggerInterface } from '../common/logger.ts';
 import type { PeerDirectoryEntry } from '../common/protocol.ts';
 import type { SignedEnvelope } from '../common/types.ts';
+import {
+  isReportAnyTurnRelayed,
+  isReportServerTurnRelayed,
+} from './rtc_stats.ts';
 
 export type MeshChannelName = 'ordered' | 'eventual' | 'transient';
 
@@ -34,6 +38,8 @@ export interface PeerMeshConfig {
   localPrivateKey: CryptoKey;
   RTCPeerConnection: RTCPeerConnectionConstructor;
   rtcConfiguration?: RTCConfiguration;
+  /** Server-issued TURN URLs active for this mesh (used to classify TURN relay stats). */
+  serverTurnUrls?: string[];
   crypto: Crypto;
   sendSignal: (
     type: 'signal.offer' | 'signal.answer' | 'signal.ice',
@@ -89,6 +95,8 @@ interface PeerConnectionRecord {
   helloSent: boolean;
   verified: boolean;
   viaRelay: boolean;
+  usedTurn: boolean;
+  usedServerTurn: boolean;
   ready: boolean;
   everReady: boolean;
   offerPending: boolean;
@@ -196,12 +204,31 @@ export class PeerMesh {
   #forwardCounter: number = 0;
   #p2pSentMessages: number = 0;
   #p2pSentBytes: number = 0;
+  #turnRelaySentMessages: number = 0;
+  #turnRelaySentBytes: number = 0;
+  #serverTurnUrls: string[] = [];
   #encoder: TextEncoder = new TextEncoder();
   #closed: boolean = false;
 
   constructor(config: PeerMeshConfig) {
     this.#config = config;
     this.#logger = config.logger ?? NOOP_LOGGER;
+    this.#serverTurnUrls = config.serverTurnUrls
+      ? [...config.serverTurnUrls]
+      : [];
+  }
+
+  updateRtcConfiguration(
+    rtcConfiguration: RTCConfiguration,
+    serverTurnUrls?: readonly string[]
+  ): void {
+    this.#config = {
+      ...this.#config,
+      rtcConfiguration,
+    };
+    if (serverTurnUrls !== undefined) {
+      this.#serverTurnUrls = [...serverTurnUrls];
+    }
   }
 
   onMessage(listener: MeshMessageListener): () => void {
@@ -261,6 +288,16 @@ export class PeerMesh {
     return Boolean(rec && rec.viaRelay);
   }
 
+  isPeerUsingTurn(clientId: string): boolean {
+    const rec = this.#peers.get(clientId);
+    return Boolean(rec && !rec.viaRelay && rec.usedTurn);
+  }
+
+  isPeerUsingServerTurn(clientId: string): boolean {
+    const rec = this.#peers.get(clientId);
+    return Boolean(rec && !rec.viaRelay && rec.usedServerTurn);
+  }
+
   /**
    * Reports the current WebRTC handshake stage for `clientId`:
    * - `'ready'` / `'relayed'`: peer is connected and ready for messaging.
@@ -288,15 +325,25 @@ export class PeerMesh {
 
   /**
    * Returns and resets the direct WebRTC data-channel messages and UTF-8 bytes
-   * sent by this peer since the previous call (excluding internal telemetry).
+   * sent by this peer since the previous call (excluding internal telemetry),
+   * split between direct P2P and server-TURN-relayed connections.
    */
-  consumeP2pTrafficDelta(): { messages: number; bytes: number } {
+  consumeP2pTrafficDelta(): {
+    messages: number;
+    bytes: number;
+    relayMessages: number;
+    relayBytes: number;
+  } {
     const delta = {
       messages: this.#p2pSentMessages,
       bytes: this.#p2pSentBytes,
+      relayMessages: this.#turnRelaySentMessages,
+      relayBytes: this.#turnRelaySentBytes,
     };
     this.#p2pSentMessages = 0;
     this.#p2pSentBytes = 0;
+    this.#turnRelaySentMessages = 0;
+    this.#turnRelaySentBytes = 0;
     return delta;
   }
 
@@ -653,8 +700,14 @@ export class PeerMesh {
       try {
         dc.send(serialized);
         if (!isStatsTelemetryData(data)) {
-          this.#p2pSentMessages += 1;
-          this.#p2pSentBytes += this.#encoder.encode(serialized).byteLength;
+          const byteLen = this.#encoder.encode(serialized).byteLength;
+          if (record.usedServerTurn) {
+            this.#turnRelaySentMessages += 1;
+            this.#turnRelaySentBytes += byteLen;
+          } else {
+            this.#p2pSentMessages += 1;
+            this.#p2pSentBytes += byteLen;
+          }
         }
         return;
       } catch (err) {
@@ -859,6 +912,8 @@ export class PeerMesh {
       helloSent: false,
       verified: false,
       viaRelay: false,
+      usedTurn: false,
+      usedServerTurn: false,
       ready: false,
       everReady: false,
       offerPending: false,
@@ -898,6 +953,10 @@ export class PeerMesh {
         everReady: record.everReady,
         viaRelay: record.viaRelay,
       });
+
+      if (state === 'connected' && !record.viaRelay) {
+        void this.#detectTurnForRecord(record);
+      }
 
       if (state === 'failed') {
         const canRelay =
@@ -1196,6 +1255,29 @@ export class PeerMesh {
     this.#promotePeerReady(record);
   }
 
+  async #detectTurnForRecord(record: PeerConnectionRecord): Promise<void> {
+    if (
+      record.closed ||
+      record.viaRelay ||
+      typeof record.pc.getStats !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const report = await record.pc.getStats();
+      if (record.closed || record.viaRelay) {
+        return;
+      }
+      const entries = Array.from(report);
+      record.usedTurn = isReportAnyTurnRelayed(entries);
+      record.usedServerTurn =
+        record.usedTurn &&
+        isReportServerTurnRelayed(entries, this.#serverTurnUrls);
+    } catch {
+      // Ignore getStats errors on closing peer connections.
+    }
+  }
+
   #promotePeerReady(record: PeerConnectionRecord): void {
     if (record.ready || record.closed) {
       return;
@@ -1203,6 +1285,9 @@ export class PeerMesh {
     record.ready = true;
     record.everReady = true;
     record.offerPending = false;
+    if (!record.viaRelay) {
+      void this.#detectTurnForRecord(record);
+    }
     this.#logger.info('peer mesh ready', {
       peerId: record.entry.clientId,
       viaRelay: record.viaRelay,

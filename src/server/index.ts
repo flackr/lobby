@@ -7,6 +7,10 @@ import {
   VALID_APPROVAL_LEVELS,
   type ApprovalLevel,
 } from '../common/types.ts';
+import {
+  parseTurnConfigFromEnv,
+  parseTurnPolicyString,
+} from './turn.ts';
 const { Pool } = pg;
 
 const dbConfig = {
@@ -71,6 +75,10 @@ async function run() {
     process.env.CLEANUP_INACTIVE_P2P_ROOMS_MINUTES !== undefined
       ? parseInt(process.env.CLEANUP_INACTIVE_P2P_ROOMS_MINUTES, 10)
       : 5;
+  const defaultTurnPolicy = parseTurnPolicyString(
+    process.env.DEFAULT_TURN_POLICY
+  );
+  const turnConfig = parseTurnConfigFromEnv(process.env);
   const server = new Server({
     port: parseInt(process.env.PORT),
     emailFrom: process.env.EMAIL_FROM,
@@ -79,6 +87,8 @@ async function run() {
     transport: transport,
     safeNames: process.env.SAFE_NAMES == 'yes',
     defaultBaseUrlApproval,
+    defaultTurnPolicy,
+    turnConfig,
     iceServers: parseIceServers(process.env.ICE_SERVERS),
     allowedOrigins: process.env.ALLOWED_ORIGINS
       ? process.env.ALLOWED_ORIGINS.split(',')

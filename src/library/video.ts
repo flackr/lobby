@@ -8,6 +8,7 @@ import {
 } from '../common/interfaces.ts';
 import { NOOP_LOGGER, type LoggerInterface } from '../common/logger.ts';
 import type { PeerMesh } from './mesh.ts';
+import { isReportServerTurnRelayed } from './rtc_stats.ts';
 
 export type VideoSourceKind = 'camera' | 'screen';
 export type CameraFacingMode = 'user' | 'environment';
@@ -44,6 +45,8 @@ export interface VideoChatConfig {
   clock?: ClockAPI;
   RTCPeerConnection: RTCPeerConnectionConstructor;
   rtcConfiguration?: RTCConfiguration;
+  /** Server-issued TURN URLs active for video (used to classify TURN relay stats). */
+  serverTurnUrls?: string[];
   logger?: LoggerInterface;
   getUserMedia?: (constraints: {
     audio?: boolean | MediaTrackConstraints;
@@ -255,6 +258,7 @@ export class VideoChat {
   #outbound: Map<VideoSourceKind, OutboundShare> = new Map();
   #inbound: Map<string, InboundShare> = new Map(); // key: `${ownerClientId}:${kind}`
   #relayOutbound: Map<string, VideoRelayOutboundRecord> = new Map(); // key: `${origin}:${kind}->${target}`
+  #serverTurnUrls: string[] = [];
   #facingMode: CameraFacingMode = 'user';
   #streamCounter: number = 0;
   #destroyed: boolean = false;
@@ -268,6 +272,9 @@ export class VideoChat {
     this.#config = config;
     this.#clock = config.clock ?? defaultClockAPI;
     this.#logger = config.logger ?? NOOP_LOGGER;
+    this.#serverTurnUrls = config.serverTurnUrls
+      ? [...config.serverTurnUrls]
+      : [];
     this.#connectTimeoutMs =
       config.connectTimeoutMs ?? (typeof window !== 'undefined' ? 6_000 : 0);
     this.#retryBaseDelayMs = config.retryBaseDelayMs ?? 1_000;
@@ -548,18 +555,36 @@ export class VideoChat {
     });
   }
 
+  updateRtcConfiguration(
+    rtcConfiguration: RTCConfiguration,
+    serverTurnUrls?: readonly string[]
+  ): void {
+    this.#config = {
+      ...this.#config,
+      rtcConfiguration,
+    };
+    if (serverTurnUrls !== undefined) {
+      this.#serverTurnUrls = [...serverTurnUrls];
+    }
+  }
+
   /**
-   * Collects and resets the delta of outbound P2P video/screen media bytes sent
-   * (`outbound-rtp` `bytesSent`) across all active outbound and relayed video PCs.
+   * Collects and resets the delta of outbound video/screen media bytes sent
+   * (`outbound-rtp` `bytesSent`) across all active outbound and relayed video PCs,
+   * split between direct P2P media and server-TURN-relayed media.
    */
-  async consumeMediaBytesSentDelta(): Promise<number> {
+  async consumeMediaBytesSentBreakdown(): Promise<{
+    directBytes: number;
+    turnRelayBytes: number;
+  }> {
     if (
       this.#destroyed ||
       (this.#outbound.size === 0 && this.#relayOutbound.size === 0)
     ) {
-      return 0;
+      return { directBytes: 0, turnRelayBytes: 0 };
     }
-    let totalDelta = 0;
+    let directBytes = 0;
+    let turnRelayBytes = 0;
     const collect = async (
       pc: RTCPeerConnectionInterface,
       isCurrent: () => boolean,
@@ -572,8 +597,9 @@ export class VideoChat {
       try {
         const report = await pc.getStats();
         if (!isCurrent()) return;
+        const entries = Array.from(report);
         let sentBytes = 0;
-        for (const [, stat] of report) {
+        for (const [, stat] of entries) {
           if (
             stat &&
             stat.type === 'outbound-rtp' &&
@@ -586,7 +612,13 @@ export class VideoChat {
         }
         const delta = Math.max(0, sentBytes - getLast());
         setLast(sentBytes);
-        totalDelta += delta;
+        if (delta > 0) {
+          if (isReportServerTurnRelayed(entries, this.#serverTurnUrls)) {
+            turnRelayBytes += delta;
+          } else {
+            directBytes += delta;
+          }
+        }
       } catch {
         // Ignore getStats() errors on closing connections.
       }
@@ -619,7 +651,17 @@ export class VideoChat {
       );
     }
 
-    return totalDelta;
+    return { directBytes, turnRelayBytes };
+  }
+
+  /**
+   * Collects and resets the total delta of outbound video/screen media bytes sent
+   * (`outbound-rtp` `bytesSent`) across all active outbound and relayed video PCs.
+   */
+  async consumeMediaBytesSentDelta(): Promise<number> {
+    const { directBytes, turnRelayBytes } =
+      await this.consumeMediaBytesSentBreakdown();
+    return directBytes + turnRelayBytes;
   }
 
   destroy(): void {

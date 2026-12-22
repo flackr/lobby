@@ -253,6 +253,21 @@ room.voice.disconnect();
   - `broadcasterOnlyWs: true` — non-broadcaster peers detach their server WebSocket once connected to the peer mesh and reconnect automatically only if the broadcaster drops.
   - `partialMeshThreshold` & `partialMeshDegree` — switches rooms larger than the threshold from a full mesh to a bounded k-connected peer overlay with signed multi-hop forwarding.
   - `snapshotIntervalMs` & `snapshotEventThreshold` — tunes how often the broadcaster persists snapshots in `persisted` rooms.
+- **Bringing Your Own TURN Server (Unrestricted by Server Policy):**
+  - If the Lobby server has a TURN server configured, it automatically supplies ephemeral TURN credentials for allowed subsystems (default: `data` and `audio`, not `video`) using Standard ICE.
+  - Game/app authors can also supply their own TURN server(s) via `turnServers` (either a static `RTCIceServer[]` array or an async provider callback) on `new LobbyClient({ ... })` or `client.joinRoom({ ... })`. Application-provided `turnServers` are merged with default STUN servers and are **never restricted** by the Lobby server's `base_url` TURN policy:
+  ```js
+  const client = new lobby.LobbyClient({
+    serverUrl: 'https://lobby.serializer.ca',
+    // Static TURN config or async callback fetching fresh credentials from your own backend:
+    turnServers: async () => {
+      const res = await fetch('/api/my-turn-credentials');
+      return await res.json(); // RTCIceServer[]
+    },
+    // Optional: restrict which subsystems use your TURN server (all default to true):
+    turnScope: { data: true, audio: true, video: true },
+  });
+  ```
 
 ---
 

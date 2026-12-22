@@ -60,6 +60,7 @@ import {
   type SignalPayload,
   type SnapshotCommittedPayload,
   type StatsReportPayload,
+  type TurnCredentialsPayload,
   type WelcomePayload,
   type WireMessage,
 } from '../common/protocol.ts';
@@ -71,9 +72,11 @@ import type {
   RoomMember,
   RoomSummary,
   RoomVisibility,
+  TurnPolicy,
   UserPublicKey,
 } from '../common/types.ts';
 import { computePartialMeshNeighbors, PeerMesh } from './mesh.ts';
+import { extractTurnUrls } from './rtc_stats.ts';
 import {
   compareVersion,
   createPatch,
@@ -305,6 +308,17 @@ export interface LobbyClientConfig {
   RTCPeerConnection?: RTCPeerConnectionConstructor;
   iceServers?: RTCIceServer[];
   rtcConfiguration?: RTCConfiguration;
+  /**
+   * Optional application-supplied TURN server(s) (or async credential provider).
+   * Merged with Lobby's STUN servers and never restricted by server `base_url_policies`.
+   */
+  turnServers?:
+    | RTCIceServer[]
+    | (() => RTCIceServer[] | Promise<RTCIceServer[]>);
+  /** Optional subsystem scope for application-supplied `turnServers` (defaults to data, audio, video all enabled). */
+  turnScope?: Partial<TurnPolicy>;
+  /** Automatically refresh expiring server TURN credentials before TTL expiry (defaults to true in browsers). */
+  autoTurnRefresh?: boolean;
   clock?: ClockAPI;
   crypto?: Crypto;
   snapshotIntervalMs?: number;
@@ -372,6 +386,12 @@ export interface CreateRoomOptions {
 export interface JoinRoomOptions {
   roomId?: number;
   code?: string;
+  /** Optional per-room application-supplied TURN server(s) or async credential provider (unrestricted by server policy). */
+  turnServers?:
+    | RTCIceServer[]
+    | (() => RTCIceServer[] | Promise<RTCIceServer[]>);
+  /** Optional subsystem scope for application-supplied `turnServers` (defaults to data, audio, video all enabled). */
+  turnScope?: Partial<TurnPolicy>;
 }
 
 export interface AuthorizeUrlOptions {
@@ -432,7 +452,18 @@ export class LobbyRoom {
   #crypto: Crypto;
   #timeSync: ServerTimeSync;
   #hlc: HybridLogicalClock;
-  #rtcConfiguration: RTCConfiguration;
+  #baseRtcConfiguration: RTCConfiguration;
+  #dataRtcConfiguration: RTCConfiguration;
+  #audioRtcConfiguration: RTCConfiguration;
+  #videoRtcConfiguration: RTCConfiguration;
+  #serverTurn: TurnCredentialsPayload | null = null;
+  #clientTurnServers: RTCIceServer[] = [];
+  #clientTurnProvider?: () => RTCIceServer[] | Promise<RTCIceServer[]>;
+  #clientTurnScope: TurnPolicy;
+  #serverClockBaseMs: number;
+  #serverClockAnchorPerfMs: number;
+  #autoTurnRefresh: boolean;
+  #turnRefreshTimerId: number | null = null;
   #mesh: PeerMesh;
   #voice: VoiceChat;
   #video: VideoChat;
@@ -447,6 +478,8 @@ export class LobbyRoom {
   #pendingP2pMessages: number = 0;
   #pendingP2pBytes: number = 0;
   #pendingMediaBytes: number = 0;
+  #pendingRelayMessages: number = 0;
+  #pendingRelayBytes: number = 0;
   #detached: boolean = false;
   #reconnecting: boolean = false;
   #connectionStatus: RoomConnectionStatus = 'connected';
@@ -559,6 +592,10 @@ export class LobbyRoom {
     timeSync: ServerTimeSync;
     RTCPeerConnection: RTCPeerConnectionConstructor;
     rtcConfiguration?: RTCConfiguration;
+    clientTurnServers?: RTCIceServer[];
+    clientTurnProvider?: () => RTCIceServer[] | Promise<RTCIceServer[]>;
+    clientTurnScope?: Partial<TurnPolicy>;
+    autoTurnRefresh?: boolean;
     snapshotIntervalMs: number;
     snapshotEventThreshold: number;
     autoSnapshotTimer: boolean;
@@ -666,10 +703,33 @@ export class LobbyRoom {
       (params.welcome.iceServers && params.welcome.iceServers.length > 0
         ? params.welcome.iceServers
         : DEFAULT_ICE_SERVERS.map((server) => ({ ...server })));
-    this.#rtcConfiguration = {
+    this.#baseRtcConfiguration = {
       ...params.rtcConfiguration,
-      iceServers: resolvedIceServers,
+      iceServers: resolvedIceServers.map((s) => ({
+        ...s,
+        urls: Array.isArray(s.urls) ? [...s.urls] : s.urls,
+      })),
     };
+    this.#serverTurn = params.joined.turn ?? null;
+    this.#clientTurnServers = (params.clientTurnServers ?? []).map((s) => ({
+      ...s,
+      urls: Array.isArray(s.urls) ? [...s.urls] : s.urls,
+    }));
+    this.#clientTurnProvider = params.clientTurnProvider;
+    this.#clientTurnScope = {
+      data: params.clientTurnScope?.data ?? true,
+      audio: params.clientTurnScope?.audio ?? true,
+      video: params.clientTurnScope?.video ?? true,
+    };
+    this.#serverClockBaseMs = params.welcome.serverTime;
+    this.#serverClockAnchorPerfMs = this.#clock.performance.now();
+    this.#autoTurnRefresh =
+      params.autoTurnRefresh ?? typeof window !== 'undefined';
+
+    const scoped = this.#computeScopedRtcConfigs();
+    this.#dataRtcConfiguration = scoped.data.config;
+    this.#audioRtcConfiguration = scoped.audio.config;
+    this.#videoRtcConfiguration = scoped.video.config;
 
     const selfEntry = params.joined.peers.find(
       (p) => p.clientId === this.#clientId
@@ -683,7 +743,8 @@ export class LobbyRoom {
       localKid: this.#kid,
       localPrivateKey: this.#privateKey,
       RTCPeerConnection: params.RTCPeerConnection,
-      rtcConfiguration: this.#rtcConfiguration,
+      rtcConfiguration: this.#dataRtcConfiguration,
+      serverTurnUrls: scoped.data.serverTurnUrls,
       crypto: this.#crypto,
       partialMeshThreshold: params.partialMeshThreshold,
       partialMeshDegree: params.partialMeshDegree,
@@ -732,7 +793,8 @@ export class LobbyRoom {
       mesh: this.#mesh,
       clock: this.#clock,
       RTCPeerConnection: params.RTCPeerConnection,
-      rtcConfiguration: this.#rtcConfiguration,
+      rtcConfiguration: this.#audioRtcConfiguration,
+      serverTurnUrls: scoped.audio.serverTurnUrls,
       getUserMedia: params.getUserMedia,
       createAudioContext: params.createAudioContext,
       connectTimeoutMs: params.mediaConnectTimeoutMs,
@@ -747,7 +809,8 @@ export class LobbyRoom {
       mesh: this.#mesh,
       clock: this.#clock,
       RTCPeerConnection: params.RTCPeerConnection,
-      rtcConfiguration: this.#rtcConfiguration,
+      rtcConfiguration: this.#videoRtcConfiguration,
+      serverTurnUrls: scoped.video.serverTurnUrls,
       getUserMedia: params.getUserMedia,
       getDisplayMedia: params.getDisplayMedia,
       connectTimeoutMs: params.mediaConnectTimeoutMs,
@@ -783,6 +846,8 @@ export class LobbyRoom {
           messages?: number;
           bytes?: number;
           mediaBytes?: number;
+          relayMessages?: number;
+          relayBytes?: number;
         };
         const msgs =
           typeof report.messages === 'number' &&
@@ -802,9 +867,23 @@ export class LobbyRoom {
           report.mediaBytes > 0
             ? Math.floor(report.mediaBytes)
             : 0;
+        const relayMessages =
+          typeof report.relayMessages === 'number' &&
+          Number.isFinite(report.relayMessages) &&
+          report.relayMessages > 0
+            ? Math.floor(report.relayMessages)
+            : 0;
+        const relayBytes =
+          typeof report.relayBytes === 'number' &&
+          Number.isFinite(report.relayBytes) &&
+          report.relayBytes > 0
+            ? Math.floor(report.relayBytes)
+            : 0;
         this.#pendingP2pMessages += msgs;
         this.#pendingP2pBytes += bytes;
         this.#pendingMediaBytes += mediaBytes;
+        this.#pendingRelayMessages += relayMessages;
+        this.#pendingRelayBytes += relayBytes;
       }
     });
 
@@ -981,6 +1060,7 @@ export class LobbyRoom {
 
     this.#startBroadcasterConnectWatchdog();
     this.#scheduleBackgroundHandoffIfHidden();
+    this.#scheduleTurnRefresh();
 
     this.#logger.info('joined room', {
       roomId: this.#room.id,
@@ -988,8 +1068,158 @@ export class LobbyRoom {
       broadcasterClientId: this.#broadcasterClientId,
       epoch: this.#epoch,
       peers: params.joined.peers.map((p) => p.clientId),
-      iceServers: this.#rtcConfiguration.iceServers,
+      iceServers: this.#dataRtcConfiguration.iceServers,
+      turnScope: this.#serverTurn?.scope ?? null,
     });
+  }
+
+  #computeScopedRtcConfigs(): Record<
+    'data' | 'audio' | 'video',
+    { config: RTCConfiguration; serverTurnUrls: string[] }
+  > {
+    const baseServers = (this.#baseRtcConfiguration.iceServers ?? []).map(
+      (s) => ({
+        ...s,
+        urls: Array.isArray(s.urls) ? [...s.urls] : s.urls,
+      })
+    );
+    const buildFor = (kind: 'data' | 'audio' | 'video') => {
+      const iceServers: RTCIceServer[] = baseServers.map((s) => ({
+        ...s,
+        urls: Array.isArray(s.urls) ? [...s.urls] : s.urls,
+      }));
+      let serverTurnUrls: string[] = [];
+      if (this.#serverTurn && this.#serverTurn.scope[kind]) {
+        const chosenServerTurn =
+          kind === 'video' &&
+          this.#serverTurn.videoIceServers &&
+          this.#serverTurn.videoIceServers.length > 0
+            ? this.#serverTurn.videoIceServers
+            : this.#serverTurn.iceServers;
+        if (chosenServerTurn && chosenServerTurn.length > 0) {
+          for (const srv of chosenServerTurn) {
+            iceServers.push({
+              ...srv,
+              urls: Array.isArray(srv.urls) ? [...srv.urls] : srv.urls,
+            });
+          }
+          serverTurnUrls = extractTurnUrls(chosenServerTurn);
+        }
+      }
+      if (this.#clientTurnServers.length > 0 && this.#clientTurnScope[kind]) {
+        for (const srv of this.#clientTurnServers) {
+          iceServers.push({
+            ...srv,
+            urls: Array.isArray(srv.urls) ? [...srv.urls] : srv.urls,
+          });
+        }
+      }
+      return {
+        config: {
+          ...this.#baseRtcConfiguration,
+          iceServers,
+        },
+        serverTurnUrls,
+      };
+    };
+    return {
+      data: buildFor('data'),
+      audio: buildFor('audio'),
+      video: buildFor('video'),
+    };
+  }
+
+  #applyScopedRtcConfigs(): void {
+    const scoped = this.#computeScopedRtcConfigs();
+    this.#dataRtcConfiguration = scoped.data.config;
+    this.#audioRtcConfiguration = scoped.audio.config;
+    this.#videoRtcConfiguration = scoped.video.config;
+    this.#mesh.updateRtcConfiguration(
+      this.#dataRtcConfiguration,
+      scoped.data.serverTurnUrls
+    );
+    this.#voice.updateRtcConfiguration(
+      this.#audioRtcConfiguration,
+      scoped.audio.serverTurnUrls
+    );
+    this.#video.updateRtcConfiguration(
+      this.#videoRtcConfiguration,
+      scoped.video.serverTurnUrls
+    );
+  }
+
+  #applyServerTurnCredentials(turn: TurnCredentialsPayload | null): void {
+    const hasServers = Boolean(
+      turn &&
+        ((turn.iceServers && turn.iceServers.length > 0) ||
+          (turn.videoIceServers && turn.videoIceServers.length > 0))
+    );
+    this.#serverTurn = hasServers ? turn : null;
+    this.#applyScopedRtcConfigs();
+    this.#scheduleTurnRefresh();
+  }
+
+  #clearTurnRefreshTimer(): void {
+    if (this.#turnRefreshTimerId !== null) {
+      this.#clock.clearTimeout(this.#turnRefreshTimerId);
+      this.#turnRefreshTimerId = null;
+    }
+  }
+
+  #scheduleTurnRefresh(): void {
+    this.#clearTurnRefreshTimer();
+    if (
+      this.#left ||
+      !this.#autoTurnRefresh ||
+      !this.#serverTurn ||
+      !this.#serverTurn.expiresAt
+    ) {
+      return;
+    }
+    const approxNowMs =
+      this.#serverClockBaseMs +
+      Math.max(0, this.#clock.performance.now() - this.#serverClockAnchorPerfMs);
+    const remainingMs = Math.max(0, this.#serverTurn.expiresAt - approxNowMs);
+    const refreshDelayMs = Math.max(10_000, Math.floor(remainingMs * 0.75));
+    this.#turnRefreshTimerId = this.#clock.setTimeout(() => {
+      this.#turnRefreshTimerId = null;
+      void this.refreshTurnCredentials().catch(() => {
+        // Retry refresh on next reconnect if currently offline.
+      });
+    }, refreshDelayMs);
+  }
+
+  /**
+   * Requests fresh server-issued TURN credentials for this room (and refreshes
+   * any application-supplied async `turnServers` provider).
+   */
+  async refreshTurnCredentials(): Promise<TurnCredentialsPayload | null> {
+    if (this.#left) {
+      return null;
+    }
+    if (this.#clientTurnProvider) {
+      try {
+        const refreshedClientTurn = await this.#clientTurnProvider();
+        this.#clientTurnServers = (refreshedClientTurn ?? []).map((s) => ({
+          ...s,
+          urls: Array.isArray(s.urls) ? [...s.urls] : s.urls,
+        }));
+      } catch {
+        // Keep previous client TURN servers on transient provider failure.
+      }
+    }
+    if (this.#ws && this.#ws.readyState === 1) {
+      const reply = await this.#sendWsRequest({
+        v: PROTOCOL_VERSION,
+        type: 'turn.refresh',
+        roomId: this.#room.id,
+      });
+      const turn = reply.payload as TurnCredentialsPayload;
+      this.#applyServerTurnCredentials(turn);
+      return this.#serverTurn;
+    }
+    this.#applyScopedRtcConfigs();
+    return this.#serverTurn;
   }
 
   #clearWsKeepalive(): void {
@@ -1196,16 +1426,33 @@ export class LobbyRoom {
   }
 
   get rtcConfiguration(): RTCConfiguration {
+    return this.getRtcConfiguration('data');
+  }
+
+  getRtcConfiguration(
+    subsystem: 'data' | 'audio' | 'video' = 'data'
+  ): RTCConfiguration {
+    const cfg =
+      subsystem === 'audio'
+        ? this.#audioRtcConfiguration
+        : subsystem === 'video'
+          ? this.#videoRtcConfiguration
+          : this.#dataRtcConfiguration;
     return {
-      ...this.#rtcConfiguration,
-      ...(this.#rtcConfiguration.iceServers
+      ...cfg,
+      ...(cfg.iceServers
         ? {
-            iceServers: this.#rtcConfiguration.iceServers.map((s) => ({
+            iceServers: cfg.iceServers.map((s) => ({
               ...s,
+              urls: Array.isArray(s.urls) ? [...s.urls] : s.urls,
             })),
           }
         : {}),
     };
+  }
+
+  get turnPolicy(): TurnPolicy | null {
+    return this.#serverTurn ? { ...this.#serverTurn.scope } : null;
   }
 
   getPeers(): PeerDirectoryEntry[] {
@@ -1509,9 +1756,11 @@ export class LobbyRoom {
     for (const entry of this.#mesh.getAllPeerEntries()) {
       peerIds.add(entry.clientId);
     }
+    const isLocalPeerRelayed = (peerId: string): boolean =>
+      this.#mesh.isPeerRelayed(peerId) || this.#mesh.isPeerUsingTurn(peerId);
     const isEdgeRelayed = (a: string, b: string): boolean => {
-      if (a === this.#clientId && this.#mesh.isPeerRelayed(b)) return true;
-      if (b === this.#clientId && this.#mesh.isPeerRelayed(a)) return true;
+      if (a === this.#clientId && isLocalPeerRelayed(b)) return true;
+      if (b === this.#clientId && isLocalPeerRelayed(a)) return true;
       if (this.#remoteRelayedPeers.get(a)?.has(b)) return true;
       if (this.#remoteRelayedPeers.get(b)?.has(a)) return true;
       return false;
@@ -1523,10 +1772,10 @@ export class LobbyRoom {
         if (a === b) return true;
         if (isEdgeRelayed(a, b)) return false;
         if (a === this.#clientId) {
-          return this.#mesh.isPeerReady(b) && !this.#mesh.isPeerRelayed(b);
+          return this.#mesh.isPeerReady(b) && !isLocalPeerRelayed(b);
         }
         if (b === this.#clientId) {
-          return this.#mesh.isPeerReady(a) && !this.#mesh.isPeerRelayed(a);
+          return this.#mesh.isPeerReady(a) && !isLocalPeerRelayed(a);
         }
         return this.getPairPing(a, b) !== null;
       },
@@ -1627,7 +1876,8 @@ export class LobbyRoom {
     for (const entry of this.#mesh.getAllPeerEntries()) {
       if (
         entry.clientId !== this.#clientId &&
-        this.#mesh.isPeerRelayed(entry.clientId)
+        (this.#mesh.isPeerRelayed(entry.clientId) ||
+          this.#mesh.isPeerUsingTurn(entry.clientId))
       ) {
         relayedPeers.push(entry.clientId);
       }
@@ -2673,6 +2923,7 @@ export class LobbyRoom {
           if (typeof joined.relayAllowed === 'boolean') {
             this.#relayAllowed = joined.relayAllowed;
           }
+          this.#applyServerTurnCredentials(joined.turn ?? null);
           if (typeof joined.roomTime === 'number') {
             const targetRoomTime = Math.max(joined.roomTime, this.now());
             this.#timeSync.reset();
@@ -2981,20 +3232,34 @@ export class LobbyRoom {
     await this.#state.commitSnapshot();
   }
 
-  #buildBroadcasterStats(
-    localMediaBytes: number
-  ): StatsReportPayload | undefined {
+  #buildBroadcasterStats(localMedia: {
+    directBytes: number;
+    turnRelayBytes: number;
+  }): StatsReportPayload | undefined {
     if (this.#left || !this.isBroadcaster) {
       return undefined;
     }
     const localDelta = this.#mesh.consumeP2pTrafficDelta();
     const p2pMessages = this.#pendingP2pMessages + localDelta.messages;
     const p2pBytes = this.#pendingP2pBytes + localDelta.bytes;
-    const mediaBytes = this.#pendingMediaBytes + localMediaBytes;
+    const mediaBytes = this.#pendingMediaBytes + localMedia.directBytes;
+    const relayMessages = this.#pendingRelayMessages + localDelta.relayMessages;
+    const relayBytes =
+      this.#pendingRelayBytes +
+      localDelta.relayBytes +
+      localMedia.turnRelayBytes;
     this.#pendingP2pMessages = 0;
     this.#pendingP2pBytes = 0;
     this.#pendingMediaBytes = 0;
-    if (p2pMessages <= 0 && p2pBytes <= 0 && mediaBytes <= 0) {
+    this.#pendingRelayMessages = 0;
+    this.#pendingRelayBytes = 0;
+    if (
+      p2pMessages <= 0 &&
+      p2pBytes <= 0 &&
+      mediaBytes <= 0 &&
+      relayMessages <= 0 &&
+      relayBytes <= 0
+    ) {
       return undefined;
     }
     const intervalMs =
@@ -3011,37 +3276,48 @@ export class LobbyRoom {
       p2pMessages,
       p2pBytes,
       ...(mediaBytes > 0 ? { mediaBytes } : {}),
+      ...(relayMessages > 0 ? { relayMessages } : {}),
+      ...(relayBytes > 0 ? { relayBytes } : {}),
       activePeers: this.#mesh.getAllPeerEntries().length + 1,
       ...(rankedPeers.length > 0 ? { rankedPeers } : {}),
     };
   }
 
-  async #consumeLocalMediaBytesDelta(): Promise<number> {
-    const [voiceBytes, videoBytes] = await Promise.all([
+  async #consumeLocalMediaBytesDelta(): Promise<{
+    directBytes: number;
+    turnRelayBytes: number;
+  }> {
+    const [voice, video] = await Promise.all([
       this.#voice.connected
-        ? this.#voice.consumeMediaBytesSentDelta()
-        : Promise.resolve(0),
+        ? this.#voice.consumeMediaBytesSentBreakdown()
+        : Promise.resolve({ directBytes: 0, turnRelayBytes: 0 }),
       this.#video.hasActiveOutbound
-        ? this.#video.consumeMediaBytesSentDelta()
-        : Promise.resolve(0),
+        ? this.#video.consumeMediaBytesSentBreakdown()
+        : Promise.resolve({ directBytes: 0, turnRelayBytes: 0 }),
     ]);
-    return voiceBytes + videoBytes;
+    return {
+      directBytes: voice.directBytes + video.directBytes,
+      turnRelayBytes: voice.turnRelayBytes + video.turnRelayBytes,
+    };
   }
 
   async #collectBroadcasterStats(): Promise<StatsReportPayload | undefined> {
     if (this.#left || !this.isBroadcaster) {
       return undefined;
     }
-    const localMediaBytes = await this.#consumeLocalMediaBytesDelta();
-    return this.#buildBroadcasterStats(localMediaBytes);
+    const localMedia = await this.#consumeLocalMediaBytesDelta();
+    return this.#buildBroadcasterStats(localMedia);
   }
 
-  #flushStatsSync(localMediaBytes: number): void {
+  #flushStatsSync(localMedia: {
+    directBytes: number;
+    turnRelayBytes: number;
+  }): void {
     if (this.#left) {
       return;
     }
     if (this.isBroadcaster) {
-      const stats = this.#buildBroadcasterStats(localMediaBytes);
+      const stats = this.#buildBroadcasterStats(localMedia);
       if (stats && this.#ws && this.#ws.readyState === 1) {
         this.#sendWs<PingPayload>({
           v: PROTOCOL_VERSION,
@@ -3057,17 +3333,25 @@ export class LobbyRoom {
     }
 
     const localDelta = this.#mesh.consumeP2pTrafficDelta();
+    const localRelayMessages = localDelta.relayMessages;
+    const localRelayBytes = localDelta.relayBytes + localMedia.turnRelayBytes;
     if (
       (localDelta.messages > 0 ||
         localDelta.bytes > 0 ||
-        localMediaBytes > 0) &&
+        localMedia.directBytes > 0 ||
+        localRelayMessages > 0 ||
+        localRelayBytes > 0) &&
       this.#broadcasterClientId
     ) {
       this.#mesh.sendTo(this.#broadcasterClientId, 'transient', {
         __lobbyStats: 'p2p',
         messages: localDelta.messages,
         bytes: localDelta.bytes,
-        ...(localMediaBytes > 0 ? { mediaBytes: localMediaBytes } : {}),
+        ...(localMedia.directBytes > 0
+          ? { mediaBytes: localMedia.directBytes }
+          : {}),
+        ...(localRelayMessages > 0 ? { relayMessages: localRelayMessages } : {}),
+        ...(localRelayBytes > 0 ? { relayBytes: localRelayBytes } : {}),
       });
     }
   }
@@ -3082,11 +3366,11 @@ export class LobbyRoom {
       return Promise.resolve();
     }
     if (!this.#voice.connected && !this.#video.hasActiveOutbound) {
-      this.#flushStatsSync(0);
+      this.#flushStatsSync({ directBytes: 0, turnRelayBytes: 0 });
       return Promise.resolve();
     }
-    return this.#consumeLocalMediaBytesDelta().then((localMediaBytes) => {
-      this.#flushStatsSync(localMediaBytes);
+    return this.#consumeLocalMediaBytesDelta().then((localMedia) => {
+      this.#flushStatsSync(localMedia);
     });
   }
 
@@ -3100,6 +3384,7 @@ export class LobbyRoom {
       this.#statsTimerId = null;
     }
     this.#clearWsKeepalive();
+    this.#clearTurnRefreshTimer();
     this.#clearBroadcasterConnectWatchdog();
     this.#clearBackgroundHandoffTimer();
     if (this.#unsubVisibilityChange) {
@@ -3259,6 +3544,11 @@ export class LobbyRoom {
     }
 
     switch (msg.type) {
+      case 'turn.credentials': {
+        const turn = msg.payload as TurnCredentialsPayload;
+        this.#applyServerTurnCredentials(turn);
+        return;
+      }
       case 'health.ping': {
         const ping = (msg.payload || {}) as HealthPingPayload;
         this.#sendWs<HealthPongPayload>({
@@ -3437,6 +3727,11 @@ export class LobbyClient {
   ) => WebSocketInterface;
   #RTCPeerConnection: RTCPeerConnectionConstructor;
   #rtcConfiguration?: RTCConfiguration;
+  #turnServers?:
+    | RTCIceServer[]
+    | (() => RTCIceServer[] | Promise<RTCIceServer[]>);
+  #turnScope?: Partial<TurnPolicy>;
+  #autoTurnRefresh?: boolean;
   #clock: ClockAPI;
   #crypto: Crypto;
   #timeSync: ServerTimeSync;
@@ -3505,6 +3800,9 @@ export class LobbyClient {
         ...(config.iceServers ? { iceServers: config.iceServers } : {}),
       };
     }
+    this.#turnServers = config.turnServers;
+    this.#turnScope = config.turnScope;
+    this.#autoTurnRefresh = config.autoTurnRefresh;
     this.#clock = config.clock || defaultClockAPI;
     this.#crypto = config.crypto || globalThis.crypto;
     this.#timeSync = new ServerTimeSync(this.#clock);
@@ -4271,6 +4569,19 @@ export class LobbyClient {
       Math.round(this.#clock.performance.now())
     );
 
+    const turnSource = options.turnServers ?? this.#turnServers;
+    let clientTurnServers: RTCIceServer[] | undefined;
+    let clientTurnProvider:
+      | (() => RTCIceServer[] | Promise<RTCIceServer[]>)
+      | undefined;
+    if (typeof turnSource === 'function') {
+      clientTurnProvider = turnSource;
+      clientTurnServers = await turnSource();
+    } else if (Array.isArray(turnSource)) {
+      clientTurnServers = turnSource;
+    }
+    const clientTurnScope = options.turnScope ?? this.#turnScope;
+
     return new LobbyRoom({
       ws,
       wsBaseUrl: this.#serverUrl.replace(/^http/, 'ws'),
@@ -4286,6 +4597,10 @@ export class LobbyClient {
       timeSync: roomTimeSync,
       RTCPeerConnection: this.#RTCPeerConnection,
       rtcConfiguration: this.#rtcConfiguration,
+      clientTurnServers,
+      clientTurnProvider,
+      clientTurnScope,
+      autoTurnRefresh: this.#autoTurnRefresh,
       snapshotIntervalMs: this.#snapshotIntervalMs,
       snapshotEventThreshold: this.#snapshotEventThreshold,
       autoSnapshotTimer: this.#autoSnapshotTimer,

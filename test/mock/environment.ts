@@ -592,6 +592,9 @@ export class MockClient {
       }[] = [];
       #configuration: RTCConfiguration;
       #mediaBytesSent: number = 0;
+      #usedTurnRelay: boolean = false;
+      #remoteUsedTurnRelay: boolean = false;
+      #turnRelayUrl: string | null = null;
       #registryEntry: {
         remoteClient: () => MockClient | null;
         isMediaOnly: () => boolean;
@@ -748,6 +751,28 @@ export class MockClient {
       }
       getStats(): Promise<Map<string, RTCStatsReportEntry>> {
         const stats = new Map<string, RTCStatsReportEntry>();
+        if (this.#connectionState === 'connected') {
+          stats.set('transport-0', {
+            type: 'transport',
+            selectedCandidatePairId: 'pair-0',
+          });
+          stats.set('pair-0', {
+            type: 'candidate-pair',
+            state: 'succeeded',
+            nominated: true,
+            localCandidateId: 'local-cand-0',
+            remoteCandidateId: 'remote-cand-0',
+          });
+          stats.set('local-cand-0', {
+            type: 'local-candidate',
+            candidateType: this.#usedTurnRelay ? 'relay' : 'host',
+            ...(this.#turnRelayUrl ? { url: this.#turnRelayUrl } : {}),
+          });
+          stats.set('remote-cand-0', {
+            type: 'remote-candidate',
+            candidateType: this.#remoteUsedTurnRelay ? 'relay' : 'host',
+          });
+        }
         if (this.#senders.length > 0 || this.#mediaBytesSent > 0) {
           stats.set('outbound-rtp-0', {
             type: 'outbound-rtp',
@@ -756,6 +781,20 @@ export class MockClient {
           });
         }
         return Promise.resolve(stats);
+      }
+      _getConfiguredTurnUrlInternal(): string | null {
+        const servers = this.#configuration.iceServers;
+        if (!Array.isArray(servers)) return null;
+        for (const srv of servers) {
+          if (!srv || !srv.username || !srv.credential) continue;
+          const urls = Array.isArray(srv.urls) ? srv.urls : [srv.urls];
+          for (const raw of urls) {
+            if (typeof raw === 'string' && /^turns?:/i.test(raw.trim())) {
+              return raw.trim();
+            }
+          }
+        }
+        return null;
       }
       get connectionState():
         | 'new'
@@ -820,9 +859,20 @@ export class MockClient {
           }, client.latencyTo(remoteClient));
         }
       }
-      connectInternal(remote: MockRTCPeerConnection, remoteClient: MockClient) {
+      connectInternal(
+        remote: MockRTCPeerConnection,
+        remoteClient: MockClient,
+        turnInfo?: {
+          usedTurn?: boolean;
+          turnUrl?: string | null;
+          remoteUsedTurn?: boolean;
+        }
+      ) {
         this.#remoteConnection = remote;
         this.#remoteClient = remoteClient;
+        this.#usedTurnRelay = Boolean(turnInfo?.usedTurn);
+        this.#turnRelayUrl = turnInfo?.turnUrl ?? null;
+        this.#remoteUsedTurnRelay = Boolean(turnInfo?.remoteUsedTurn);
         this.#connectionState = 'connected';
       }
       close(): void {
@@ -964,8 +1014,36 @@ export class MockClient {
                     pcKind
                   )
                 ) {
-                  this._setFailedInternal();
-                  remoteConnection._setFailedInternal();
+                  const localTurnUrl = this._getConfiguredTurnUrlInternal();
+                  const remoteTurnUrl =
+                    remoteConnection._getConfiguredTurnUrlInternal();
+                  if (!localTurnUrl && !remoteTurnUrl) {
+                    this._setFailedInternal();
+                    remoteConnection._setFailedInternal();
+                    return;
+                  }
+                  this.connectInternal(remoteConnection, remoteClient, {
+                    usedTurn: Boolean(localTurnUrl),
+                    turnUrl: localTurnUrl,
+                    remoteUsedTurn: Boolean(remoteTurnUrl),
+                  });
+                  remoteConnection.connectInternal(this, client, {
+                    usedTurn: Boolean(remoteTurnUrl),
+                    turnUrl: remoteTurnUrl,
+                    remoteUsedTurn: Boolean(localTurnUrl),
+                  });
+                  this.dispatchInternal(
+                    'connectionstatechange',
+                    new Event('connectionstatechange')
+                  );
+                  remoteConnection.dispatchInternal(
+                    'connectionstatechange',
+                    new Event('connectionstatechange')
+                  );
+                  this._connectAllDataChannels();
+                  remoteConnection._connectAllDataChannels();
+                  this._connectAllTracks();
+                  remoteConnection._connectAllTracks();
                   return;
                 }
                 this.connectInternal(remoteConnection, remoteClient);

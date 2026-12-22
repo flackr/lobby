@@ -13,6 +13,18 @@ export type PersistenceMode = 'p2p_only' | 'persisted';
 export type RoomVisibility = 'public' | 'friends' | 'private';
 export type RoomEventType = 'joined' | 'left' | 'snapshot' | 'action' | 'message';
 
+export interface TurnPolicy {
+  data: boolean;
+  audio: boolean;
+  video: boolean;
+}
+
+export const DEFAULT_TURN_POLICY: Readonly<TurnPolicy> = {
+  data: true,
+  audio: true,
+  video: false,
+};
+
 export const VALID_AUTH_SCOPES: readonly AuthScope[] = [
   'profile',
   'rooms',

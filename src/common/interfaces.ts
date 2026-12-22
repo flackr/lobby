@@ -83,6 +83,13 @@ export interface RTCStatsReportEntry {
   bytesSent?: number;
   kind?: string;
   mediaType?: string;
+  selectedCandidatePairId?: string;
+  state?: string;
+  nominated?: boolean;
+  localCandidateId?: string;
+  remoteCandidateId?: string;
+  candidateType?: string;
+  url?: string;
 }
 
 export type RTCPeerConnectionEvents = {

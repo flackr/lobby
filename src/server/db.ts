@@ -317,6 +317,22 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 12,
+    description:
+      'Add per-subsystem TURN allow flags (turn_data, turn_audio, turn_video) to base_url_policies',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE base_url_policies ADD COLUMN turn_data BOOLEAN NULL;`
+      );
+      await client.query(
+        `ALTER TABLE base_url_policies ADD COLUMN turn_audio BOOLEAN NULL;`
+      );
+      await client.query(
+        `ALTER TABLE base_url_policies ADD COLUMN turn_video BOOLEAN NULL;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {

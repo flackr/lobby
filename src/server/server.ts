@@ -25,14 +25,20 @@ import {
 import { renderAdminUsersPage } from './admin_users_page.ts';
 import { MaintenanceHandler } from './maintenance.ts';
 import {
+  DEFAULT_TURN_POLICY,
   VALID_APPROVAL_LEVELS,
   type ApprovalLevel,
   type KeyAlgorithm,
   type PersistenceMode,
   type RoomVisibility,
   type Session,
+  type TurnPolicy,
   type UserAccessLevel,
 } from '../common/types.ts';
+import {
+  parseTurnPolicyString,
+  type ServerTurnConfig,
+} from './turn.ts';
 
 // Default backlog size for http server listen calls.
 const BACKLOG = 511;
@@ -95,6 +101,8 @@ interface ServerConfig {
   crypto: Crypto;
   safeNames: boolean;
   defaultBaseUrlApproval: ApprovalLevel;
+  defaultTurnPolicy?: TurnPolicy;
+  turnConfig?: ServerTurnConfig;
   bcryptSaltRounds?: number;
   limits: LimitsConfig;
   cleanupDelays: CleanupConfig;
@@ -128,6 +136,7 @@ const defaultConfig: Partial<ServerConfig> = {
   crypto: globalThis.crypto,
   safeNames: false,
   defaultBaseUrlApproval: 'relayed',
+  defaultTurnPolicy: { ...DEFAULT_TURN_POLICY },
   limits: {
     authCodeMinutes: 5,
     verificationCodeMinutes: 30,
@@ -234,6 +243,7 @@ export class Server {
     this.#roomsHandler = new RoomsHandler({
       db: this.#config.db,
       defaultBaseUrlApproval: this.#config.defaultBaseUrlApproval,
+      defaultTurnPolicy: this.#config.defaultTurnPolicy,
     });
     this.#signalingHandler = new SignalingHandler({
       db: this.#config.db,
@@ -242,6 +252,7 @@ export class Server {
       roomsHandler: this.#roomsHandler,
       clock: this.#config.clock,
       iceServers: this.#config.iceServers,
+      turnConfig: this.#config.turnConfig,
       statsStreamIntervalMs: this.#config.statsStreamIntervalMs,
       statsRateWindowMs: this.#config.statsRateWindowMs,
       wsHeartbeatIntervalMs: this.#config.wsHeartbeatIntervalMs,
@@ -784,26 +795,94 @@ export class Server {
         return;
       }
       const level = (body.approvalLevel || '').trim();
-      if (level === 'default') {
-        await this.#roomsHandler.removeBaseUrlPolicy(normalizedBaseUrl);
-      } else if (VALID_APPROVAL_LEVELS.includes(level as ApprovalLevel)) {
-        const notes =
-          typeof body.notes === 'string' && body.notes.trim().length > 0
-            ? body.notes.trim()
-            : null;
-        await this.#roomsHandler.setBaseUrlPolicy(
-          normalizedBaseUrl,
-          level as ApprovalLevel,
-          notes
-        );
-      } else {
+      const rawTurnPolicy = body.turnPolicy;
+      let parsedTurnPolicy: TurnPolicy | null | undefined = undefined;
+      if (rawTurnPolicy !== undefined && rawTurnPolicy.trim().length > 0) {
+        const trimmedTurn = rawTurnPolicy.trim();
+        if (trimmedTurn === 'default') {
+          parsedTurnPolicy = null;
+        } else if (trimmedTurn.startsWith('{')) {
+          try {
+            const obj = JSON.parse(trimmedTurn) as Record<string, unknown>;
+            parsedTurnPolicy = {
+              data: Boolean(obj.data),
+              audio: Boolean(obj.audio),
+              video: Boolean(obj.video),
+            };
+          } catch {
+            res.writeHead(400, {
+              ...headers,
+              'Content-Type': 'application/json',
+            });
+            res.end(JSON.stringify({ message: 'Invalid turnPolicy JSON' }));
+            return;
+          }
+        } else {
+          try {
+            parsedTurnPolicy = parseTurnPolicyString(trimmedTurn);
+          } catch (err) {
+            res.writeHead(400, {
+              ...headers,
+              'Content-Type': 'application/json',
+            });
+            res.end(
+              JSON.stringify({
+                message:
+                  err instanceof Error ? err.message : 'Invalid turnPolicy',
+              })
+            );
+            return;
+          }
+        }
+      }
+
+      if (!level && parsedTurnPolicy === undefined) {
         res.writeHead(400, { ...headers, 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
-            message: `Invalid approvalLevel. Expected 'default' or one of: ${VALID_APPROVAL_LEVELS.join(', ')}`,
+            message: 'Must provide approvalLevel and/or turnPolicy',
           })
         );
         return;
+      }
+
+      if (level) {
+        if (level === 'default') {
+          await this.#roomsHandler.removeBaseUrlPolicy(normalizedBaseUrl);
+          if (parsedTurnPolicy !== undefined && parsedTurnPolicy !== null) {
+            await this.#roomsHandler.setBaseUrlTurnPolicy(
+              normalizedBaseUrl,
+              parsedTurnPolicy
+            );
+          }
+        } else if (VALID_APPROVAL_LEVELS.includes(level as ApprovalLevel)) {
+          const notes =
+            typeof body.notes === 'string' && body.notes.trim().length > 0
+              ? body.notes.trim()
+              : null;
+          await this.#roomsHandler.setBaseUrlPolicy(
+            normalizedBaseUrl,
+            level as ApprovalLevel,
+            notes,
+            parsedTurnPolicy
+          );
+        } else {
+          res.writeHead(400, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify({
+              message: `Invalid approvalLevel. Expected 'default' or one of: ${VALID_APPROVAL_LEVELS.join(', ')}`,
+            })
+          );
+          return;
+        }
+      } else if (parsedTurnPolicy !== undefined) {
+        await this.#roomsHandler.setBaseUrlTurnPolicy(
+          normalizedBaseUrl,
+          parsedTurnPolicy
+        );
       }
       await this.#signalingHandler.refreshRoomPolicies();
       const snapshot = await this.#signalingHandler.getServerStats({

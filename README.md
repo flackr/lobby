@@ -53,7 +53,7 @@ It provides the foundation for features like user management, room creation, use
 
 ## Self-Hosting Setup Instructions *(Optional)*
 
-You only need these steps if you want to run your own Lobby server instead of using the hosted server at `https://lobby.serializer.ca/`.
+You only need these steps if you want to run your own Lobby server instead of using the hosted server at `https://lobby.serializer.ca/`. For a complete production walkthrough including **setting up a `coturn` TURN server**, TLS, firewall ports, and admin setup, see **[`docs/SERVER_SETUP.md`](docs/SERVER_SETUP.md)**.
 
 1.  **Prerequisites:**
 
@@ -126,11 +126,15 @@ npm run policy -- set https://chat.example.com persisted "Official chat demo"
 # Restrict a game to P2P-only or deny room creation
 npm run policy -- set https://untrusted.example.com denied "Abuse"
 
-# Remove an explicit override (falls back to DEFAULT_BASE_URL_APPROVAL)
+# Configure per-origin server TURN permissions (default: data,audio)
+npm run policy -- turn https://voice.example.com data,audio,video
+npm run policy -- turn https://untrusted.example.com none
+
+# Remove an explicit override (falls back to DEFAULT_BASE_URL_APPROVAL / DEFAULT_TURN_POLICY)
 npm run policy -- remove https://chat.example.com
 ```
 
-Policy changes are stored in the `base_url_policies` PostgreSQL table and take effect immediately for new rooms without restarting the server.
+Policy changes are stored in the `base_url_policies` PostgreSQL table and take effect immediately without restarting the server (and can also be toggled live from `/admin/stats`). See [`docs/SERVER_SETUP.md`](docs/SERVER_SETUP.md) for configuring a `coturn` TURN server with Lobby.
 
 ### Running with `systemd`
 
