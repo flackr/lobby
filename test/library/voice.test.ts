@@ -324,6 +324,60 @@ describe('VoiceChat: spatial audio, opt-in WebRTC media, push-to-talk, and VAD',
       computeSpatialMix(originListener, { x: 20, y: 0, z: 0 }, expConfig)
         .attenuation
     ).toBe(0);
+
+    // minGain prevents far peers from ever dropping to silence (no cliff at maxDistance).
+    const invFloorConfig: SpatialAudioConfig = {
+      enabled: true,
+      distanceModel: 'inverse',
+      refDistance: 2.5,
+      maxDistance: 10,
+      rolloffFactor: 0.75,
+      minGain: 0.3,
+    };
+    expect(
+      computeSpatialMix(originListener, { x: 2.5, y: 0, z: 0 }, invFloorConfig)
+        .attenuation
+    ).toBeCloseTo(1, 5);
+    expect(
+      computeSpatialMix(originListener, { x: 10, y: 0, z: 0 }, invFloorConfig)
+        .attenuation
+    ).toBeCloseTo(2.5 / (2.5 + 0.75 * 7.5), 5);
+    expect(
+      computeSpatialMix(originListener, { x: 100, y: 0, z: 0 }, invFloorConfig)
+        .attenuation
+    ).toBeCloseTo(2.5 / (2.5 + 0.75 * 7.5), 5);
+    expect(
+      computeSpatialMix(
+        originListener,
+        { x: 100, y: 0, z: 0 },
+        { ...invFloorConfig, maxDistance: Number.POSITIVE_INFINITY }
+      ).attenuation
+    ).toBeCloseTo(0.3, 5);
+
+    // Linear and exponential models also honor minGain floor.
+    expect(
+      computeSpatialMix(
+        originListener,
+        { x: 50, y: 0, z: 0 },
+        { ...linearConfig, minGain: 0.25 }
+      ).attenuation
+    ).toBeCloseTo(0.25, 5);
+    expect(
+      computeSpatialMix(
+        originListener,
+        { x: 50, y: 0, z: 0 },
+        { ...expConfig, minGain: 0.2 }
+      ).attenuation
+    ).toBeCloseTo(0.2, 5);
+
+    // rolloffFactor === 0 keeps full volume regardless of distance (global voice mode).
+    expect(
+      computeSpatialMix(
+        originListener,
+        { x: 500, y: 0, z: 0 },
+        { ...invConfig, rolloffFactor: 0 }
+      ).attenuation
+    ).toBe(1);
   });
 
   test('opt-in voice connection, push-to-talk, per-peer levels, spatial mixing, receiveOnly, and disconnect', async () => {

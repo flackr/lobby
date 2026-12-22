@@ -49,6 +49,8 @@ export interface SpatialAudioConfig {
   refDistance: number;
   maxDistance: number;
   rolloffFactor: number;
+  /** Minimum attenuation floor (`0..1`, default `0`). When `> 0`, far peers never fade to silence. */
+  minGain?: number;
 }
 
 export interface SpatialMixResult {
@@ -282,17 +284,31 @@ export function computeSpatialMix(
   const refDistance = Math.max(0.0001, config.refDistance);
   const maxDistance = Math.max(refDistance + 0.0001, config.maxDistance);
   const rolloff = Math.max(0, config.rolloffFactor);
+  const minGain = clamp(config.minGain ?? 0, 0, 1);
 
   let attenuation = 1;
-  if (config.distanceModel === 'linear') {
+  if (rolloff === 0) {
+    attenuation = 1;
+  } else if (config.distanceModel === 'linear') {
     const d = clamp(distance, refDistance, maxDistance);
-    attenuation = clamp(
+    const raw = clamp(
       1 - rolloff * ((d - refDistance) / (maxDistance - refDistance)),
       0,
       1
     );
+    attenuation = minGain + (1 - minGain) * raw;
   } else if (config.distanceModel === 'inverse') {
-    if (Number.isFinite(config.maxDistance) && distance >= maxDistance) {
+    if (minGain > 0) {
+      const d = Number.isFinite(config.maxDistance)
+        ? clamp(distance, refDistance, maxDistance)
+        : Math.max(distance, refDistance);
+      const raw = clamp(
+        refDistance / (refDistance + rolloff * (d - refDistance)),
+        0,
+        1
+      );
+      attenuation = Math.max(minGain, raw);
+    } else if (Number.isFinite(config.maxDistance) && distance >= maxDistance) {
       attenuation = 0;
     } else {
       const d = Math.max(distance, refDistance);
@@ -304,7 +320,13 @@ export function computeSpatialMix(
     }
   } else {
     // exponential
-    if (Number.isFinite(config.maxDistance) && distance >= maxDistance) {
+    if (minGain > 0) {
+      const d = Number.isFinite(config.maxDistance)
+        ? clamp(distance, refDistance, maxDistance)
+        : Math.max(distance, refDistance);
+      const raw = clamp(Math.pow(d / refDistance, -rolloff), 0, 1);
+      attenuation = Math.max(minGain, raw);
+    } else if (Number.isFinite(config.maxDistance) && distance >= maxDistance) {
       attenuation = 0;
     } else {
       const d = Math.max(distance, refDistance);
@@ -444,6 +466,7 @@ export class VoiceChat {
     refDistance: 1,
     maxDistance: 20,
     rolloffFactor: 1,
+    minGain: 0,
   };
   #listener: SpatialListenerState = {
     x: 0,
@@ -2542,11 +2565,34 @@ export class VoiceChat {
   #updatePeerAudioMix(rec: RemotePeerVoiceRecord): void {
     if (!rec.pipeline) return;
     const { effectiveGain, effectivePan } = this.#computeEffectiveMix(rec);
+    const ctx = this.#audioContext as
+      | (AudioContextLike & { currentTime?: number })
+      | null;
+    const now =
+      ctx && typeof ctx.currentTime === 'number' && Number.isFinite(ctx.currentTime)
+        ? ctx.currentTime
+        : null;
     if (rec.pipeline.gainNode) {
-      rec.pipeline.gainNode.gain.value = effectiveGain;
+      const gainParam = rec.pipeline.gainNode.gain as {
+        value: number;
+        setTargetAtTime?: (target: number, startTime: number, timeConstant: number) => void;
+      };
+      if (now !== null && typeof gainParam.setTargetAtTime === 'function') {
+        gainParam.setTargetAtTime(effectiveGain, now, 0.015);
+      } else {
+        gainParam.value = effectiveGain;
+      }
     }
     if (rec.pipeline.pannerNode) {
-      rec.pipeline.pannerNode.pan.value = effectivePan;
+      const panParam = rec.pipeline.pannerNode.pan as {
+        value: number;
+        setTargetAtTime?: (target: number, startTime: number, timeConstant: number) => void;
+      };
+      if (now !== null && typeof panParam.setTargetAtTime === 'function') {
+        panParam.setTargetAtTime(effectivePan, now, 0.015);
+      } else {
+        panParam.value = effectivePan;
+      }
     }
   }
 
