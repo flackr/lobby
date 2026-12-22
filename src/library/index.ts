@@ -480,6 +480,7 @@ export class LobbyRoom {
   #pendingMediaBytes: number = 0;
   #pendingRelayMessages: number = 0;
   #pendingRelayBytes: number = 0;
+  #pendingRelayMediaBytes: number = 0;
   #detached: boolean = false;
   #reconnecting: boolean = false;
   #connectionStatus: RoomConnectionStatus = 'connected';
@@ -848,6 +849,7 @@ export class LobbyRoom {
           mediaBytes?: number;
           relayMessages?: number;
           relayBytes?: number;
+          relayMediaBytes?: number;
         };
         const msgs =
           typeof report.messages === 'number' &&
@@ -879,11 +881,18 @@ export class LobbyRoom {
           report.relayBytes > 0
             ? Math.floor(report.relayBytes)
             : 0;
+        const relayMediaBytes =
+          typeof report.relayMediaBytes === 'number' &&
+          Number.isFinite(report.relayMediaBytes) &&
+          report.relayMediaBytes > 0
+            ? Math.floor(report.relayMediaBytes)
+            : 0;
         this.#pendingP2pMessages += msgs;
         this.#pendingP2pBytes += bytes;
         this.#pendingMediaBytes += mediaBytes;
         this.#pendingRelayMessages += relayMessages;
         this.#pendingRelayBytes += relayBytes;
+        this.#pendingRelayMediaBytes += relayMediaBytes;
       }
     });
 
@@ -3244,21 +3253,22 @@ export class LobbyRoom {
     const p2pBytes = this.#pendingP2pBytes + localDelta.bytes;
     const mediaBytes = this.#pendingMediaBytes + localMedia.directBytes;
     const relayMessages = this.#pendingRelayMessages + localDelta.relayMessages;
-    const relayBytes =
-      this.#pendingRelayBytes +
-      localDelta.relayBytes +
-      localMedia.turnRelayBytes;
+    const relayBytes = this.#pendingRelayBytes + localDelta.relayBytes;
+    const relayMediaBytes =
+      this.#pendingRelayMediaBytes + localMedia.turnRelayBytes;
     this.#pendingP2pMessages = 0;
     this.#pendingP2pBytes = 0;
     this.#pendingMediaBytes = 0;
     this.#pendingRelayMessages = 0;
     this.#pendingRelayBytes = 0;
+    this.#pendingRelayMediaBytes = 0;
     if (
       p2pMessages <= 0 &&
       p2pBytes <= 0 &&
       mediaBytes <= 0 &&
       relayMessages <= 0 &&
-      relayBytes <= 0
+      relayBytes <= 0 &&
+      relayMediaBytes <= 0
     ) {
       return undefined;
     }
@@ -3278,6 +3288,7 @@ export class LobbyRoom {
       ...(mediaBytes > 0 ? { mediaBytes } : {}),
       ...(relayMessages > 0 ? { relayMessages } : {}),
       ...(relayBytes > 0 ? { relayBytes } : {}),
+      ...(relayMediaBytes > 0 ? { relayMediaBytes } : {}),
       activePeers: this.#mesh.getAllPeerEntries().length + 1,
       ...(rankedPeers.length > 0 ? { rankedPeers } : {}),
     };
@@ -3334,13 +3345,15 @@ export class LobbyRoom {
 
     const localDelta = this.#mesh.consumeP2pTrafficDelta();
     const localRelayMessages = localDelta.relayMessages;
-    const localRelayBytes = localDelta.relayBytes + localMedia.turnRelayBytes;
+    const localRelayBytes = localDelta.relayBytes;
+    const localRelayMediaBytes = localMedia.turnRelayBytes;
     if (
       (localDelta.messages > 0 ||
         localDelta.bytes > 0 ||
         localMedia.directBytes > 0 ||
         localRelayMessages > 0 ||
-        localRelayBytes > 0) &&
+        localRelayBytes > 0 ||
+        localRelayMediaBytes > 0) &&
       this.#broadcasterClientId
     ) {
       this.#mesh.sendTo(this.#broadcasterClientId, 'transient', {
@@ -3352,6 +3365,9 @@ export class LobbyRoom {
           : {}),
         ...(localRelayMessages > 0 ? { relayMessages: localRelayMessages } : {}),
         ...(localRelayBytes > 0 ? { relayBytes: localRelayBytes } : {}),
+        ...(localRelayMediaBytes > 0
+          ? { relayMediaBytes: localRelayMediaBytes }
+          : {}),
       });
     }
   }

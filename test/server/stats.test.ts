@@ -658,7 +658,8 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     expect(htmlResp.status).toBe(200);
     const html = await htmlResp.text();
     expect(html).toContain('Lobby Admin Server Stats');
-    expect(html).toContain('Server Relayed Traffic');
+    expect(html).toContain('Server Relayed Data');
+    expect(html).toContain('Server Relayed Media');
     expect(html).toContain('Stored Data');
     expect(html).toContain('col-picker-btn');
     expect(html).toContain('toggleSort');
@@ -722,6 +723,7 @@ describe('Live /stats streaming & broadcaster P2P telemetry aggregation', () => 
     ).json()) as Record<string, unknown>;
     expect(publicApi.byBaseUrl).toBeUndefined();
     expect(publicApi.relayBytesTotal).toBeUndefined();
+    expect(publicApi.relayMediaBytesTotal).toBeUndefined();
 
     // Live admin WS stream also received updated relay & per-origin stats.
     const latestAdminWs = streamUpdates[streamUpdates.length - 1];

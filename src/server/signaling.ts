@@ -151,6 +151,8 @@ interface BaseUrlTrafficState {
   relayMessagesTotal: number;
   relayBytesTotal: number;
   relayTrafficWindow: TrafficSample[];
+  relayMediaBytesTotal: number;
+  relayMediaTrafficWindow: TrafficSample[];
   p2pMessagesTotal: number;
   p2pBytesTotal: number;
   p2pTrafficWindow: TrafficSample[];
@@ -259,6 +261,8 @@ export class SignalingHandler {
   #relayMessagesTotal: number = 0;
   #relayBytesTotal: number = 0;
   #relayTrafficWindow: TrafficSample[] = [];
+  #relayMediaBytesTotal: number = 0;
+  #relayMediaTrafficWindow: TrafficSample[] = [];
   #p2pMessagesTotal: number = 0;
   #p2pBytesTotal: number = 0;
   #p2pTrafficWindow: TrafficSample[] = [];
@@ -664,6 +668,10 @@ export class SignalingHandler {
         relayBytesPerSec: traffic
           ? sumWindowBytes(traffic.relayTrafficWindow) / windowSec
           : 0,
+        relayMediaBytesTotal: traffic?.relayMediaBytesTotal ?? 0,
+        relayMediaBytesPerSec: traffic
+          ? sumWindowBytes(traffic.relayMediaTrafficWindow) / windowSec
+          : 0,
         p2pMessagesTotal: traffic?.p2pMessagesTotal ?? 0,
         p2pBytesTotal: traffic?.p2pBytesTotal ?? 0,
         p2pBytesPerSec: traffic
@@ -889,6 +897,8 @@ export class SignalingHandler {
         relayMessagesTotal: 0,
         relayBytesTotal: 0,
         relayTrafficWindow: [],
+        relayMediaBytesTotal: 0,
+        relayMediaTrafficWindow: [],
         p2pMessagesTotal: 0,
         p2pBytesTotal: 0,
         p2pTrafficWindow: [],
@@ -912,6 +922,8 @@ export class SignalingHandler {
         relayMessagesTotal: 0,
         relayBytesTotal: 0,
         relayTrafficWindow: [],
+        relayMediaBytesTotal: 0,
+        relayMediaTrafficWindow: [],
         p2pMessagesTotal: 0,
         p2pBytesTotal: 0,
         p2pTrafficWindow: [],
@@ -927,6 +939,7 @@ export class SignalingHandler {
     const now = this.#clock.performance.now();
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#relayTrafficWindow, now);
+    this.#pruneWindow(this.#relayMediaTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
     this.#pruneWindow(this.#mediaTrafficWindow, now);
 
@@ -943,6 +956,10 @@ export class SignalingHandler {
     for (const s of this.#relayTrafficWindow) {
       relayWindowMsgs += s.messages;
       relayWindowBytes += s.bytes;
+    }
+    let relayMediaWindowBytes = 0;
+    for (const s of this.#relayMediaTrafficWindow) {
+      relayMediaWindowBytes += s.bytes;
     }
 
     let p2pWindowMsgs = 0;
@@ -971,6 +988,9 @@ export class SignalingHandler {
     const serverBytesPerSec = Number((serverWindowBytes / windowSec).toFixed(2));
     const relayMessagesPerSec = Number((relayWindowMsgs / windowSec).toFixed(2));
     const relayBytesPerSec = Number((relayWindowBytes / windowSec).toFixed(2));
+    const relayMediaBytesPerSec = Number(
+      (relayMediaWindowBytes / windowSec).toFixed(2)
+    );
     const p2pMessagesPerSec = Number((p2pWindowMsgs / windowSec).toFixed(2));
     const p2pBytesPerSec = Number((p2pWindowBytes / windowSec).toFixed(2));
     const mediaBytesPerSec = Number((mediaWindowBytes / windowSec).toFixed(2));
@@ -983,6 +1003,7 @@ export class SignalingHandler {
       serverBytesPerSec,
       relayMessagesPerSec,
       relayBytesPerSec,
+      relayMediaBytesPerSec,
       p2pMessagesPerSec,
       p2pBytesPerSec,
       mediaBytesPerSec,
@@ -1039,6 +1060,10 @@ export class SignalingHandler {
     for (const s of this.#relayTrafficWindow) {
       relayWindowMsgs += s.messages;
       relayWindowBytes += s.bytes;
+    }
+    let relayMediaWindowBytes = 0;
+    for (const s of this.#relayMediaTrafficWindow) {
+      relayMediaWindowBytes += s.bytes;
     }
 
     const activeByBaseUrl = new Map<
@@ -1109,6 +1134,7 @@ export class SignalingHandler {
       if (traffic) {
         this.#pruneWindow(traffic.serverTrafficWindow, now);
         this.#pruneWindow(traffic.relayTrafficWindow, now);
+        this.#pruneWindow(traffic.relayMediaTrafficWindow, now);
         this.#pruneWindow(traffic.p2pTrafficWindow, now);
         this.#pruneWindow(traffic.mediaTrafficWindow, now);
       }
@@ -1125,6 +1151,7 @@ export class SignalingHandler {
       };
       const srv = sum(traffic?.serverTrafficWindow);
       const rel = sum(traffic?.relayTrafficWindow);
+      const relMed = sum(traffic?.relayMediaTrafficWindow);
       const p2p = sum(traffic?.p2pTrafficWindow);
       const med = sum(traffic?.mediaTrafficWindow);
       const active = activeByBaseUrl.get(baseUrl) ?? {
@@ -1166,6 +1193,8 @@ export class SignalingHandler {
         relayBytesTotal: traffic?.relayBytesTotal ?? 0,
         relayMessagesPerSec: Number((rel.messages / windowSec).toFixed(2)),
         relayBytesPerSec: Number((rel.bytes / windowSec).toFixed(2)),
+        relayMediaBytesTotal: traffic?.relayMediaBytesTotal ?? 0,
+        relayMediaBytesPerSec: Number((relMed.bytes / windowSec).toFixed(2)),
         p2pMessagesTotal: traffic?.p2pMessagesTotal ?? 0,
         p2pBytesTotal: traffic?.p2pBytesTotal ?? 0,
         p2pMessagesPerSec: Number((p2p.messages / windowSec).toFixed(2)),
@@ -1203,6 +1232,10 @@ export class SignalingHandler {
       relayBytesTotal: this.#relayBytesTotal,
       relayMessagesPerSec: Number((relayWindowMsgs / windowSec).toFixed(2)),
       relayBytesPerSec: Number((relayWindowBytes / windowSec).toFixed(2)),
+      relayMediaBytesTotal: this.#relayMediaBytesTotal,
+      relayMediaBytesPerSec: Number(
+        (relayMediaWindowBytes / windowSec).toFixed(2)
+      ),
       storedRoomsTotal,
       storedEventsTotal,
       storedBytesTotal,
@@ -1240,6 +1273,10 @@ export class SignalingHandler {
       relayWindowMsgs += s.messages;
       relayWindowBytes += s.bytes;
     }
+    let relayMediaWindowBytes = 0;
+    for (const s of this.#relayMediaTrafficWindow) {
+      relayMediaWindowBytes += s.bytes;
+    }
     let p2pWindowMsgs = 0;
     let p2pWindowBytes = 0;
     for (const s of this.#p2pTrafficWindow) {
@@ -1258,6 +1295,9 @@ export class SignalingHandler {
       serverBytesPerSec: Number((serverWindowBytes / windowSec).toFixed(2)),
       relayMessagesPerSec: Number((relayWindowMsgs / windowSec).toFixed(2)),
       relayBytesPerSec: Number((relayWindowBytes / windowSec).toFixed(2)),
+      relayMediaBytesPerSec: Number(
+        (relayMediaWindowBytes / windowSec).toFixed(2)
+      ),
       p2pMessagesPerSec: Number((p2pWindowMsgs / windowSec).toFixed(2)),
       p2pBytesPerSec: Number((p2pWindowBytes / windowSec).toFixed(2)),
       mediaBytesPerSec: Number((mediaWindowBytes / windowSec).toFixed(2)),
@@ -1282,6 +1322,7 @@ export class SignalingHandler {
     this.#serverTrafficWindow.push({ timeMs: now, messages: 1, bytes });
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#relayTrafficWindow, now);
+    this.#pruneWindow(this.#relayMediaTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
     this.#pruneWindow(this.#mediaTrafficWindow, now);
     if (baseUrl) {
@@ -1316,6 +1357,7 @@ export class SignalingHandler {
     this.#relayTrafficWindow.push({ timeMs: now, messages, bytes });
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#relayTrafficWindow, now);
+    this.#pruneWindow(this.#relayMediaTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
     this.#pruneWindow(this.#mediaTrafficWindow, now);
     if (baseUrl) {
@@ -1331,6 +1373,41 @@ export class SignalingHandler {
       roomEntry.relayBytesTotal += bytes;
       roomEntry.relayTrafficWindow.push({ timeMs: now, messages, bytes });
       this.#pruneWindow(roomEntry.relayTrafficWindow, now);
+    }
+    this.#recordCurrentRatesBucket(now);
+  }
+
+  #recordRelayMediaTraffic(
+    bytes: number,
+    baseUrl?: string | null,
+    roomId?: number
+  ): void {
+    if (bytes <= 0) {
+      return;
+    }
+    const now = this.#clock.performance.now();
+    this.#relayMediaBytesTotal += bytes;
+    this.#relayMediaTrafficWindow.push({ timeMs: now, messages: 0, bytes });
+    this.#pruneWindow(this.#serverTrafficWindow, now);
+    this.#pruneWindow(this.#relayTrafficWindow, now);
+    this.#pruneWindow(this.#relayMediaTrafficWindow, now);
+    this.#pruneWindow(this.#p2pTrafficWindow, now);
+    this.#pruneWindow(this.#mediaTrafficWindow, now);
+    if (baseUrl) {
+      const entry = this.#getOrCreateBaseUrlStats(baseUrl);
+      entry.relayMediaBytesTotal += bytes;
+      entry.relayMediaTrafficWindow.push({ timeMs: now, messages: 0, bytes });
+      this.#pruneWindow(entry.relayMediaTrafficWindow, now);
+    }
+    if (roomId !== undefined) {
+      const roomEntry = this.#getOrCreateRoomTrafficStats(roomId, baseUrl);
+      roomEntry.relayMediaBytesTotal += bytes;
+      roomEntry.relayMediaTrafficWindow.push({
+        timeMs: now,
+        messages: 0,
+        bytes,
+      });
+      this.#pruneWindow(roomEntry.relayMediaTrafficWindow, now);
     }
     this.#recordCurrentRatesBucket(now);
   }
@@ -1393,6 +1470,7 @@ export class SignalingHandler {
     }
     this.#pruneWindow(this.#serverTrafficWindow, now);
     this.#pruneWindow(this.#relayTrafficWindow, now);
+    this.#pruneWindow(this.#relayMediaTrafficWindow, now);
     this.#pruneWindow(this.#p2pTrafficWindow, now);
     this.#pruneWindow(this.#mediaTrafficWindow, now);
     this.#recordCurrentRatesBucket(now);
@@ -2049,6 +2127,12 @@ export class SignalingHandler {
       payload.relayBytes >= 0
         ? Math.min(Math.floor(payload.relayBytes), 10_000_000_000)
         : 0;
+    const relayMediaBytes =
+      typeof payload.relayMediaBytes === 'number' &&
+      Number.isFinite(payload.relayMediaBytes) &&
+      payload.relayMediaBytes >= 0
+        ? Math.min(Math.floor(payload.relayMediaBytes), 10_000_000_000)
+        : 0;
     if (
       typeof payload.activePeers === 'number' &&
       Number.isFinite(payload.activePeers) &&
@@ -2077,6 +2161,13 @@ export class SignalingHandler {
         roomState.baseUrl,
         roomState.roomId,
         relayMessages
+      );
+    }
+    if (relayMediaBytes > 0) {
+      this.#recordRelayMediaTraffic(
+        relayMediaBytes,
+        roomState.baseUrl,
+        roomState.roomId
       );
     }
     this.#broadcastStatsUpdate();

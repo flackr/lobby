@@ -349,7 +349,7 @@ describe('TURN server credentials, per-origin policies, JS API override, and rel
     await testClock.advanceUntilIdle();
 
     const stats = await server.signaling.getServerStats();
-    expect(stats.relayBytesTotal).toBeGreaterThanOrEqual(50_000);
+    expect(stats.relayMediaBytesTotal).toBeGreaterThanOrEqual(50_000);
     expect(stats.mediaBytesTotal).toBe(0);
 
     await aliceRoom.leave();
@@ -505,9 +505,10 @@ describe('TURN server credentials, per-origin policies, JS API override, and rel
       audio: true,
       video: false,
     });
-    // TURN data + TURN voice media bytes MUST be reflected as relayed traffic!
-    expect(stats.relayBytesTotal).toBeGreaterThanOrEqual(25_000);
+    // TURN data counts as relayed data, and TURN voice media counts as relayed media!
+    expect(stats.relayBytesTotal).toBeGreaterThan(0);
     expect(stats.relayMessagesTotal).toBeGreaterThanOrEqual(1);
+    expect(stats.relayMediaBytesTotal).toBeGreaterThanOrEqual(25_000);
     expect(stats.mediaBytesTotal).toBe(0);
     const originRow = stats.byBaseUrl.find((r) => r.baseUrl === gameBaseUrl);
     expect(originRow).toBeDefined();
@@ -517,7 +518,8 @@ describe('TURN server credentials, per-origin policies, JS API override, and rel
       video: false,
     });
     expect(originRow!.isDefaultTurnPolicy).toBe(true);
-    expect(originRow!.relayBytesTotal).toBeGreaterThanOrEqual(25_000);
+    expect(originRow!.relayBytesTotal).toBeGreaterThan(0);
+    expect(originRow!.relayMediaBytesTotal).toBeGreaterThanOrEqual(25_000);
 
     // Admin enables turn_video for this origin via /api/admin/policy -> pushes updated
     // TURN credentials live to active peers!

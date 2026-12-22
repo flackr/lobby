@@ -189,9 +189,11 @@ export interface StatsReportPayload {
   p2pMessages: number;
   p2pBytes: number;
   mediaBytes?: number;
-  /** Optional server-TURN-relayed data/media traffic reported by peers. */
+  /** Optional server-TURN-relayed data traffic reported by peers. */
   relayMessages?: number;
   relayBytes?: number;
+  /** Optional server-TURN-relayed audio/video media traffic reported by peers. */
+  relayMediaBytes?: number;
   activePeers?: number;
   /** Optional connectivity-ranked backup peer IDs (best first) for instant failover. */
   rankedPeers?: string[];
@@ -210,6 +212,7 @@ export interface LiveStatsPoint {
 export interface ServerStatsPoint extends LiveStatsPoint {
   relayMessagesPerSec: number;
   relayBytesPerSec: number;
+  relayMediaBytesPerSec: number;
 }
 
 export interface LiveStatsSnapshot {
@@ -248,6 +251,8 @@ export interface BaseUrlStatsEntry {
   relayBytesTotal: number;
   relayMessagesPerSec: number;
   relayBytesPerSec: number;
+  relayMediaBytesTotal: number;
+  relayMediaBytesPerSec: number;
   p2pMessagesTotal: number;
   p2pBytesTotal: number;
   p2pMessagesPerSec: number;
@@ -267,6 +272,8 @@ export interface ServerStatsSnapshot extends Omit<LiveStatsSnapshot, 'history'> 
   relayBytesTotal: number;
   relayMessagesPerSec: number;
   relayBytesPerSec: number;
+  relayMediaBytesTotal: number;
+  relayMediaBytesPerSec: number;
   storedRoomsTotal: number;
   storedEventsTotal: number;
   storedBytesTotal: number;
@@ -307,6 +314,8 @@ export interface AdminRoomStatsEntry {
   relayMessagesTotal: number;
   relayBytesTotal: number;
   relayBytesPerSec: number;
+  relayMediaBytesTotal: number;
+  relayMediaBytesPerSec: number;
   p2pMessagesTotal: number;
   p2pBytesTotal: number;
   p2pBytesPerSec: number;

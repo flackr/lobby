@@ -568,9 +568,14 @@ export function renderServerStatsPage(): string {
           <div class="sub" id="server-bw-total">0 B total</div>
         </div>
         <div class="card">
-          <div class="label">Server Relayed Traffic (WS + TURN)</div>
+          <div class="label">Server Relayed Data (WS + TURN)</div>
           <div class="value" id="relay-bw-rate">0 B/s</div>
           <div class="sub" id="relay-bw-total">0 B total · 0 msgs</div>
+        </div>
+        <div class="card">
+          <div class="label">Server Relayed Media (TURN)</div>
+          <div class="value" id="relay-media-bw-rate">0 B/s</div>
+          <div class="sub" id="relay-media-bw-total">0 B total (audio/video TURN)</div>
         </div>
         <div class="card">
           <div class="label">P2P Data Bandwidth</div>
@@ -604,7 +609,8 @@ export function renderServerStatsPage(): string {
           <svg id="bw-chart" class="spark"></svg>
           <div class="legend">
             <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
-            <span><i class="swatch" style="background: var(--amber)"></i>Server Relay</span>
+            <span><i class="swatch" style="background: var(--amber)"></i>Relayed Data</span>
+            <span><i class="swatch" style="background: var(--red)"></i>Relayed Media</span>
             <span><i class="swatch" style="background: var(--green-bright)"></i>P2P Data</span>
             <span><i class="swatch" style="background: var(--purple)"></i>P2P Media</span>
           </div>
@@ -677,7 +683,7 @@ export function renderServerStatsPage(): string {
 
     <script>
       const MAX_POINTS = 60;
-      const STORAGE_KEY_COLS = 'lobby-serverstats:columns:v1';
+      const STORAGE_KEY_COLS = 'lobby-serverstats:columns:v2';
       const STORAGE_KEY_SORT = 'lobby-serverstats:sort:v1';
       let liveHistory = [];
       let liveBucketMs = 30000;
@@ -833,7 +839,7 @@ export function renderServerStatsPage(): string {
         },
         {
           id: 'relayBytesTotal',
-          label: 'Server Relay',
+          label: 'Relayed Data',
           align: 'right',
           type: 'number',
           defaultVisible: true,
@@ -843,12 +849,34 @@ export function renderServerStatsPage(): string {
         },
         {
           id: 'relayBytesPerSec',
-          label: 'Relay Rate',
+          label: 'Relayed Data Rate',
           align: 'right',
           type: 'number',
           defaultVisible: false,
           value: (r) => r.relayBytesPerSec || 0,
           render: (r) => formatBytes(r.relayBytesPerSec) + '/s',
+        },
+        {
+          id: 'relayMediaBytesTotal',
+          label: 'Relayed Media',
+          align: 'right',
+          type: 'number',
+          defaultVisible: true,
+          value: (r) => r.relayMediaBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.relayMediaBytesPerSec) +
+            '/s (' +
+            formatBytes(r.relayMediaBytesTotal) +
+            ')',
+        },
+        {
+          id: 'relayMediaBytesPerSec',
+          label: 'Relayed Media Rate',
+          align: 'right',
+          type: 'number',
+          defaultVisible: false,
+          value: (r) => r.relayMediaBytesPerSec || 0,
+          render: (r) => formatBytes(r.relayMediaBytesPerSec) + '/s',
         },
         {
           id: 'serverBytesTotal',
@@ -1127,6 +1155,7 @@ export function renderServerStatsPage(): string {
           [
             { values: liveHistory.map((h) => h.serverBytesPerSec), color: 'var(--blue)' },
             { values: liveHistory.map((h) => h.relayBytesPerSec || 0), color: 'var(--amber)' },
+            { values: liveHistory.map((h) => h.relayMediaBytesPerSec || 0), color: 'var(--red)' },
             { values: liveHistory.map((h) => h.p2pBytesPerSec), color: 'var(--green-bright)' },
             { values: liveHistory.map((h) => h.mediaBytesPerSec || 0), color: 'var(--purple)' },
           ],
@@ -1368,12 +1397,24 @@ export function renderServerStatsPage(): string {
         },
         {
           id: 'relayBytesTotal',
-          label: 'Relay',
+          label: 'Relayed Data',
           align: 'right',
           type: 'number',
           value: (r) => r.relayBytesTotal || 0,
           render: (r) =>
             formatBytes(r.relayBytesPerSec) + '/s (' + formatBytes(r.relayBytesTotal) + ')',
+        },
+        {
+          id: 'relayMediaBytesTotal',
+          label: 'Relayed Media',
+          align: 'right',
+          type: 'number',
+          value: (r) => r.relayMediaBytesTotal || 0,
+          render: (r) =>
+            formatBytes(r.relayMediaBytesPerSec) +
+            '/s (' +
+            formatBytes(r.relayMediaBytesTotal) +
+            ')',
         },
         {
           id: 'p2pBytesTotal',
@@ -2053,6 +2094,11 @@ export function renderServerStatsPage(): string {
           (s.relayMessagesPerSec || 0).toFixed(1) +
           ' /s)';
 
+        document.getElementById('relay-media-bw-rate').textContent =
+          formatBytes(s.relayMediaBytesPerSec || 0) + '/s';
+        document.getElementById('relay-media-bw-total').textContent =
+          formatBytes(s.relayMediaBytesTotal || 0) + ' total (audio/video TURN)';
+
         document.getElementById('p2p-bw-rate').textContent =
           formatBytes(s.p2pBytesPerSec) + '/s';
         document.getElementById('p2p-bw-total').textContent =
@@ -2091,6 +2137,7 @@ export function renderServerStatsPage(): string {
             serverBytesPerSec: s.serverBytesPerSec,
             relayMessagesPerSec: s.relayMessagesPerSec || 0,
             relayBytesPerSec: s.relayBytesPerSec || 0,
+            relayMediaBytesPerSec: s.relayMediaBytesPerSec || 0,
             p2pMessagesPerSec: s.p2pMessagesPerSec,
             p2pBytesPerSec: s.p2pBytesPerSec,
             mediaBytesPerSec: s.mediaBytesPerSec || 0,
