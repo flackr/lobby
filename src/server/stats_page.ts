@@ -4,9 +4,11 @@ export function renderStatsPage(): string {
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
     <title>Lobby Live Stats</title>
     <style>
       :root {
+        color-scheme: dark;
         --bg: #0d1117;
         --card: #161b22;
         --border: #30363d;
@@ -19,9 +21,11 @@ export function renderStatsPage(): string {
         --purple: #bc8cff;
         --amber: #d29922;
         --red: #f85149;
+        scrollbar-color: var(--border) var(--bg);
       }
       @media (prefers-color-scheme: light) {
         :root {
+          color-scheme: light;
           --bg: #ffffff;
           --card: #f6f8fa;
           --border: #d0d7de;
@@ -151,7 +155,7 @@ export function renderStatsPage(): string {
       }
       svg.spark {
         width: 100%;
-        height: 120px;
+        height: 140px;
         display: block;
         margin-top: 0.75rem;
         background: var(--bg);
@@ -285,19 +289,17 @@ export function renderStatsPage(): string {
 
         <section class="charts">
           <div class="card">
-            <div class="label">Messages / Second (last 30m, 30s buckets)</div>
-            <svg id="msg-chart" class="spark"></svg>
-            <div class="legend">
-              <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
-              <span><i class="swatch" style="background: var(--green-bright)"></i>Peer-to-Peer Data</span>
-            </div>
-          </div>
-          <div class="card">
-            <div class="label">Bandwidth / Second (last 30m, 30s buckets)</div>
-            <svg id="bw-chart" class="spark"></svg>
+            <div class="label">Data Bandwidth / Second (last 30m, 30s buckets)</div>
+            <svg id="data-bw-chart" class="spark"></svg>
             <div class="legend">
               <span><i class="swatch" style="background: var(--blue)"></i>Server</span>
               <span><i class="swatch" style="background: var(--green-bright)"></i>P2P Data</span>
+            </div>
+          </div>
+          <div class="card">
+            <div class="label">Media Bandwidth / Second (last 30m, 30s buckets)</div>
+            <svg id="media-bw-chart" class="spark"></svg>
+            <div class="legend">
               <span><i class="swatch" style="background: var(--purple)"></i>P2P Media</span>
             </div>
           </div>
@@ -387,27 +389,81 @@ export function renderStatsPage(): string {
         return 'Uptime: ' + parts.join(' ');
       }
 
-      function renderSparkline(svgId, seriesList, maxSlots) {
+      function niceByteRateMax(rawMax) {
+        if (!Number.isFinite(rawMax) || rawMax <= 0) return 1024;
+        let unit = 1;
+        while (rawMax / unit >= 1024 && unit < 1024 ** 4) {
+          unit *= 1024;
+        }
+        const scaled = rawMax / unit;
+        const steps = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1024];
+        for (const step of steps) {
+          if (scaled <= step) return step * unit;
+        }
+        return Math.ceil(scaled) * unit;
+      }
+
+      function niceCountMax(rawMax) {
+        if (!Number.isFinite(rawMax) || rawMax <= 0) return 2;
+        const mag = Math.pow(10, Math.floor(Math.log10(rawMax)));
+        const norm = rawMax / mag;
+        const step = norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 5 ? 5 : 10;
+        return Math.max(2, step * mag);
+      }
+
+      function renderSparkline(svgId, seriesList, maxSlots, options) {
         const svg = document.getElementById(svgId);
         if (!svg) return;
         const rect = svg.getBoundingClientRect();
-        const width = Math.max(200, Math.round(rect.width || svg.clientWidth || 600));
-        const height = Math.max(80, Math.round(rect.height || svg.clientHeight || 120));
+        const width = Math.max(240, Math.round(rect.width || svg.clientWidth || 600));
+        const height = Math.max(104, Math.round(rect.height || svg.clientHeight || 136));
         svg.setAttribute('viewBox', '0 0 ' + width + ' ' + height);
 
-        const padX = 8;
+        const opts = options || {};
+        const isBytes = opts.kind === 'bytes';
+        const padLeft = isBytes ? 64 : 38;
+        const padRight = 10;
         const padY = 10;
-        const plotW = Math.max(1, width - padX * 2);
+        const plotW = Math.max(1, width - padLeft - padRight);
         const plotH = Math.max(1, height - padY * 2);
         const allValues = seriesList.flatMap((s) => s.values);
-        const maxVal = Math.max(1, ...allValues);
+        const rawMax = Math.max(0, ...allValues);
+        const maxVal = isBytes ? niceByteRateMax(rawMax) : niceCountMax(rawMax);
+        const fmt = isBytes
+          ? (v) => formatBytes(v) + '/s'
+          : (v) => String(Math.round(v));
         const count =
           maxSlots || Math.max(...seriesList.map((s) => s.values.length), 2);
         const pointX = (arr, i) =>
           arr.length <= 1
-            ? width / 2
-            : padX + (i / Math.max(1, count - 1)) * plotW;
-        const pointY = (v) => padY + plotH - (v / maxVal) * plotH;
+            ? padLeft + plotW / 2
+            : padLeft + (i / Math.max(1, count - 1)) * plotW;
+        const pointY = (v) => padY + plotH - (Math.max(0, v) / maxVal) * plotH;
+
+        const ticks = [maxVal, maxVal / 2, 0];
+        const gridAndAxis = ticks
+          .map((tickVal) => {
+            const y = pointY(tickVal).toFixed(1);
+            return (
+              '<line x1="' +
+              padLeft +
+              '" y1="' +
+              y +
+              '" x2="' +
+              (width - padRight) +
+              '" y2="' +
+              y +
+              '" stroke="var(--border)" stroke-opacity="0.6" stroke-dasharray="2 3" />' +
+              '<text x="' +
+              (padLeft - 6) +
+              '" y="' +
+              y +
+              '" fill="var(--muted)" font-size="10" text-anchor="end" dominant-baseline="middle">' +
+              fmt(tickVal) +
+              '</text>'
+            );
+          })
+          .join('');
 
         const toPoints = (arr) =>
           arr
@@ -439,7 +495,7 @@ export function renderStatsPage(): string {
           )
           .join('');
         const dots = seriesList.map((s) => toDots(s.values, s.color)).join('');
-        svg.innerHTML = lines + dots;
+        svg.innerHTML = gridAndAxis + lines + dots;
       }
 
       function renderDualSparkline(svgId, seriesA, seriesB, maxSlots) {
@@ -449,19 +505,14 @@ export function renderStatsPage(): string {
             { values: seriesA, color: 'var(--blue)' },
             { values: seriesB, color: 'var(--green-bright)' },
           ],
-          maxSlots
+          maxSlots,
+          { kind: 'count' }
         );
       }
 
       function renderLiveCharts() {
-        renderDualSparkline(
-          'msg-chart',
-          liveHistory.map((h) => h.serverMessagesPerSec),
-          liveHistory.map((h) => h.p2pMessagesPerSec),
-          Math.max(2, liveHistory.length)
-        );
         renderSparkline(
-          'bw-chart',
+          'data-bw-chart',
           [
             {
               values: liveHistory.map((h) => h.serverBytesPerSec),
@@ -471,12 +522,20 @@ export function renderStatsPage(): string {
               values: liveHistory.map((h) => h.p2pBytesPerSec),
               color: 'var(--green-bright)',
             },
+          ],
+          Math.max(2, liveHistory.length),
+          { kind: 'bytes' }
+        );
+        renderSparkline(
+          'media-bw-chart',
+          [
             {
               values: liveHistory.map((h) => h.mediaBytesPerSec || 0),
               color: 'var(--purple)',
             },
           ],
-          Math.max(2, liveHistory.length)
+          Math.max(2, liveHistory.length),
+          { kind: 'bytes' }
         );
       }
 

@@ -8,9 +8,11 @@ export function renderAdminUsersPage(): string {
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
     <title>Lobby Admin — Users</title>
     <style>
       :root {
+        color-scheme: dark;
         --bg: #0d1117;
         --panel: #161b22;
         --panel-alt: #0f141c;
@@ -23,6 +25,7 @@ export function renderAdminUsersPage(): string {
         --amber: #d29922;
         --red: #f85149;
         --teal: #39c5cf;
+        scrollbar-color: var(--border) var(--bg);
       }
       * { box-sizing: border-box; }
       body {
