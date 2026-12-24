@@ -239,6 +239,7 @@ export class Server {
       keyEncryptionSecret: this.#config.keyEncryptionSecret,
       crypto: this.#config.crypto,
       bcryptSaltRounds: this.#config.bcryptSaltRounds,
+      inactiveSessionDays: this.#config.cleanupDelays.inactiveSessionDays,
     });
     this.#friendsHandler = new FriendsHandler(this.#config.db);
     this.#roomsHandler = new RoomsHandler({

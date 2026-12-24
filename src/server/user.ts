@@ -106,6 +106,7 @@ export type AuthenticationHandlerConfig = {
   keyEncryptionSecret: string;
   crypto: Crypto;
   bcryptSaltRounds?: number;
+  inactiveSessionDays?: number;
 };
 
 interface UserKeyRow {
@@ -277,6 +278,7 @@ function pruneTimestamps(
 
 export class AuthenticationHandler {
   #config: AuthenticationHandlerConfig;
+  #inactiveSessionDays: number;
   #verificationEmailTimestamps: number[] = [];
   #verificationEmailTimestampsByIP: Map<string, number[]> = new Map();
   #failedLoginTimestampsByIP: Map<string, number[]> = new Map();
@@ -284,6 +286,7 @@ export class AuthenticationHandler {
 
   constructor(config: AuthenticationHandlerConfig) {
     this.#config = config;
+    this.#inactiveSessionDays = Math.max(1, config.inactiveSessionDays ?? 30);
   }
 
   #getPruned(map: Map<string, number[]>, key: string, now: number): number[] {
@@ -806,11 +809,11 @@ Enjoy!`;
        SET updated_at = now(), active_ip_address = $2
        FROM users u
        WHERE s.session_key = $1
-         AND s.updated_at >= now() - INTERVAL '7 days'
+         AND s.updated_at >= now() - ($3 * INTERVAL '1 day')
          AND u.id = s.user_id
          AND u.banned_at IS NULL
        RETURNING s.*;`,
-      [sessionId, address]
+      [sessionId, address, this.#inactiveSessionDays]
     );
     if (session.rows.length === 0) {
       return null;
@@ -820,6 +823,23 @@ Enjoy!`;
       [session.rows[0].user_id]
     );
     return session.rows[0];
+  }
+
+  /**
+   * Refreshes `users.active_at` (and optionally `sessions.updated_at`) for
+   * long-lived connections such as active WebSocket game sessions.
+   */
+  async touchUserActivity(userId: number, sessionId?: number): Promise<void> {
+    await this.#config.db.query(
+      `UPDATE users SET active_at = now() WHERE id = $1;`,
+      [userId]
+    );
+    if (sessionId !== undefined) {
+      await this.#config.db.query(
+        `UPDATE sessions SET updated_at = now() WHERE id = $1;`,
+        [sessionId]
+      );
+    }
   }
 
   /**
@@ -920,6 +940,10 @@ Enjoy!`;
         message: 'Failed to initialize session',
       };
     }
+    await this.#config.db.query(
+      `UPDATE users SET active_at = now() WHERE id = $1;`,
+      [user.id]
+    );
     const key = await this.#getActiveKeyBundle(user.id);
     return {
       resultCode: 200,
@@ -1158,6 +1182,10 @@ Enjoy!`;
         message: 'Failed to create delegated session',
       };
     }
+    await this.#config.db.query(
+      `UPDATE users SET active_at = now() WHERE id = $1;`,
+      [authCode.user_id]
+    );
 
     const key = await this.#getActiveKeyBundle(authCode.user_id);
     return {
@@ -1378,7 +1406,7 @@ Enjoy!`;
            SELECT COUNT(*)
            FROM sessions s
            WHERE s.user_id = u.id
-             AND s.updated_at >= now() - INTERVAL '7 days'
+             AND s.updated_at >= now() - ($8 * INTERVAL '1 day')
          ) AS session_count,
          (
            SELECT COUNT(*)
@@ -1416,7 +1444,16 @@ Enjoy!`;
          CASE WHEN $5 = 'active_desc' THEN u.active_at END DESC,
          u.id DESC
        LIMIT $6 OFFSET $7;`,
-      [searchExact, searchLike, filter, onlineUserIds, sortKey, pageSize, offset]
+      [
+        searchExact,
+        searchLike,
+        filter,
+        onlineUserIds,
+        sortKey,
+        pageSize,
+        offset,
+        this.#inactiveSessionDays,
+      ]
     );
 
     const toIso = (v: Date | string | null | undefined): string | null =>
@@ -1500,9 +1537,9 @@ Enjoy!`;
       `SELECT id, url, scopes, user_id, created_at, active_ip_address, updated_at
        FROM sessions
        WHERE user_id = $1
-         AND updated_at >= now() - INTERVAL '7 days'
+         AND updated_at >= now() - ($2 * INTERVAL '1 day')
        ORDER BY updated_at DESC;`,
-      [userId]
+      [userId, this.#inactiveSessionDays]
     );
 
     const keysRes = await this.#config.db.query<{

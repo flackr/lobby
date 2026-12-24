@@ -703,4 +703,180 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
     await server.close();
     await db.close();
   }, 15_000);
+
+  test('Preserves active unverified/guest users on third-party games, honors inactiveSessionDays, and refreshes activity on long-lived WebSockets', async () => {
+    const testClock = new MockClock({ autoAdvance: true });
+    const db = new MockDB({
+      clock: testClock,
+      baseDate: new Date('2026-09-01T00:00:00.000Z'),
+      setup: async (pg) => {
+        await initializeDatabase(pg);
+      },
+    });
+    await db.initialized;
+
+    const world = new MockEnvironment(testClock);
+    const serverClient = world.createClient({ address: 'activity-maint.test' });
+    const transport = new MockTransport();
+    const server = new Server({
+      hostname: 'activity-maint.test',
+      port: 8000,
+      emailFrom: 'no-reply@activity-maint.test',
+      keyEncryptionSecret: 'activity-maint-secret',
+      safeNames: false,
+      db,
+      clock: testClock.api(),
+      transport,
+      createServer: serverClient.createServer,
+      WebSocketServer: serverClient.WebSocketServer,
+      bcryptSaltRounds: 4,
+      wsHeartbeatIntervalMs: 0,
+      defaultBaseUrlApproval: 'p2p_only',
+      cleanupDelays: {
+        unverifiedUserDays: 7,
+        inactiveSessionDays: 30,
+        inactiveUserDays: 365,
+        inactiveRoomDays: 60,
+        inactiveP2pRoomMinutes: 5,
+      },
+    });
+    const address = await server.listen();
+
+    try {
+      // 1. Register an unverified user who will actively play on a third-party game site,
+      //    plus an unverified user who stays dormant.
+      const activeGuestClient = world.createClient();
+      const dormantGuestClient = world.createClient();
+      await registerPlayer(activeGuestClient, address, 'active-guest', 'ActGuest');
+      await registerPlayer(
+        dormantGuestClient,
+        address,
+        'dormant-guest',
+        'DormGuest'
+      );
+
+      // Issue a third-party delegated game session token for active-guest.
+      const gameBaseUrl = 'https://wormy.example.com';
+      const redirectUri = `${gameBaseUrl}/cb`;
+      const sdk = new LobbyClient({
+        serverUrl: address,
+        fetch: activeGuestClient.fetch.bind(activeGuestClient),
+        WebSocket: activeGuestClient.WebSocket,
+        RTCPeerConnection: activeGuestClient.RTCPeerConnection,
+        clock: testClock.api(),
+        wsKeepaliveIntervalMs: 0,
+        autoStatsReporting: false,
+      });
+      const authReq = await sdk.buildAuthorizeUrl({
+        redirectUri,
+        scopes: ['profile', 'rooms'],
+      });
+      const params = new URL(
+        authReq.url.replace('/#authorize?', '/authorize?')
+      ).searchParams;
+      const approveResp = await activeGuestClient.fetch(
+        `${address}/api/auth/authorize`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            redirect_uri: redirectUri,
+            scope: 'profile rooms',
+            state: authReq.state,
+            code_challenge: params.get('code_challenge'),
+            code_challenge_method: 'S256',
+          }),
+        }
+      );
+      expect(approveResp.status).toBe(200);
+      const { code } = (await approveResp.json()) as { code: string };
+      const tokenRes = await sdk.exchangeAuthCode({
+        code,
+        redirectUri,
+        codeVerifier: authReq.codeVerifier,
+      });
+
+      // Advance 5 days -> active-guest plays on third-party game site (delegated token only, no first-party cookie).
+      const gameClient = world.createClient();
+      await testClock.advanceBy(5 * DAY_MS);
+      const roomsResp5 = await gameClient.fetch(`${address}/api/rooms`, {
+        headers: { Authorization: `Bearer ${tokenRes.token}` },
+      });
+      expect(roomsResp5.status).toBe(200);
+
+      // Advance 4 more days (Day 9 > 7d since created_at, but only 4d since active_at!).
+      // Cleanup should delete dormant-guest (inactive 9d), NOT active-guest (inactive 4d).
+      await testClock.advanceBy(4 * DAY_MS);
+      const reportDay9 = await server.maintenance.runCleanup();
+      expect(reportDay9.removedUnverifiedUsers).toBe(1);
+      const remainingDay9 = await db.query<{ username: string }>(
+        `SELECT username FROM users ORDER BY username;`
+      );
+      expect(remainingDay9.rows.map((r) => r.username)).toEqual(['active-guest']);
+
+      // Verify sessions honor inactiveSessionDays (30d), NOT the old hardcoded 7d window:
+      // active-guest's first-party cookie session was idle for 9 days (> 7d, < 30d) and still works!
+      expect(
+        (await activeGuestClient.fetch(`${address}/api/userinfo`)).status
+      ).toBe(200);
+
+      // Open a long-lived third-party WebSocket connection, then advance 5 days WITHOUT
+      // reconnecting or making any HTTP requests, and send a WS ping over the open socket.
+      const wsUrl = `${address.replace(/^http/, 'ws')}/ws?v=1&token=${encodeURIComponent(tokenRes.token)}`;
+      const ws = new gameClient.WebSocket(wsUrl);
+      await new Promise<void>((resolve, reject) => {
+        ws.addEventListener('message', (ev) => {
+          const parsed = JSON.parse(String(ev.data)) as { type?: string };
+          if (parsed.type === 'welcome') resolve();
+        });
+        ws.addEventListener('error', () => reject(new Error('WS error')));
+      });
+
+      const beforeWsAdvance = await db.query<{ active_at: Date }>(
+        `SELECT active_at FROM users WHERE username = 'active-guest';`
+      );
+      await testClock.advanceBy(5 * DAY_MS);
+
+      const pongReceived = new Promise<void>((resolve) => {
+        ws.addEventListener('message', (ev) => {
+          const parsed = JSON.parse(String(ev.data)) as { type?: string };
+          if (parsed.type === 'pong') resolve();
+        });
+      });
+      ws.send(
+        JSON.stringify({
+          v: 1,
+          type: 'ping',
+          id: 'p1',
+          payload: { clientSendTime: Math.round(testClock.now()) },
+        })
+      );
+      await pongReceived;
+      await testClock.advanceBy(50);
+
+      const afterWsPing = await db.query<{ active_at: Date }>(
+        `SELECT active_at FROM users WHERE username = 'active-guest';`
+      );
+      expect(afterWsPing.rows[0].active_at.getTime()).toBeGreaterThan(
+        beforeWsAdvance.rows[0].active_at.getTime()
+      );
+
+      // Advance 4 more days (Day 18; only 4d since WS ping) -> active-guest still survives cleanup!
+      await testClock.advanceBy(4 * DAY_MS);
+      const reportDay18 = await server.maintenance.runCleanup();
+      expect(reportDay18.removedUnverifiedUsers).toBe(0);
+
+      ws.close();
+
+      // Advance 31 days idle -> delegated token now expires past inactiveSessionDays (30d).
+      await testClock.advanceBy(31 * DAY_MS);
+      const expiredResp = await gameClient.fetch(`${address}/api/rooms`, {
+        headers: { Authorization: `Bearer ${tokenRes.token}` },
+      });
+      expect(expiredResp.status).toBe(401);
+    } finally {
+      await server.close();
+      await db.close();
+    }
+  }, 15_000);
 });

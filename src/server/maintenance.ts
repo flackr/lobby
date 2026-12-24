@@ -333,11 +333,11 @@ export class MaintenanceHandler {
     );
     await recordDeletedRoomStatistics(this.#config.db, removedRoomsRes.rows);
 
-    // 5. Delete unverified users past unverifiedUserDays (preserving users referenced by active rooms/events).
+    // 5. Delete inactive unverified/guest users past unverifiedUserDays (preserving active users and users referenced by rooms/events).
     const removedUnverifiedRes = await this.#config.db.query<{ id: number }>(
       `DELETE FROM users u
        WHERE u.email IS NULL
-         AND u.created_at < now() - ($1 * INTERVAL '1 day')
+         AND u.active_at < now() - ($1 * INTERVAL '1 day')
          AND NOT EXISTS (SELECT 1 FROM rooms r WHERE r.creator_user_id = u.id)
          AND NOT EXISTS (SELECT 1 FROM room_events re WHERE re.user_id = u.id)
          AND NOT EXISTS (SELECT 1 FROM room_users ru WHERE ru.user_id = u.id)

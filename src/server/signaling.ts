@@ -136,8 +136,11 @@ interface ConnectedClient {
   closed: boolean;
   isAlive: boolean;
   lastAppActivityAtMs: number;
+  lastDbActivityTouchAtMs: number;
   pendingHealthProbe: { probeId: string; timerId: number } | null;
 }
+
+const WS_ACTIVITY_TOUCH_INTERVAL_MS = 15 * 60 * 1000;
 
 interface HeartbeatCapableSocket extends WebSocketInterface {
   ping?: () => void;
@@ -1812,6 +1815,7 @@ export class SignalingHandler {
       canReuseClientId && requestedClientId
         ? requestedClientId
         : `c-${randomBytes(8).toString('hex')}`;
+    const connectedAtMs = this.#clock.performance.now();
     const client: ConnectedClient = {
       clientId,
       socket,
@@ -1824,7 +1828,8 @@ export class SignalingHandler {
       detachedRooms: new Set(),
       closed: false,
       isAlive: true,
-      lastAppActivityAtMs: this.#clock.performance.now(),
+      lastAppActivityAtMs: connectedAtMs,
+      lastDbActivityTouchAtMs: connectedAtMs,
       pendingHealthProbe: null,
     };
     const rawSock = socket as HeartbeatCapableSocket;
@@ -1910,7 +1915,14 @@ export class SignalingHandler {
       return;
     }
     client.isAlive = true;
-    client.lastAppActivityAtMs = this.#clock.performance.now();
+    const nowMs = this.#clock.performance.now();
+    client.lastAppActivityAtMs = nowMs;
+    if (nowMs - client.lastDbActivityTouchAtMs >= WS_ACTIVITY_TOUCH_INTERVAL_MS) {
+      client.lastDbActivityTouchAtMs = nowMs;
+      void this.#config.authHandler
+        .touchUserActivity(client.userId, client.session.id)
+        .catch(() => {});
+    }
     this.#clearPendingHealthProbe(client);
 
     const byteLength =
