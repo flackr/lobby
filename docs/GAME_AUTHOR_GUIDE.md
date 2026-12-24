@@ -251,6 +251,8 @@ room.voice.disconnect();
 - **Leaving Cleanly:** Call `await room.leave()` when the player exits to close WebRTC connections and notify peers.
 - **Optional Scaling Settings** on `new LobbyClient({ ... })`:
   - `broadcasterOnlyWs: true` — non-broadcaster peers detach their server WebSocket once connected to the peer mesh and reconnect automatically only if the broadcaster drops.
+  - `keepAwake: false` — opt out of the automatic Screen Wake Lock (`navigator.wakeLock.request('screen')`) while joined in a room (defaults to `true` so mobile games stay awake; set `false` on `LobbyClient` or `joinRoom({ keepAwake: false })` for non-gaming apps like shared documents that prefer letting the screen sleep and resyncing on wake; also toggleable via `room.setKeepAwake(bool)`).
+  - `meshDisconnectedGraceMs` — grace window (ms, default `5000`) allowing transient WebRTC `'disconnected'` ICE blips to self-heal before tearing down the peer connection.
   - `partialMeshThreshold` & `partialMeshDegree` — switches rooms larger than the threshold from a full mesh to a bounded k-connected peer overlay with signed multi-hop forwarding.
   - `snapshotIntervalMs` & `snapshotEventThreshold` — tunes how often the broadcaster persists snapshots in `persisted` rooms.
 - **Bringing Your Own TURN Server (Unrestricted by Server Policy):**

@@ -1779,13 +1779,39 @@ export class SignalingHandler {
     }
 
     const requestedClientId = parsedUrl.searchParams.get('clientId');
-    const canReuseClientId =
-      requestedClientId !== null &&
-      /^c-[a-f0-9]{16}$/.test(requestedClientId) &&
-      !this.#clients.has(requestedClientId);
-    const clientId = canReuseClientId
-      ? requestedClientId
-      : `c-${randomBytes(8).toString('hex')}`;
+    let canReuseClientId =
+      requestedClientId !== null && /^c-[a-f0-9]{16}$/.test(requestedClientId);
+    if (canReuseClientId && requestedClientId) {
+      const existing = this.#clients.get(requestedClientId);
+      if (existing) {
+        if (
+          existing.userId === userRes.rows[0].id &&
+          existing.session.id === session.id
+        ) {
+          // A reconnecting client with the same authenticated session is
+          // replacing a half-open / zombie WebSocket (e.g. after mobile sleep
+          // or Wi-Fi drop). Evict the stale socket first so the client keeps
+          // its clientId and peers cleanly drop the dead connection before the
+          // new socket joins.
+          await this.#handleDisconnect(existing);
+          try {
+            existing.socket.close(4009, 'Superseded by reconnect');
+          } catch {
+            // ignore close errors on half-open sockets
+          }
+          if (closedBeforeReady || socket.readyState !== 1) {
+            return;
+          }
+          canReuseClientId = !this.#clients.has(requestedClientId);
+        } else {
+          canReuseClientId = false;
+        }
+      }
+    }
+    const clientId =
+      canReuseClientId && requestedClientId
+        ? requestedClientId
+        : `c-${randomBytes(8).toString('hex')}`;
     const client: ConnectedClient = {
       clientId,
       socket,

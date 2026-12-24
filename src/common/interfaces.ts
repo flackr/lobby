@@ -167,3 +167,13 @@ export const defaultClockAPI: ClockAPI = {
       ? globalThis.cancelAnimationFrame(id)
       : globalThis.clearTimeout(id as unknown as ReturnType<typeof setTimeout>),
 };
+
+export interface WakeLockSentinelLike {
+  readonly released?: boolean;
+  release(): Promise<void>;
+  addEventListener?(type: 'release', listener: () => void): void;
+}
+
+export interface WakeLockLike {
+  request(type: 'screen'): Promise<WakeLockSentinelLike>;
+}

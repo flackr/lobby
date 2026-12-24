@@ -4,10 +4,12 @@ import {
   signEnvelope,
   verifyEnvelope,
 } from '../common/crypto.ts';
-import type {
-  RTCDataChannelInterface,
-  RTCPeerConnectionConstructor,
-  RTCPeerConnectionInterface,
+import {
+  defaultClockAPI,
+  type ClockAPI,
+  type RTCDataChannelInterface,
+  type RTCPeerConnectionConstructor,
+  type RTCPeerConnectionInterface,
 } from '../common/interfaces.ts';
 import { NOOP_LOGGER, type LoggerInterface } from '../common/logger.ts';
 import type { PeerDirectoryEntry } from '../common/protocol.ts';
@@ -54,6 +56,14 @@ export interface PeerMeshConfig {
   canRelay?: () => boolean;
   /** When true (and relay is available), start relaying over WS immediately while negotiating WebRTC P2P in the background. */
   eagerRelay?: boolean;
+  /** Clock used for transient ICE `'disconnected'` grace timers (defaults to `defaultClockAPI`). */
+  clock?: ClockAPI;
+  /**
+   * Grace window (ms) to wait for a transiently `'disconnected'` WebRTC peer
+   * connection to self-heal back to `'connected'` before tearing it down
+   * (default 5000; 0 tears down immediately).
+   */
+  disconnectedGraceMs?: number;
   logger?: LoggerInterface;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
@@ -105,6 +115,7 @@ interface PeerConnectionRecord {
   offerPending: boolean;
   remoteSignaled: boolean;
   closed: boolean;
+  disconnectGraceTimerId: number | null;
   outboundQueue: { channel: MeshChannelName; data: unknown }[];
   inboundBuffer: { channel: MeshChannelName; data: unknown }[];
 }
@@ -187,6 +198,8 @@ function isStatsTelemetryData(data: unknown): boolean {
 
 export class PeerMesh {
   #config: PeerMeshConfig;
+  #clock: ClockAPI;
+  #disconnectedGraceMs: number;
   #logger: LoggerInterface;
   #directory: Map<string, PeerDirectoryEntry> = new Map();
   #peers: Map<string, PeerConnectionRecord> = new Map();
@@ -217,11 +230,20 @@ export class PeerMesh {
 
   constructor(config: PeerMeshConfig) {
     this.#config = config;
+    this.#clock = config.clock ?? defaultClockAPI;
+    this.#disconnectedGraceMs = config.disconnectedGraceMs ?? 5_000;
     this.#logger = config.logger ?? NOOP_LOGGER;
     this.#eagerRelay = Boolean(config.eagerRelay);
     this.#serverTurnUrls = config.serverTurnUrls
       ? [...config.serverTurnUrls]
       : [];
+  }
+
+  #clearDisconnectGraceTimer(record: PeerConnectionRecord): void {
+    if (record.disconnectGraceTimerId !== null) {
+      this.#clock.clearTimeout(record.disconnectGraceTimerId);
+      record.disconnectGraceTimerId = null;
+    }
   }
 
   setEagerRelay(enabled: boolean): void {
@@ -401,6 +423,7 @@ export class PeerMesh {
       if (!desiredNeighbors.has(clientId)) {
         const rec = this.#peers.get(clientId)!;
         this.#peers.delete(clientId);
+        this.#clearDisconnectGraceTimer(rec);
         if (!rec.closed) {
           rec.closed = true;
           rec.pc.close();
@@ -493,6 +516,7 @@ export class PeerMesh {
     const record = this.#peers.get(clientId);
     if (record) {
       this.#peers.delete(clientId);
+      this.#clearDisconnectGraceTimer(record);
       if (!record.closed) {
         record.closed = true;
         record.pc.close();
@@ -528,6 +552,7 @@ export class PeerMesh {
     if (existing) {
       this.#saveOutboundQueue(clientId, existing.outboundQueue);
       this.#peers.delete(clientId);
+      this.#clearDisconnectGraceTimer(existing);
       if (!existing.closed) {
         existing.closed = true;
         existing.pc.close();
@@ -586,6 +611,7 @@ export class PeerMesh {
     this.#logger.info('stalled WebRTC handshake; falling back to WS relay', {
       peerId: clientId,
     });
+    this.#clearDisconnectGraceTimer(record);
     record.viaRelay = true;
     record.verified = true;
     try {
@@ -660,6 +686,7 @@ export class PeerMesh {
           });
           this.#saveOutboundQueue(fromClientId, record.outboundQueue);
           this.#peers.delete(fromClientId);
+          this.#clearDisconnectGraceTimer(record);
           record.closed = true;
           record.pc.close();
           record = this.#createPeerRecord(entry);
@@ -782,6 +809,7 @@ export class PeerMesh {
       (!dc || dc.readyState !== 'connecting')
     ) {
       const peerId = record.entry.clientId;
+      this.#clearDisconnectGraceTimer(record);
       record.ready = false;
       record.closed = true;
       this.#saveOutboundQueue(peerId, record.outboundQueue);
@@ -882,6 +910,7 @@ export class PeerMesh {
     }
     this.#closed = true;
     for (const rec of this.#peers.values()) {
+      this.#clearDisconnectGraceTimer(rec);
       if (!rec.closed) {
         rec.closed = true;
         rec.pc.close();
@@ -973,6 +1002,7 @@ export class PeerMesh {
       offerPending: false,
       remoteSignaled: false,
       closed: false,
+      disconnectGraceTimerId: null,
       outboundQueue: savedQueue,
       inboundBuffer: [],
     };
@@ -1008,11 +1038,24 @@ export class PeerMesh {
         viaRelay: record.viaRelay,
       });
 
-      if (state === 'connected' && !record.viaRelay) {
+      if (
+        (state === 'connected' ||
+          iceState === 'connected' ||
+          iceState === 'completed') &&
+        !record.viaRelay
+      ) {
+        if (record.disconnectGraceTimerId !== null) {
+          this.#clearDisconnectGraceTimer(record);
+          this.#logger.info(
+            'direct WebRTC recovered from transient disconnect',
+            { peerId: entry.clientId }
+          );
+        }
         void this.#detectTurnForRecord(record);
       }
 
       if (state === 'failed') {
+        this.#clearDisconnectGraceTimer(record);
         if (record.viaRelay) {
           // Background WebRTC upgrade failed while already running on WS relay ->
           // close the failed peer connection and continue seamlessly on WS relay.
@@ -1057,18 +1100,52 @@ export class PeerMesh {
       }
 
       if (state === 'disconnected' && record.everDirectReady && !record.viaRelay) {
-        record.ready = false;
-        record.closed = true;
-        this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
-        this.#peers.delete(entry.clientId);
-        pc.close();
-        for (const listener of this.#peerDisconnectedListeners) {
-          listener(entry.clientId);
+        const teardownDisconnected = () => {
+          this.#clearDisconnectGraceTimer(record);
+          if (record.closed || this.#closed || record.viaRelay) {
+            return;
+          }
+          const curIce = pc.iceConnectionState;
+          const curConn = pc.connectionState;
+          if (
+            curIce === 'connected' ||
+            curIce === 'completed' ||
+            (curConn === 'connected' && curIce !== 'disconnected' && curIce !== 'failed')
+          ) {
+            return;
+          }
+          record.ready = false;
+          record.closed = true;
+          this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
+          this.#peers.delete(entry.clientId);
+          pc.close();
+          for (const listener of this.#peerDisconnectedListeners) {
+            listener(entry.clientId);
+          }
+        };
+
+        if (this.#disconnectedGraceMs <= 0) {
+          teardownDisconnected();
+          return;
+        }
+        if (record.disconnectGraceTimerId === null) {
+          this.#logger.debug(
+            'direct WebRTC transiently disconnected; waiting grace window',
+            {
+              peerId: entry.clientId,
+              graceMs: this.#disconnectedGraceMs,
+            }
+          );
+          record.disconnectGraceTimerId = this.#clock.setTimeout(
+            teardownDisconnected,
+            this.#disconnectedGraceMs
+          );
         }
         return;
       }
 
       if (state === 'closed' && !record.viaRelay) {
+        this.#clearDisconnectGraceTimer(record);
         record.ready = false;
         record.closed = true;
         this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
@@ -1197,6 +1274,7 @@ export class PeerMesh {
           peerId: record.entry.clientId,
           channel: name,
         });
+        this.#clearDisconnectGraceTimer(record);
         record.ready = false;
         record.closed = true;
         this.#saveOutboundQueue(record.entry.clientId, record.outboundQueue);

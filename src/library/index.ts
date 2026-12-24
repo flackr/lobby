@@ -27,6 +27,8 @@ import {
   type ClockAPI,
   type MediaStreamLike,
   type RTCPeerConnectionConstructor,
+  type WakeLockLike,
+  type WakeLockSentinelLike,
   type WebSocketInterface,
 } from '../common/interfaces.ts';
 import {
@@ -337,6 +339,19 @@ export interface LobbyClientConfig {
   isDocumentHidden?: () => boolean;
   onVisibilityChange?: (callback: () => void) => () => void;
   wsKeepaliveIntervalMs?: number;
+  /**
+   * Grace window (ms) to let a transiently `'disconnected'` WebRTC peer
+   * connection self-heal before tearing it down (default 5000; 0 disables).
+   */
+  meshDisconnectedGraceMs?: number;
+  /**
+   * Keep the device screen awake via the Screen Wake Lock API while joined in a
+   * room (default: `true`). Set to `false` for non-gaming apps (such as shared
+   * documents) that prefer letting the screen sleep and resyncing on wake.
+   */
+  keepAwake?: boolean;
+  /** Optional injectable Screen Wake Lock provider (defaults to `navigator.wakeLock`). */
+  wakeLock?: WakeLockLike;
   peerPingIntervalMs?: number;
   maxPeerPingBytes?: number;
   mediaConnectTimeoutMs?: number;
@@ -392,6 +407,11 @@ export interface JoinRoomOptions {
     | (() => RTCIceServer[] | Promise<RTCIceServer[]>);
   /** Optional subsystem scope for application-supplied `turnServers` (defaults to data, audio, video all enabled). */
   turnScope?: Partial<TurnPolicy>;
+  /**
+   * Override whether to acquire a Screen Wake Lock while in this room
+   * (defaults to `LobbyClientConfig.keepAwake`, which defaults to `true`).
+   */
+  keepAwake?: boolean;
 }
 
 export interface AuthorizeUrlOptions {
@@ -500,6 +520,11 @@ export class LobbyRoom {
   #wsKeepaliveIntervalMs: number;
   #keepaliveTimerId: number | null = null;
   #keepaliveInFlight: boolean = false;
+  #keepAwake: boolean;
+  #wakeLock: WakeLockLike | null;
+  #wakeLockSentinel: WakeLockSentinelLike | null = null;
+  #wakeLockRequestInFlight: boolean = false;
+  #onWindowPageShow: (() => void) | null = null;
   #peerPingIntervalMs: number;
   #maxPeerPingBytes: number;
   #peerPingTimerId: number | null = null;
@@ -615,6 +640,9 @@ export class LobbyRoom {
     isDocumentHidden?: () => boolean;
     onVisibilityChange?: (callback: () => void) => () => void;
     wsKeepaliveIntervalMs: number;
+    meshDisconnectedGraceMs?: number;
+    keepAwake: boolean;
+    wakeLock?: WakeLockLike;
     peerPingIntervalMs: number;
     maxPeerPingBytes: number;
     mediaConnectTimeoutMs?: number;
@@ -686,6 +714,16 @@ export class LobbyRoom {
         typeof document !== 'undefined' &&
         document.visibilityState === 'hidden');
     this.#wsKeepaliveIntervalMs = params.wsKeepaliveIntervalMs;
+    this.#keepAwake = params.keepAwake;
+    this.#wakeLock =
+      params.wakeLock ??
+      (typeof navigator !== 'undefined' &&
+      'wakeLock' in navigator &&
+      navigator.wakeLock &&
+      typeof (navigator.wakeLock as unknown as WakeLockLike).request ===
+        'function'
+        ? (navigator.wakeLock as unknown as WakeLockLike)
+        : null);
     this.#leaveRoomHttp = params.leaveRoomHttp ?? null;
     this.#peerPingIntervalMs = params.peerPingIntervalMs;
     this.#maxPeerPingBytes = params.maxPeerPingBytes;
@@ -771,6 +809,8 @@ export class LobbyRoom {
       canRelay: () =>
         this.#relayAllowed && Boolean(this.#ws && this.#ws.readyState === 1),
       eagerRelay: this.#eagerRelay,
+      clock: this.#clock,
+      disconnectedGraceMs: params.meshDisconnectedGraceMs,
       logger: this.#logger.child ? this.#logger.child('mesh') : this.#logger,
     });
 
@@ -963,12 +1003,19 @@ export class LobbyRoom {
         broadcasterClientId: this.#broadcasterClientId,
         localClientId: this.#clientId,
       });
+      if (this.#left) return;
       if (
-        !this.#left &&
         disconnectedClientId === this.#broadcasterClientId &&
         this.#broadcasterClientId !== this.#clientId
       ) {
         void this.#recoverBroadcasterConnection('broadcaster-mesh-lost');
+      } else if (
+        !this.isBroadcaster &&
+        this.#mesh.getPeerEntry(disconnectedClientId) &&
+        this.isServerWsConnected &&
+        this.#clientId < disconnectedClientId
+      ) {
+        this.#mesh.reconnectPeer(disconnectedClientId);
       }
     });
 
@@ -1072,6 +1119,14 @@ export class LobbyRoom {
         }
       };
       window.addEventListener('online', this.#onWindowOnline);
+
+      this.#onWindowPageShow = () => {
+        if (this.#left) return;
+        if (!this.#isDocumentHidden()) {
+          this.#handleVisibilityChange();
+        }
+      };
+      window.addEventListener('pageshow', this.#onWindowPageShow);
     }
 
     if (params.onVisibilityChange) {
@@ -1094,6 +1149,9 @@ export class LobbyRoom {
     this.#startBroadcasterConnectWatchdog();
     this.#scheduleBackgroundHandoffIfHidden();
     this.#scheduleTurnRefresh();
+    if (this.#keepAwake && !this.#isDocumentHidden()) {
+      void this.#acquireWakeLock();
+    }
 
     this.#logger.info('joined room', {
       roomId: this.#room.id,
@@ -1432,6 +1490,24 @@ export class LobbyRoom {
 
   get eagerRelay(): boolean {
     return this.#eagerRelay;
+  }
+
+  get keepAwake(): boolean {
+    return this.#keepAwake;
+  }
+
+  /**
+   * Enables or disables the Screen Wake Lock for this room session dynamically.
+   */
+  setKeepAwake(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.#keepAwake === next) return;
+    this.#keepAwake = next;
+    if (next && !this.#left && !this.#isDocumentHidden()) {
+      void this.#acquireWakeLock();
+    } else if (!next) {
+      void this.#releaseWakeLock();
+    }
   }
 
   get connectionStatus(): RoomConnectionStatus {
@@ -2095,13 +2171,88 @@ export class LobbyRoom {
     }
   }
 
+  async #acquireWakeLock(): Promise<void> {
+    if (
+      !this.#keepAwake ||
+      this.#left ||
+      this.#isDocumentHidden() ||
+      !this.#wakeLock ||
+      this.#wakeLockRequestInFlight ||
+      (this.#wakeLockSentinel && !this.#wakeLockSentinel.released)
+    ) {
+      return;
+    }
+    this.#wakeLockRequestInFlight = true;
+    try {
+      const sentinel = await this.#wakeLock.request('screen');
+      if (this.#left || !this.#keepAwake || this.#isDocumentHidden()) {
+        try {
+          await sentinel.release();
+        } catch {
+          // Ignore release errors.
+        }
+        return;
+      }
+      this.#wakeLockSentinel = sentinel;
+      if (typeof sentinel.addEventListener === 'function') {
+        sentinel.addEventListener('release', () => {
+          if (this.#wakeLockSentinel === sentinel) {
+            this.#wakeLockSentinel = null;
+          }
+        });
+      }
+    } catch (err) {
+      this.#logger.debug('screen wake lock request declined or unavailable', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      this.#wakeLockRequestInFlight = false;
+    }
+  }
+
+  async #releaseWakeLock(): Promise<void> {
+    const sentinel = this.#wakeLockSentinel;
+    this.#wakeLockSentinel = null;
+    if (sentinel && !sentinel.released) {
+      try {
+        await sentinel.release();
+      } catch {
+        // Ignore release errors.
+      }
+    }
+  }
+
   #handleVisibilityChange(): void {
     if (this.#left) return;
     this.sendPeerPing();
     if (this.#isDocumentHidden()) {
       this.#scheduleBackgroundHandoffIfHidden();
-    } else {
-      this.#clearBackgroundHandoffTimer();
+      return;
+    }
+    this.#clearBackgroundHandoffTimer();
+    if (this.#keepAwake) {
+      void this.#acquireWakeLock();
+    }
+    if (this.#connectionStatus === 'disconnected' && !this.#reconnecting) {
+      this.#logger.info(
+        'document became visible while disconnected; reconnecting'
+      );
+      void this.#recoverBroadcasterConnection('server-ws-lost');
+    } else if (this.#reconnecting && this.#cancelReconnectDelay) {
+      this.#logger.debug(
+        'document became visible during reconnect backoff; retrying immediately'
+      );
+      this.#cancelReconnectDelay();
+    } else if (
+      !this.#detached &&
+      this.#wsKeepaliveIntervalMs > 0 &&
+      this.#ws &&
+      this.#ws.readyState === 1
+    ) {
+      // Probe immediately on wake to detect half-open/zombie TCP sockets right away.
+      void this.#runWsKeepalive();
+    } else if (!this.#detached && !this.#ws && !this.#reconnecting) {
+      void this.#recoverBroadcasterConnection('server-ws-lost');
     }
   }
 
@@ -2923,7 +3074,8 @@ export class LobbyRoom {
         this.#setConnectionStatus('reconnecting', currentReason, attempt);
 
         try {
-          if (!this.#ws || this.#ws.readyState !== 1) {
+          const openedFreshWs = !this.#ws || this.#ws.readyState !== 1;
+          if (openedFreshWs) {
             await this.#openServerWs(stepTimeout);
           }
 
@@ -3022,6 +3174,9 @@ export class LobbyRoom {
           }
 
           // Ensure all active server peers and member records are synced.
+          const hadTargetRecordBeforeSync =
+            targetBroadcaster !== null &&
+            this.#mesh.getPeerHandshakeState(targetBroadcaster) !== 'missing';
           for (const peer of joined.peers) {
             this.#rememberPeerPublicKeys(peer);
             this.#mesh.addPeer(peer);
@@ -3044,11 +3199,20 @@ export class LobbyRoom {
           if (targetBroadcaster && targetBroadcaster !== this.#clientId) {
             // Either a new broadcaster was elected or we lost our link to the previous one.
             if (!this.#mesh.isPeerReady(targetBroadcaster)) {
-              this.#logger.debug('reconnecting mesh to broadcaster', {
-                targetBroadcaster,
-                attempt,
-              });
-              this.#mesh.reconnectPeer(targetBroadcaster);
+              // When we opened a fresh WS on attempt 1 with no stale record, the
+              // server just sent `room.peer_joined` to the broadcaster and `addPeer`
+              // already started a glare-free deterministic handshake; only force an
+              // extra `reconnectPeer` offer when reusing an open WS, replacing a
+              // stale record, or retrying on attempt > 1.
+              const shouldForceOffer =
+                !openedFreshWs || hadTargetRecordBeforeSync || attempt > 1;
+              if (shouldForceOffer) {
+                this.#logger.debug('reconnecting mesh to broadcaster', {
+                  targetBroadcaster,
+                  attempt,
+                });
+                this.#mesh.reconnectPeer(targetBroadcaster);
+              }
               recovered = await this.#waitForPeerMeshRecovery(
                 targetBroadcaster,
                 stepTimeout
@@ -3462,6 +3626,15 @@ export class LobbyRoom {
       window.removeEventListener('online', this.#onWindowOnline);
       this.#onWindowOnline = null;
     }
+    if (
+      this.#onWindowPageShow &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('pageshow', this.#onWindowPageShow);
+      this.#onWindowPageShow = null;
+    }
+    void this.#releaseWakeLock();
     if (this.#cancelReconnectDelay) {
       this.#cancelReconnectDelay();
     } else if (this.#reconnectTimerId !== null) {
@@ -3802,6 +3975,9 @@ export class LobbyClient {
   #isDocumentHidden?: () => boolean;
   #onVisibilityChange?: (callback: () => void) => () => void;
   #wsKeepaliveIntervalMs: number;
+  #meshDisconnectedGraceMs?: number;
+  #keepAwake: boolean;
+  #wakeLock?: WakeLockLike;
   #peerPingIntervalMs: number;
   #maxPeerPingBytes: number;
   #mediaConnectTimeoutMs?: number;
@@ -3883,7 +4059,10 @@ export class LobbyClient {
     this.#onVisibilityChange = config.onVisibilityChange;
     this.#wsKeepaliveIntervalMs =
       config.wsKeepaliveIntervalMs ??
-      (typeof window !== 'undefined' ? 45_000 : 0);
+      (typeof window !== 'undefined' ? 25_000 : 0);
+    this.#meshDisconnectedGraceMs = config.meshDisconnectedGraceMs;
+    this.#keepAwake = config.keepAwake ?? true;
+    this.#wakeLock = config.wakeLock;
     this.#peerPingIntervalMs =
       config.peerPingIntervalMs ??
       (typeof window !== 'undefined' ? 10_000 : 0);
@@ -4668,6 +4847,9 @@ export class LobbyClient {
       isDocumentHidden: this.#isDocumentHidden,
       onVisibilityChange: this.#onVisibilityChange,
       wsKeepaliveIntervalMs: this.#wsKeepaliveIntervalMs,
+      meshDisconnectedGraceMs: this.#meshDisconnectedGraceMs,
+      keepAwake: options.keepAwake ?? this.#keepAwake,
+      wakeLock: this.#wakeLock,
       peerPingIntervalMs: this.#peerPingIntervalMs,
       maxPeerPingBytes: this.#maxPeerPingBytes,
       mediaConnectTimeoutMs: this.#mediaConnectTimeoutMs,
