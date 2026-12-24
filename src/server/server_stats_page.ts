@@ -756,12 +756,15 @@ export function renderServerStatsPage(): string {
           value: (r) => (r.isDefaultPolicy ? 'default:' : '') + (r.approvalLevel || ''),
           render: (r) => {
             const p = escapeHtml(r.approvalLevel);
-            const label = r.isDefaultPolicy ? 'default (' + p + ')' : p;
+            const label = r.isDefaultPolicy ? 'default' : p;
+            const title = r.isDefaultPolicy
+              ? 'Default (' + p + ') — click to change policy'
+              : 'Click to change policy';
             const editable =
               (r.baseUrl || '').startsWith('http://') ||
               (r.baseUrl || '').startsWith('https://');
             if (!editable) {
-              return '<span class="badge badge-' + p + '">' + label + '</span>';
+              return '<span class="badge badge-' + p + '" title="' + title + '">' + label + '</span>';
             }
             const cls =
               'badge badge-' +
@@ -774,7 +777,9 @@ export function renderServerStatsPage(): string {
               cls +
               '" data-policy-url="' +
               escapeHtml(r.baseUrl) +
-              '" title="Click to change policy"' +
+              '" title="' +
+              title +
+              '"' +
               disabled +
               '>' +
               label +
@@ -792,14 +797,17 @@ export function renderServerStatsPage(): string {
           render: (r) => {
             const tp = r.turnPolicy || currentDefaultTurn;
             const summary = formatTurnSummary(tp);
-            const label = r.isDefaultTurnPolicy ? 'default (' + summary + ')' : summary;
+            const label = r.isDefaultTurnPolicy ? 'default' : summary;
+            const title = r.isDefaultTurnPolicy
+              ? 'Default (' + escapeHtml(summary) + ') — click to configure server TURN permissions'
+              : 'Click to configure server TURN permissions';
             const editable =
               (r.baseUrl || '').startsWith('http://') ||
               (r.baseUrl || '').startsWith('https://');
             const anyOn = Boolean(tp.data || tp.audio || tp.video);
             const badgeClass = anyOn ? 'badge-relayed' : 'badge-p2p_only';
             if (!editable) {
-              return '<span class="badge ' + badgeClass + '">' + escapeHtml(label) + '</span>';
+              return '<span class="badge ' + badgeClass + '" title="' + title + '">' + escapeHtml(label) + '</span>';
             }
             const cls =
               'badge ' +
@@ -812,7 +820,9 @@ export function renderServerStatsPage(): string {
               cls +
               '" data-turn-url="' +
               escapeHtml(r.baseUrl) +
-              '" title="Click to configure server TURN permissions"' +
+              '" title="' +
+              title +
+              '"' +
               disabled +
               '>' +
               escapeHtml(label) +
