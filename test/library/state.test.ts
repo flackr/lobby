@@ -2,6 +2,7 @@ import { beforeAll, describe, expect, test } from '@jest/globals';
 
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
 import { createPatch, LobbyClient } from '../../src/library/index.ts';
+import { MockClock } from '../mock/clock.ts';
 import { MockEnvironment } from '../mock/environment.ts';
 import { clock, createLobbyServer, lobbyDb } from '../mock/lobby.ts';
 
@@ -977,6 +978,423 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     expect(carolState.gold.get()).toBe(50);
     expect(carolState.bestTime.get()).toBe(42);
     expect(carolState.paused.get()).toBe(true);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave(), carolRoom.leave()]);
+    await server.close();
+  });
+
+  test('buffers eventual and transient writes for future ordered seqs until ordered state catches up, preserving causality and preventing overwrites', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: {
+        maxCreatedUsersPerIPPerHour: 100,
+      },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://future-eventual.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'fe-alice',
+      'Alice',
+      5
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'fe-bob',
+      'Bob',
+      5
+    );
+
+    // Build Carol with a thin RTCDataChannel interceptor on incoming `ordered` channel
+    // packets so we can deterministically hold `ordered.event` in flight while Bob's
+    // faster 1-hop `eventual` & `transient` packets arrive and finish ECDSA verification.
+    let holdOrderedEventsToCarol = false;
+    const heldOrderedDeliveries: Array<() => void> = [];
+    const carolUi = world.createClient();
+    const carolNet = world.createClient({ latency: 5 });
+    const BaseCarolPC = carolNet.RTCPeerConnection;
+    const WrappedCarolPC = function (config?: RTCConfiguration) {
+      const pc = new BaseCarolPC(config);
+      const wrapChannel = (dc: RTCDataChannel) => {
+        if (dc.label !== 'ordered') return;
+        const origAdd = dc.addEventListener.bind(dc);
+        dc.addEventListener = ((
+          type: string,
+          listener: EventListenerOrEventListenerObject,
+          options?: boolean | AddEventListenerOptions
+        ) => {
+          if (type === 'message') {
+            const wrapped = (ev: Event) => {
+              const raw = (ev as MessageEvent).data;
+              if (
+                holdOrderedEventsToCarol &&
+                typeof raw === 'string' &&
+                raw.includes('"kind":"ordered.event"')
+              ) {
+                heldOrderedDeliveries.push(() => {
+                  if (typeof listener === 'function') {
+                    listener(ev);
+                  } else {
+                    listener.handleEvent(ev);
+                  }
+                });
+                return;
+              }
+              if (typeof listener === 'function') {
+                listener(ev);
+              } else {
+                listener.handleEvent(ev);
+              }
+            };
+            return origAdd(type, wrapped, options);
+          }
+          return origAdd(type, listener, options);
+        }) as typeof dc.addEventListener;
+      };
+      const origCreateDC = pc.createDataChannel.bind(pc);
+      pc.createDataChannel = ((label: string, init?: RTCDataChannelInit) => {
+        const dc = origCreateDC(label, init);
+        wrapChannel(dc as unknown as RTCDataChannel);
+        return dc;
+      }) as typeof pc.createDataChannel;
+      const origPcAdd = pc.addEventListener.bind(pc);
+      pc.addEventListener = ((
+        type: string,
+        listener: EventListenerOrEventListenerObject,
+        options?: boolean | AddEventListenerOptions
+      ) => {
+        if (type === 'datachannel') {
+          const wrapped = (ev: Event) => {
+            const ch = (ev as RTCDataChannelEvent).channel;
+            if (ch) wrapChannel(ch);
+            if (typeof listener === 'function') {
+              listener(ev);
+            } else {
+              listener.handleEvent(ev);
+            }
+          };
+          return origPcAdd(type, wrapped, options);
+        }
+        return origPcAdd(type, listener, options);
+      }) as typeof pc.addEventListener;
+      return pc;
+    } as unknown as typeof BaseCarolPC;
+
+    const carolKeys = await generateUserKeyPair();
+    const carolForm = new FormData();
+    carolForm.set('username', 'fe-carol');
+    carolForm.set('password', 'supersecret');
+    carolForm.set('alias', 'Cathy');
+    carolForm.set('algorithm', carolKeys.algorithm);
+    carolForm.set('publicKeyJwk', JSON.stringify(carolKeys.publicKeyJwk));
+    carolForm.set('privateKeyJwk', JSON.stringify(carolKeys.privateKeyJwk));
+    expect(
+      (await carolUi.fetch(`${address}/api/register`, { method: 'POST', body: carolForm }))
+        .status
+    ).toBe(200);
+    const carolClock = new MockClock({ autoAdvance: false });
+    const carolSdk = new LobbyClient({
+      serverUrl: address,
+      fetch: carolNet.fetch.bind(carolNet),
+      WebSocket: carolNet.WebSocket,
+      RTCPeerConnection: WrappedCarolPC,
+      clock: carolClock.api(),
+      wsKeepaliveIntervalMs: 0,
+      autoStatsReporting: false,
+      maxFutureEventualOps: 2,
+    });
+    const carolAuthResp = await carolUi.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: `${baseUrl}/cb`,
+        base_url: baseUrl,
+        scope: 'profile rooms',
+      }),
+    });
+    expect(carolAuthResp.status).toBe(200);
+    const { code: carolCode } = (await carolAuthResp.json()) as { code: string };
+    await carolSdk.exchangeAuthCode({
+      code: carolCode,
+      redirectUri: `${baseUrl}/cb`,
+    });
+
+    const created = await alice.sdk.createRoom({
+      name: 'Future Eventual Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const carolRoom = await carolSdk.joinRoom({ roomId: created.id });
+
+    const defaults = {
+      round: 1,
+      x: 'init' as string | undefined,
+      bobReady: false,
+      pose: 0,
+      counter: 100,
+      overflowBag: {} as Record<string, number>,
+    };
+    const aliceState = aliceRoom.defineState(defaults);
+    const bobState = bobRoom.defineState(defaults);
+    const carolState = carolRoom.defineState(defaults);
+
+    const allIds = [aliceRoom.clientId, bobRoom.clientId, carolRoom.clientId];
+    await Promise.all([
+      aliceRoom.waitForMesh(allIds),
+      bobRoom.waitForMesh(allIds),
+      carolRoom.waitForMesh(allIds),
+    ]);
+    await Promise.all([aliceState.ready, bobState.ready, carolState.ready]);
+    await clock.advanceUntilIdle();
+
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    const seq0 = aliceState.lastSeq;
+    expect(bobState.lastSeq).toBe(seq0);
+    expect(carolState.lastSeq).toBe(seq0);
+
+    const carolObserved: Array<{
+      path: string;
+      consistency?: string;
+      value: unknown;
+      roundAtChange: number;
+    }> = [];
+    carolState.on((_node, change) => {
+      const k = change.path[0];
+      const val =
+        k === 'x'
+          ? carolState.x.get()
+          : k === 'round'
+            ? carolState.round.get()
+            : k === 'bobReady'
+              ? carolState.bobReady.get()
+              : k === 'pose'
+                ? carolState.pose.get()
+                : carolState.counter.get();
+      carolObserved.push({
+        path: change.path.join('.'),
+        consistency: change.consistency,
+        value: val,
+        roundAtChange: carolState.round.get(),
+      });
+    });
+
+    // Hold `ordered.event` in flight to Carol while Bob receives seq+1 and broadcasts
+    // eventual + transient updates on top of seq+1!
+    holdOrderedEventsToCarol = true;
+
+    const bobReacted = new Promise<void>((resolve) => {
+      const unsubBob = bobState.round.on(() => {
+        if (bobState.round.get() === 2) {
+          unsubBob();
+          void Promise.all([
+            bobState.eventual.x.set('from-eventual-on-seq-1'),
+            bobState.eventual.bobReady.set(true),
+            bobState.transient.pose.set(1),
+            bobState.transient.pose.set(2),
+            bobState.transient.pose.set(3),
+            bobState.transient.counter.add(5),
+          ]).then(() => resolve());
+        }
+      });
+    });
+
+    // Alice commits ordered transaction setting round=2, x='from-ordered-seq-1', counter=0.
+    await aliceState.ordered.transaction((tx) => {
+      tx.round.set(2);
+      tx.x.set('from-ordered-seq-1');
+      tx.counter.set(0);
+    });
+    await bobReacted;
+    await Promise.all([aliceState.flush(), bobState.flush()]);
+    // Deliver Bob's eventual & transient ops to Carol (without advancing past the 1s stall timer).
+    await clock.advanceBy(100);
+    await carolState.flush();
+
+    // 1. While Alice's ordered.event is still in flight, Carol HELD Bob's future eventual & transient ops!
+    expect(heldOrderedDeliveries.length).toBe(1);
+    expect(carolState.lastSeq).toBe(seq0);
+    expect(carolState.round.get()).toBe(1);
+    expect(carolState.x.get()).toBe('init');
+    expect(carolState.bobReady.get()).toBe(false);
+    expect(carolState.pose.get()).toBe(0);
+    expect(carolState.counter.get()).toBe(100);
+
+    // 2. Now deliver Alice's ordered.event to Carol!
+    holdOrderedEventsToCarol = false;
+    while (heldOrderedDeliveries.length > 0) {
+      heldOrderedDeliveries.shift()!();
+    }
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceState.flush(),
+      bobState.flush(),
+      carolState.flush(),
+    ]);
+
+    // Carol applied ordered FIRST, then drained eventual & coalesced transient ops!
+    const orderedXIdx = carolObserved.findIndex(
+      (e) => e.path === 'x' && e.consistency === 'ordered'
+    );
+    const eventualXIdx = carolObserved.findIndex(
+      (e) => e.path === 'x' && e.consistency === 'eventual'
+    );
+    const eventualReadyIdx = carolObserved.findIndex(
+      (e) => e.path === 'bobReady' && e.consistency === 'eventual'
+    );
+    const transientPoseChanges = carolObserved.filter(
+      (e) => e.path === 'pose' && e.consistency === 'transient'
+    );
+    expect(orderedXIdx).toBeGreaterThanOrEqual(0);
+    expect(eventualXIdx).toBeGreaterThan(orderedXIdx);
+    expect(eventualReadyIdx).toBeGreaterThan(orderedXIdx);
+    expect(carolObserved[eventualReadyIdx].roundAtChange).toBe(2);
+    // Transient pose burst (1, 2, 3) coalesced to a single latest update (3) on round 2!
+    expect(transientPoseChanges.map((e) => e.value)).toEqual([3]);
+    expect(transientPoseChanges[0].roundAtChange).toBe(2);
+
+    // 3. All three peers converged identically — Carol did NOT lose Bob's eventual write on `x`,
+    //    AND Carol computed transient counter.add(5) on top of the ordered reset (0 + 5 = 5, not 105)!
+    expect(aliceState.round.get()).toBe(2);
+    expect(bobState.round.get()).toBe(2);
+    expect(carolState.round.get()).toBe(2);
+    expect(aliceState.x.get()).toBe('from-eventual-on-seq-1');
+    expect(bobState.x.get()).toBe('from-eventual-on-seq-1');
+    expect(carolState.x.get()).toBe('from-eventual-on-seq-1');
+    expect(aliceState.bobReady.get()).toBe(true);
+    expect(bobState.bobReady.get()).toBe(true);
+    expect(carolState.bobReady.get()).toBe(true);
+    expect(aliceState.pose.get()).toBe(3);
+    expect(bobState.pose.get()).toBe(3);
+    expect(carolState.pose.get()).toBe(3);
+    expect(aliceState.counter.get()).toBe(5);
+    expect(bobState.counter.get()).toBe(5);
+    expect(carolState.counter.get()).toBe(5);
+
+    // 4. Same check for ordered `delete` followed by eventual recreate on the new seq!
+    holdOrderedEventsToCarol = true;
+    const bobReactedDelete = new Promise<void>((resolve) => {
+      const unsubBob = bobState.x.on((_n, ch) => {
+        if (ch.consistency === 'ordered' && ch.op === 'delete') {
+          unsubBob();
+          void bobState.eventual.x
+            .set('recreated-after-delete')
+            .then(() => resolve());
+        }
+      });
+    });
+    await aliceState.ordered.x.delete();
+    await bobReactedDelete;
+    await clock.advanceBy(100);
+    await carolState.flush();
+    // Held while delete is still in flight!
+    expect(heldOrderedDeliveries.length).toBe(1);
+    expect(carolState.x.get()).toBe('from-eventual-on-seq-1');
+
+    // Deliver ordered delete -> drains eventual recreate cleanly!
+    holdOrderedEventsToCarol = false;
+    while (heldOrderedDeliveries.length > 0) {
+      heldOrderedDeliveries.shift()!();
+    }
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceState.flush(),
+      bobState.flush(),
+      carolState.flush(),
+    ]);
+
+    expect(aliceState.x.get()).toBe('recreated-after-delete');
+    expect(bobState.x.get()).toBe('recreated-after-delete');
+    expect(carolState.x.get()).toBe('recreated-after-delete');
+
+    // 5. If an ordered.event is lost completely while a future eventual op is held,
+    //    advancing Carol's clock past the 1s stall timeout triggers snapshot recovery and drains it!
+    holdOrderedEventsToCarol = true;
+    const bobReactedLost = new Promise<void>((resolve) => {
+      const unsubBob = bobState.round.on(() => {
+        if (bobState.round.get() === 3) {
+          unsubBob();
+          void bobState.eventual.x
+            .set('drained-after-snapshot-recovery')
+            .then(() => resolve());
+        }
+      });
+    });
+    await aliceState.ordered.round.set(3);
+    await bobReactedLost;
+    await clock.advanceUntilIdle();
+    await carolState.flush();
+    // Drop the held ordered.event permanently (simulating a missed ordered event).
+    expect(heldOrderedDeliveries.length).toBe(1);
+    heldOrderedDeliveries.length = 0;
+    holdOrderedEventsToCarol = false;
+    expect(carolState.round.get()).toBe(2);
+    expect(carolState.x.get()).toBe('recreated-after-delete');
+
+    // Stall timer fires at 1000ms -> Carol requests snapshot from Alice -> catches up & drains!
+    await carolClock.advanceBy(1_000);
+    await clock.advanceUntilIdle();
+    await carolState.flush();
+    expect(carolState.round.get()).toBe(3);
+    expect(carolState.x.get()).toBe('drained-after-snapshot-recovery');
+
+    // 6. Buffer cap overflow recovery: Carol has maxFutureEventualOps=2. While ordered.event
+    //    AND snapshot_response from Alice are held, Bob emits 6 eventual ops (exceeding cap=2).
+    //    When ordered.event arrives at Carol, Carol automatically syncs from Bob and recovers ALL 6!
+    holdOrderedEventsToCarol = true;
+    const bobReactedOverflow = new Promise<void>((resolve) => {
+      const unsubBob = bobState.round.on(() => {
+        if (bobState.round.get() === 4) {
+          unsubBob();
+          void Promise.all([
+            bobState.eventual.overflowBag.k1.set(1),
+            bobState.eventual.overflowBag.k2.set(2),
+            bobState.eventual.overflowBag.k3.set(3),
+            bobState.eventual.overflowBag.k4.set(4),
+            bobState.eventual.overflowBag.k5.set(5),
+            bobState.eventual.overflowBag.k6.set(6),
+          ]).then(() => resolve());
+        }
+      });
+    });
+    await aliceState.ordered.round.set(4);
+    await bobReactedOverflow;
+    await clock.advanceUntilIdle();
+    await carolState.flush();
+    // Overflow did NOT trigger an eager sync before Carol reached round 4's ordered seq!
+    expect(heldOrderedDeliveries.length).toBe(1);
+    expect(carolState.round.get()).toBe(3);
+    expect(carolState.overflowBag.get()).toEqual({});
+
+    // Release held ordered.event -> Carol reaches round 4, drains k1..k2, syncs from Bob, and recovers ALL 6 keys!
+    holdOrderedEventsToCarol = false;
+    while (heldOrderedDeliveries.length > 0) {
+      heldOrderedDeliveries.shift()!();
+    }
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceState.flush(),
+      bobState.flush(),
+      carolState.flush(),
+    ]);
+
+    expect(carolState.round.get()).toBe(4);
+    expect(carolState.overflowBag.get()).toEqual({
+      k1: 1,
+      k2: 2,
+      k3: 3,
+      k4: 4,
+      k5: 5,
+      k6: 6,
+    });
 
     await Promise.all([aliceRoom.leave(), bobRoom.leave(), carolRoom.leave()]);
     await server.close();

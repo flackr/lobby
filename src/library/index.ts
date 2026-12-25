@@ -334,6 +334,7 @@ export interface LobbyClientConfig {
   maxReconnectAttempts?: number;
   reconnectStepTimeoutMs?: number;
   maxUnpersistedEvents?: number;
+  maxFutureEventualOps?: number;
   broadcasterConnectWatchdogMs?: number;
   backgroundHandoffDelayMs?: number;
   isDocumentHidden?: () => boolean;
@@ -635,6 +636,7 @@ export class LobbyRoom {
     maxReconnectAttempts: number;
     reconnectStepTimeoutMs: number;
     maxUnpersistedEvents?: number;
+    maxFutureEventualOps?: number;
     broadcasterConnectWatchdogMs: number;
     backgroundHandoffDelayMs: number;
     isDocumentHidden?: () => boolean;
@@ -1072,6 +1074,7 @@ export class LobbyRoom {
           }
         },
         maxUnpersistedEvents: params.maxUnpersistedEvents,
+        maxFutureEventualOps: params.maxFutureEventualOps,
         snapshotIntervalMs: params.snapshotIntervalMs,
         snapshotEventThreshold: params.snapshotEventThreshold,
         autoSnapshotTimer: params.autoSnapshotTimer,
@@ -3970,6 +3973,7 @@ export class LobbyClient {
   #maxReconnectAttempts: number;
   #reconnectStepTimeoutMs: number;
   #maxUnpersistedEvents?: number;
+  #maxFutureEventualOps?: number;
   #broadcasterConnectWatchdogMs: number;
   #backgroundHandoffDelayMs: number;
   #isDocumentHidden?: () => boolean;
@@ -4047,6 +4051,7 @@ export class LobbyClient {
       config.reconnectStepTimeoutMs ??
       (typeof window !== 'undefined' ? 8_000 : 0);
     this.#maxUnpersistedEvents = config.maxUnpersistedEvents;
+    this.#maxFutureEventualOps = config.maxFutureEventualOps;
     this.#broadcasterConnectWatchdogMs =
       config.broadcasterConnectWatchdogMs ??
       (typeof window !== 'undefined' ? 5_000 : 0);
@@ -4842,6 +4847,7 @@ export class LobbyClient {
       maxReconnectAttempts: this.#maxReconnectAttempts,
       reconnectStepTimeoutMs: this.#reconnectStepTimeoutMs,
       maxUnpersistedEvents: this.#maxUnpersistedEvents,
+      maxFutureEventualOps: this.#maxFutureEventualOps,
       broadcasterConnectWatchdogMs: this.#broadcasterConnectWatchdogMs,
       backgroundHandoffDelayMs: this.#backgroundHandoffDelayMs,
       isDocumentHidden: this.#isDocumentHidden,

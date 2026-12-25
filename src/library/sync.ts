@@ -298,6 +298,7 @@ export interface SharedStateHost {
   isServerWsConnected?: () => boolean;
   onPersistenceDesync?: () => void;
   maxUnpersistedEvents?: number;
+  maxFutureEventualOps?: number;
   snapshotIntervalMs?: number;
   snapshotEventThreshold?: number;
   autoSnapshotTimer?: boolean;
@@ -1051,6 +1052,15 @@ function clearTransientSubtree(
   }
 }
 
+const MAX_FUTURE_EVENTUAL_OPS = 2_000;
+const MAX_FUTURE_TRANSIENT_OPS = 500;
+const FUTURE_OP_STALL_TIMEOUT_MS = 1_000;
+
+interface FutureTransientBucket {
+  latestByPath: Map<string, { op: StateOpPayload; meta: StateChangeMeta }>;
+  ordered: Array<{ op: StateOpPayload; meta: StateChangeMeta }>;
+}
+
 export class SharedState {
   #host: SharedStateHost;
   #root: StateTreeNode = createEmptyNode();
@@ -1064,9 +1074,21 @@ export class SharedState {
   #unpersistedEvents: Map<number, OrderedEventWire> = new Map();
   #unpersistedOverflowed: boolean = false;
   #maxUnpersistedEvents: number = 500;
+  #maxFutureEventualOps: number = MAX_FUTURE_EVENTUAL_OPS;
   #persistenceBlocked: boolean = false;
   #flushScheduled: boolean = false;
   #appliedEventualOps: Set<string> = new Set();
+  #futureEventualOps: Map<
+    number,
+    Array<{ op: StateOpPayload; meta: StateChangeMeta }>
+  > = new Map();
+  #futureEventualOpIds: Set<string> = new Set();
+  #futureEventualOpCount: number = 0;
+  #overflowedEventualPeers: Map<string, number> = new Map();
+  #futureTransientOps: Map<number, FutureTransientBucket> = new Map();
+  #futureTransientOpCount: number = 0;
+  #futureOpStallTimerId: number | null = null;
+  #futureOpFallbackPeerId: string | null = null;
   #pendingConfirmations: Map<string, PendingOrderedConfirmation> = new Map();
   #pendingEventualOps: EventualOpWire[] = [];
   #reconnecting: boolean = false;
@@ -1099,6 +1121,10 @@ export class SharedState {
   ) {
     this.#host = host;
     this.#maxUnpersistedEvents = Math.max(1, host.maxUnpersistedEvents ?? 500);
+    this.#maxFutureEventualOps = Math.max(
+      1,
+      host.maxFutureEventualOps ?? MAX_FUTURE_EVENTUAL_OPS
+    );
     this.#root.kind = 'object';
     this.#root.children = new Map();
     if (defaults) {
@@ -2509,6 +2535,7 @@ export class SharedState {
       this.#hydrateFromServerRecords(snapshot, events, false);
       this.#persistedSeq = Math.max(this.#persistedSeq, effectiveServerLastSeq);
       this.#lastSeq = Math.max(this.#lastSeq, effectiveServerLastSeq);
+      this.#drainFutureOps();
 
       const hasSnapshotState = Boolean(
         snapshot?.event_data &&
@@ -2702,6 +2729,14 @@ export class SharedState {
     }
     this.#pendingConfirmations.clear();
     this.#pendingEventualOps = [];
+    this.#futureEventualOps.clear();
+    this.#futureEventualOpIds.clear();
+    this.#futureEventualOpCount = 0;
+    this.#overflowedEventualPeers.clear();
+    this.#futureTransientOps.clear();
+    this.#futureTransientOpCount = 0;
+    this.#futureOpFallbackPeerId = null;
+    this.#clearFutureOpStallTimer();
     this.#committedOrderedEvents.clear();
     this.#unpersistedEvents.clear();
     this.#unpersistedOverflowed = false;
@@ -3500,6 +3535,25 @@ export class SharedState {
       ) {
         return { applied: false };
       }
+      if (
+        isOrdered &&
+        existingNode?.writeStamp &&
+        compareVersion(existingNode.writeStamp, stamp) > 0
+      ) {
+        const decoded = decodeWireValue(op.value);
+        if (!isPlainObject(decoded) && !Array.isArray(decoded) && !isSet(decoded)) {
+          // A causally newer eventual write on top of this same (or later) seq
+          // already merged (e.g. via crdt.sync); advance orderedSeq without
+          // clobbering the newer primitive value.
+          const chain = this.#ensurePathNodes(op.path);
+          const node = chain[chain.length - 1];
+          if (stamp.seq > node.orderedSeq) {
+            node.orderedSeq = stamp.seq;
+          }
+          this.#updateTrackingUp(chain, stamp);
+          return { applied: false };
+        }
+      }
       const chain = this.#ensurePathNodes(op.path);
       const node = chain[chain.length - 1];
       this.#populateNodeFromValue(node, op.value, stamp, isOrdered, op.opId);
@@ -3513,6 +3567,19 @@ export class SharedState {
         effectiveWriteStamp &&
         compareVersion(stamp, effectiveWriteStamp) <= 0
       ) {
+        return { applied: false };
+      }
+      if (
+        isOrdered &&
+        existingNode?.writeStamp &&
+        compareVersion(existingNode.writeStamp, stamp) > 0
+      ) {
+        const chain = this.#ensurePathNodes(op.path);
+        const node = chain[chain.length - 1];
+        if (stamp.seq > node.orderedSeq) {
+          node.orderedSeq = stamp.seq;
+        }
+        this.#updateTrackingUp(chain, stamp);
         return { applied: false };
       }
       const chain = this.#ensurePathNodes(op.path);
@@ -3992,6 +4059,258 @@ export class SharedState {
     return this.#applyCommittedOp(op, stamp, false, meta).applied;
   }
 
+  #bufferFutureEventualOp(
+    op: StateOpPayload,
+    meta: StateChangeMeta,
+    fromClientId: string
+  ): void {
+    if (
+      this.#appliedEventualOps.has(op.opId) ||
+      this.#futureEventualOpIds.has(op.opId)
+    ) {
+      return;
+    }
+    if (this.#futureEventualOpCount >= this.#maxFutureEventualOps) {
+      let maxSeq = -1;
+      for (const seq of this.#futureEventualOps.keys()) {
+        if (seq > maxSeq) maxSeq = seq;
+      }
+      if (op.baseSeq >= maxSeq) {
+        this.#recordEventualOverflow(fromClientId, op.baseSeq);
+        return;
+      }
+      const maxBucket = this.#futureEventualOps.get(maxSeq);
+      const dropped = maxBucket?.pop();
+      if (dropped) {
+        this.#futureEventualOpIds.delete(dropped.op.opId);
+        this.#futureEventualOpCount -= 1;
+        this.#recordEventualOverflow(
+          dropped.meta.fromClientId ?? fromClientId,
+          dropped.op.baseSeq
+        );
+      }
+      if (maxBucket && maxBucket.length === 0) {
+        this.#futureEventualOps.delete(maxSeq);
+      }
+    }
+    let bucket = this.#futureEventualOps.get(op.baseSeq);
+    if (!bucket) {
+      bucket = [];
+      this.#futureEventualOps.set(op.baseSeq, bucket);
+    }
+    bucket.push({ op, meta });
+    this.#futureEventualOpIds.add(op.opId);
+    this.#futureEventualOpCount += 1;
+    this.#futureOpFallbackPeerId = fromClientId;
+    this.#scheduleFutureOpStallCheck();
+  }
+
+  #recordEventualOverflow(peerId: string, baseSeq: number): void {
+    // Track the lowest dropped baseSeq per peer and defer requesting a sync
+    // until our ordered lastSeq actually reaches that seq. That guarantees full
+    // recovery for legitimate bursts once we reach that seq, while avoiding
+    // unnecessary syncs if a buggy peer floods bogus unreachable future seqs.
+    const prev = this.#overflowedEventualPeers.get(peerId);
+    if (prev === undefined || baseSeq < prev) {
+      this.#overflowedEventualPeers.set(peerId, baseSeq);
+    }
+  }
+
+  #bufferFutureTransientOp(
+    op: StateOpPayload,
+    meta: StateChangeMeta,
+    fromClientId: string
+  ): void {
+    let bucket = this.#futureTransientOps.get(op.baseSeq);
+    if (op.op === 'set' || op.op === 'delete') {
+      const key = encodePath(op.path);
+      const existing = bucket?.latestByPath.get(key);
+      if (existing) {
+        if (compareHlc(op.hlc, existing.op.hlc) > 0) {
+          bucket!.latestByPath.set(key, { op, meta });
+        }
+        this.#futureOpFallbackPeerId = fromClientId;
+        this.#scheduleFutureOpStallCheck();
+        return;
+      }
+    }
+    if (this.#futureTransientOpCount >= MAX_FUTURE_TRANSIENT_OPS) {
+      let maxSeq = -1;
+      for (const seq of this.#futureTransientOps.keys()) {
+        if (seq > maxSeq) maxSeq = seq;
+      }
+      if (op.baseSeq >= maxSeq) {
+        return;
+      }
+      const maxBucket = this.#futureTransientOps.get(maxSeq);
+      if (maxBucket) {
+        if (maxBucket.ordered.length > 0) {
+          maxBucket.ordered.pop();
+          this.#futureTransientOpCount -= 1;
+        } else if (maxBucket.latestByPath.size > 0) {
+          const firstKey = maxBucket.latestByPath.keys().next().value;
+          if (firstKey !== undefined) {
+            maxBucket.latestByPath.delete(firstKey);
+            this.#futureTransientOpCount -= 1;
+          }
+        }
+        if (
+          maxBucket.ordered.length === 0 &&
+          maxBucket.latestByPath.size === 0
+        ) {
+          this.#futureTransientOps.delete(maxSeq);
+        }
+      }
+    }
+    if (!bucket) {
+      bucket = { latestByPath: new Map(), ordered: [] };
+      this.#futureTransientOps.set(op.baseSeq, bucket);
+    }
+    if (op.op === 'set' || op.op === 'delete') {
+      bucket.latestByPath.set(encodePath(op.path), { op, meta });
+    } else {
+      bucket.ordered.push({ op, meta });
+    }
+    this.#futureTransientOpCount += 1;
+    this.#futureOpFallbackPeerId = fromClientId;
+    this.#scheduleFutureOpStallCheck();
+  }
+
+  #clearFutureOpStallTimer(): void {
+    if (this.#futureOpStallTimerId !== null) {
+      this.#host.clock.clearTimeout(this.#futureOpStallTimerId);
+      this.#futureOpStallTimerId = null;
+    }
+  }
+
+  #scheduleFutureOpStallCheck(): void {
+    if (
+      this.#destroyed ||
+      this.#futureOpStallTimerId !== null ||
+      (this.#futureEventualOps.size === 0 &&
+        this.#futureTransientOps.size === 0)
+    ) {
+      return;
+    }
+    this.#futureOpStallTimerId = this.#host.clock.setTimeout(() => {
+      this.#futureOpStallTimerId = null;
+      if (
+        this.#destroyed ||
+        (this.#futureEventualOps.size === 0 &&
+          this.#futureTransientOps.size === 0)
+      ) {
+        return;
+      }
+      const broadcasterId = this.#host.getBroadcasterClientId();
+      const target =
+        broadcasterId &&
+        broadcasterId !== this.#host.localClientId &&
+        this.#host.mesh.isPeerReady(broadcasterId)
+          ? broadcasterId
+          : this.#futureOpFallbackPeerId &&
+              this.#futureOpFallbackPeerId !== this.#host.localClientId &&
+              this.#host.mesh.isPeerReady(this.#futureOpFallbackPeerId)
+            ? this.#futureOpFallbackPeerId
+            : null;
+      if (target) {
+        const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
+        this.#host.mesh.sendTo(target, 'ordered', req);
+      }
+    }, FUTURE_OP_STALL_TIMEOUT_MS);
+  }
+
+  #drainFutureOps(): void {
+    if (
+      this.#futureEventualOps.size === 0 &&
+      this.#futureTransientOps.size === 0 &&
+      this.#overflowedEventualPeers.size === 0
+    ) {
+      return;
+    }
+    const readySeqSet = new Set<number>();
+    for (const seq of this.#futureEventualOps.keys()) {
+      if (seq <= this.#lastSeq) {
+        readySeqSet.add(seq);
+      }
+    }
+    for (const seq of this.#futureTransientOps.keys()) {
+      if (seq <= this.#lastSeq) {
+        readySeqSet.add(seq);
+      }
+    }
+    const readySeqs = Array.from(readySeqSet).sort((a, b) => a - b);
+    for (const seq of readySeqs) {
+      const evBucket = this.#futureEventualOps.get(seq);
+      if (evBucket) {
+        this.#futureEventualOps.delete(seq);
+        evBucket.sort((a, b) => compareHlc(a.op.hlc, b.op.hlc));
+        for (const entry of evBucket) {
+          this.#futureEventualOpIds.delete(entry.op.opId);
+          this.#futureEventualOpCount = Math.max(
+            0,
+            this.#futureEventualOpCount - 1
+          );
+          this.#applyEventualOp(entry.op, entry.meta);
+        }
+      }
+      const trBucket = this.#futureTransientOps.get(seq);
+      if (trBucket) {
+        this.#futureTransientOps.delete(seq);
+        const entries = [
+          ...trBucket.latestByPath.values(),
+          ...trBucket.ordered,
+        ];
+        entries.sort((a, b) => compareHlc(a.op.hlc, b.op.hlc));
+        this.#futureTransientOpCount = Math.max(
+          0,
+          this.#futureTransientOpCount - entries.length
+        );
+        for (const entry of entries) {
+          this.#applyTransientOp(entry.op, entry.meta);
+        }
+      }
+    }
+
+    // If any future eventual ops were dropped at the buffer cap for a seq we have
+    // now reached, request a full snapshot merge from the affected peer(s) (or
+    // broadcaster fallback) so every dropped eventual op is guaranteed to recover.
+    if (this.#overflowedEventualPeers.size > 0) {
+      let requestedBroadcasterFallback = false;
+      for (const [peerId, droppedSeq] of Array.from(
+        this.#overflowedEventualPeers.entries()
+      )) {
+        if (droppedSeq > this.#lastSeq) continue;
+        this.#overflowedEventualPeers.delete(peerId);
+        if (
+          peerId !== this.#host.localClientId &&
+          this.#host.mesh.isPeerReady(peerId)
+        ) {
+          const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
+          this.#host.mesh.sendTo(peerId, 'ordered', req);
+        } else if (!requestedBroadcasterFallback) {
+          const broadcasterId = this.#host.getBroadcasterClientId();
+          if (
+            broadcasterId &&
+            broadcasterId !== this.#host.localClientId &&
+            this.#host.mesh.isPeerReady(broadcasterId)
+          ) {
+            requestedBroadcasterFallback = true;
+            const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
+            this.#host.mesh.sendTo(broadcasterId, 'ordered', req);
+          }
+        }
+      }
+    }
+
+    if (
+      this.#futureEventualOps.size === 0 &&
+      this.#futureTransientOps.size === 0
+    ) {
+      this.#clearFutureOpStallTimer();
+      this.#futureOpFallbackPeerId = null;
+    }
+  }
+
   #applyTransientOp(op: StateOpPayload, meta: StateChangeMeta): boolean {
     if (op.op === 'batch') {
       let any = false;
@@ -4440,6 +4759,8 @@ export class SharedState {
         this.#resolvePersistedConfirmations();
       }
     }
+
+    this.#drainFutureOps();
   }
 
   #resolvePersistedConfirmations(): void {
@@ -4528,6 +4849,7 @@ export class SharedState {
       );
       this.#persistedSeq = Math.max(this.#persistedSeq, data.seq);
     }
+    this.#drainFutureOps();
   }
 
   #applySnapshot(
@@ -4553,6 +4875,7 @@ export class SharedState {
       { op: 'snapshot', source, seq: snapshot.lastSeq },
       true
     );
+    this.#drainFutureOps();
   }
 
   #mergeSnapshot(
@@ -4577,6 +4900,7 @@ export class SharedState {
         );
       }
     }
+    this.#drainFutureOps();
   }
 
   #mergeListRecords(
@@ -4935,7 +5259,7 @@ export class SharedState {
         const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
         if (!valid || this.#destroyed) return;
         const op = msg.envelope.payload;
-        this.#applyEventualOp(op, {
+        const meta: StateChangeMeta = {
           op: op.op,
           source: 'remote',
           consistency: 'eventual',
@@ -4946,12 +5270,17 @@ export class SharedState {
           ...(op.value !== undefined
             ? { value: decodeWireValue(op.value) }
             : {}),
-        });
+        };
+        if (op.baseSeq > this.#lastSeq) {
+          this.#bufferFutureEventualOp(op, meta, fromClientId);
+          return;
+        }
+        this.#applyEventualOp(op, meta);
         return;
       }
       case 'transient.op': {
         const op = msg.op;
-        this.#applyTransientOp(op, {
+        const meta: StateChangeMeta = {
           op: op.op,
           source: 'remote',
           consistency: 'transient',
@@ -4962,7 +5291,12 @@ export class SharedState {
           ...(op.value !== undefined
             ? { value: decodeWireValue(op.value) }
             : {}),
-        });
+        };
+        if (op.baseSeq > this.#lastSeq) {
+          this.#bufferFutureTransientOp(op, meta, fromClientId);
+          return;
+        }
+        this.#applyTransientOp(op, meta);
         return;
       }
       case 'crdt.sync': {
