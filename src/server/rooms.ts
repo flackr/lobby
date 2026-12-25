@@ -27,6 +27,8 @@ export interface RoomsHandlerConfig {
   db: PGInterface;
   defaultBaseUrlApproval: ApprovalLevel;
   defaultTurnPolicy?: TurnPolicy;
+  /** Optional room code generator override (defaults to cryptographic 6-char generator). */
+  generateRoomCode?: () => string;
 }
 
 export interface CreateRoomInput {
@@ -53,6 +55,18 @@ export interface RoomActionResult<T = RoomSummary> {
 
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const ROOM_CODE_LENGTH = 6;
+const MAX_AUTO_CODE_ATTEMPTS = 8;
+
+function isUniqueViolationError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const pgCode = (err as { code?: unknown }).code;
+  if (pgCode === '23505') return true;
+  const msg = (err as { message?: unknown }).message;
+  return (
+    typeof msg === 'string' &&
+    /duplicate key value violates unique constraint/i.test(msg)
+  );
+}
 
 function generateRoomCode(): string {
   const bytes = randomBytes(ROOM_CODE_LENGTH);
@@ -464,11 +478,14 @@ export class RoomsHandler {
       };
     }
 
-    const code =
+    const explicitCode =
       input.code && input.code.trim().length > 0
         ? input.code.trim().toUpperCase()
-        : generateRoomCode();
-    if (code.length > 100 || !/^[A-Z0-9_-]+$/.test(code)) {
+        : null;
+    if (
+      explicitCode !== null &&
+      (explicitCode.length > 100 || !/^[A-Z0-9_-]+$/.test(explicitCode))
+    ) {
       return {
         resultCode: 400,
         message: 'Invalid room code',
@@ -486,29 +503,53 @@ export class RoomsHandler {
       };
     }
 
-    let room: RoomSummary;
-    try {
-      const insertResult = await this.#config.db.query<RoomSummary>(
-        `INSERT INTO rooms (code, creator_user_id, url, base_url, name, description, visibility, persistence_mode)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         RETURNING id, code, creator_user_id, url, base_url, name, description,
-                   visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
-        [
-          code,
-          session.user_id,
-          roomUrl,
-          baseUrl,
-          name,
-          input.description ?? null,
-          visibility,
-          persistenceMode,
-        ]
-      );
-      room = normalizeRoomRow(insertResult.rows[0]);
-    } catch {
+    const codeGenerator = this.#config.generateRoomCode ?? generateRoomCode;
+    const maxAttempts = explicitCode !== null ? 1 : MAX_AUTO_CODE_ATTEMPTS;
+    let room: RoomSummary | null = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const code = explicitCode ?? codeGenerator().trim().toUpperCase();
+      if (code.length === 0 || code.length > 100 || !/^[A-Z0-9_-]+$/.test(code)) {
+        return {
+          resultCode: 400,
+          message: 'Invalid room code',
+        };
+      }
+      try {
+        const insertResult = await this.#config.db.query<RoomSummary>(
+          `INSERT INTO rooms (code, creator_user_id, url, base_url, name, description, visibility, persistence_mode)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+           RETURNING id, code, creator_user_id, url, base_url, name, description,
+                     visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
+          [
+            code,
+            session.user_id,
+            roomUrl,
+            baseUrl,
+            name,
+            input.description ?? null,
+            visibility,
+            persistenceMode,
+          ]
+        );
+        room = normalizeRoomRow(insertResult.rows[0]);
+        break;
+      } catch (err) {
+        if (!isUniqueViolationError(err)) {
+          throw err;
+        }
+        if (explicitCode !== null) {
+          return {
+            resultCode: 409,
+            message: 'Room code already exists for this base_url',
+          };
+        }
+      }
+    }
+
+    if (!room) {
       return {
         resultCode: 409,
-        message: 'Room code already exists for this base_url',
+        message: 'Unable to allocate a unique room code for this base_url',
       };
     }
 

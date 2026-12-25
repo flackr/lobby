@@ -853,4 +853,68 @@ describe('friends, base_url approval policies & room management', () => {
 
     await server.close();
   });
+
+  test('Retries auto-generated room codes on unique collision while rejecting explicit duplicates', async () => {
+    await lobbyDb.initialized;
+    const { RoomsHandler } = await import('../../src/server/rooms.ts');
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+
+    try {
+      const uiClient = world.createClient();
+      await registerAndGetUser(uiClient, address, 'retry-code-user', 'Alice');
+      const userRow = await lobbyDb.query<{ id: number }>(
+        `SELECT id FROM users WHERE username = $1;`,
+        ['retry-code-user']
+      );
+      const userId = userRow.rows[0].id;
+
+      const generated = ['DUP111', 'DUP111', 'DUP111', 'UNIQ22'];
+      let idx = 0;
+      const roomsHandler = new RoomsHandler({
+        db: lobbyDb,
+        defaultBaseUrlApproval: 'p2p_only',
+        generateRoomCode: () => generated[Math.min(idx++, generated.length - 1)],
+      });
+
+      const session = {
+        id: 999,
+        user_id: userId,
+        url: 'https://retry-code.example',
+        scopes: ['rooms'] as const,
+        created_at: new Date(),
+        updated_at: new Date(),
+        active_ip_address: '10.0.0.1',
+      };
+
+      const first = await roomsHandler.createRoom(
+        session as unknown as Parameters<typeof roomsHandler.createRoom>[0],
+        { name: 'Room 1', persistenceMode: 'p2p_only' }
+      );
+      expect(first.resultCode).toBe(200);
+      expect(first.data?.code).toBe('DUP111');
+
+      // Next auto-generated creation collides twice on DUP111, retries, and succeeds with UNIQ22!
+      const second = await roomsHandler.createRoom(
+        session as unknown as Parameters<typeof roomsHandler.createRoom>[0],
+        { name: 'Room 2', persistenceMode: 'p2p_only' }
+      );
+      expect(second.resultCode).toBe(200);
+      expect(second.data?.code).toBe('UNIQ22');
+      expect(idx).toBe(4);
+
+      // Explicit duplicate code still fails immediately with 409.
+      const dupExplicit = await roomsHandler.createRoom(
+        session as unknown as Parameters<typeof roomsHandler.createRoom>[0],
+        { name: 'Room 3', code: 'DUP111', persistenceMode: 'p2p_only' }
+      );
+      expect(dupExplicit.resultCode).toBe(409);
+    } finally {
+      await server.close();
+    }
+  });
 });
