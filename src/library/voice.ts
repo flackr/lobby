@@ -2,6 +2,7 @@ import type {
   AnalyserNodeLike,
   AudioContextLike,
   AudioNodeLike,
+  BiquadFilterNodeLike,
   ClockAPI,
   GainNodeLike,
   MediaStreamLike,
@@ -15,7 +16,39 @@ import type { PeerMesh } from './mesh.ts';
 import { isReportServerTurnRelayed } from './rtc_stats.ts';
 
 export type VoiceTransmissionMode = 'open' | 'push-to-talk' | 'voice-activity';
+export type VadMode = 'auto' | 'manual';
 export type SpatialDistanceModel = 'linear' | 'inverse' | 'exponential';
+
+export interface AdaptiveVadConfig {
+  /** Hold time (ms) to keep gate open after speech drops below close threshold (default 300). */
+  holdMs?: number;
+  /** Minimum open threshold floor so near-zero electrical hum does not chatter (default 0.0035). */
+  minOpenThreshold?: number;
+  /** Maximum open threshold ceiling so noisy rooms remain speakable (default 0.18). */
+  maxOpenThreshold?: number;
+  /** Multiplier applied to estimated noiseFloor for open threshold (default 2.4). */
+  openMultiplier?: number;
+  /** Additive margin for open threshold (default 0.0025). */
+  openMargin?: number;
+  /** Multiplier applied to estimated noiseFloor for close threshold (default 1.65). */
+  closeMultiplier?: number;
+  /** Additive margin for close threshold (default 0.0012). */
+  closeMargin?: number;
+  /** Continuous onset duration (ms) required for moderate signals to ignore brief clicks (default 45). */
+  onsetMs?: number;
+  /** Strong signal factor (>= openThreshold * strongOnsetFactor opens immediately, default 2.5). */
+  strongOnsetFactor?: number;
+  /** Continuous open duration (ms) before steady-noise minimum-statistics recovery engages (default 3000). */
+  stuckOpenMs?: number;
+}
+
+export interface AdaptiveVadSample {
+  level: number;
+  active: boolean;
+  openThreshold: number;
+  closeThreshold: number;
+  noiseFloor: number;
+}
 export type VoiceConnectionState =
   | 'idle'
   | 'new'
@@ -95,6 +128,7 @@ export interface VoiceConnectOptions {
   receiveOnly?: boolean;
   stream?: MediaStreamLike;
   audioConstraints?: boolean | MediaTrackConstraints;
+  vadMode?: VadMode;
   vadThreshold?: number;
   vadHoldMs?: number;
   vadIntervalMs?: number;
@@ -196,7 +230,7 @@ type VoiceWireMessage =
 
 export interface VoiceEventMap {
   statechange: () => void;
-  level: (level: number, speaking: boolean) => void;
+  level: (level: number, speaking: boolean, effectiveThreshold: number) => void;
   participants: (participants: VoicePeerState[]) => void;
   peertrack: (clientId: string, stream: MediaStreamLike) => void;
   peerconnectionlost: (clientId: string, state: VoiceConnectionState) => void;
@@ -433,6 +467,193 @@ function createDefaultAudioContext(): AudioContextLike | null {
   return new ctor();
 }
 
+/**
+ * Adaptive Voice Activity Detection (Auto-VAD) tracker.
+ *
+ * Continuously estimates the ambient room noise floor using asymmetric
+ * continuous-time exponential smoothing (fast decay down, slow rise when idle)
+ * plus minimum-statistics recovery if steady background noise (e.g. a fan or AC)
+ * turns on mid-call. Uses hysteresis (higher open threshold, lower close
+ * threshold) and a short onset guard so brief clicks/key-taps don't chatter
+ * while quiet microphones in quiet rooms trigger cleanly without manual tuning.
+ */
+export class AdaptiveVadTracker {
+  #holdMs: number;
+  #minOpenThreshold: number;
+  #maxOpenThreshold: number;
+  #openMultiplier: number;
+  #openMargin: number;
+  #closeMultiplier: number;
+  #closeMargin: number;
+  #onsetMs: number;
+  #strongOnsetFactor: number;
+  #stuckOpenMs: number;
+
+  #initialized: boolean = false;
+  #noiseFloor: number = 0.002;
+  #openMinRms: number = 0.002;
+  #active: boolean = false;
+  #lastSampleMs: number | null = null;
+  #lastAboveMs: number = -Infinity;
+  #onsetStartMs: number | null = null;
+  #continuousOpenMs: number = 0;
+
+  constructor(config: AdaptiveVadConfig = {}) {
+    this.#holdMs = Math.max(0, config.holdMs ?? 300);
+    this.#minOpenThreshold = clamp(config.minOpenThreshold ?? 0.0035, 0.0005, 0.5);
+    this.#maxOpenThreshold = clamp(
+      config.maxOpenThreshold ?? 0.18,
+      this.#minOpenThreshold,
+      1
+    );
+    this.#openMultiplier = Math.max(1.1, config.openMultiplier ?? 2.4);
+    this.#openMargin = Math.max(0, config.openMargin ?? 0.0025);
+    this.#closeMultiplier = Math.max(1.0, config.closeMultiplier ?? 1.65);
+    this.#closeMargin = Math.max(0, config.closeMargin ?? 0.0012);
+    this.#onsetMs = Math.max(0, config.onsetMs ?? 45);
+    this.#strongOnsetFactor = Math.max(1, config.strongOnsetFactor ?? 2.5);
+    this.#stuckOpenMs = Math.max(500, config.stuckOpenMs ?? 3000);
+  }
+
+  get active(): boolean {
+    return this.#active;
+  }
+
+  get noiseFloor(): number {
+    return this.#noiseFloor;
+  }
+
+  get openThreshold(): number {
+    return clamp(
+      this.#noiseFloor * this.#openMultiplier + this.#openMargin,
+      this.#minOpenThreshold,
+      this.#maxOpenThreshold
+    );
+  }
+
+  get closeThreshold(): number {
+    const open = this.openThreshold;
+    return clamp(
+      this.#noiseFloor * this.#closeMultiplier + this.#closeMargin,
+      this.#minOpenThreshold * 0.55,
+      open * 0.82
+    );
+  }
+
+  setHoldMs(holdMs: number): void {
+    this.#holdMs = Math.max(0, holdMs);
+  }
+
+  reset(): void {
+    this.#initialized = false;
+    this.#noiseFloor = 0.002;
+    this.#openMinRms = 0.002;
+    this.#active = false;
+    this.#lastSampleMs = null;
+    this.#lastAboveMs = -Infinity;
+    this.#onsetStartMs = null;
+    this.#continuousOpenMs = 0;
+  }
+
+  update(rms: number, nowMs: number): AdaptiveVadSample {
+    const level = clamp(rms, 0, 1);
+    if (!this.#initialized) {
+      this.#initialized = true;
+      this.#noiseFloor = clamp(level, 0.0005, 0.025);
+      this.#openMinRms = level;
+      this.#lastSampleMs = nowMs;
+    }
+
+    const dtMs =
+      this.#lastSampleMs !== null
+        ? clamp(nowMs - this.#lastSampleMs, 0, 1000)
+        : 50;
+    this.#lastSampleMs = nowMs;
+
+    let openThreshold = this.openThreshold;
+
+    if (!this.#active) {
+      if (level >= openThreshold) {
+        const strongOnset =
+          this.#onsetMs <= 0 ||
+          level >= openThreshold * this.#strongOnsetFactor;
+        if (strongOnset) {
+          this.#openGate(level, nowMs);
+        } else {
+          if (this.#onsetStartMs === null) {
+            this.#onsetStartMs = nowMs;
+          }
+          if (nowMs - this.#onsetStartMs >= this.#onsetMs) {
+            this.#openGate(level, nowMs);
+          }
+        }
+      } else {
+        this.#onsetStartMs = null;
+        if (dtMs > 0) {
+          if (level < this.#noiseFloor) {
+            const alphaDown = 1 - Math.exp(-dtMs / 250);
+            this.#noiseFloor += (level - this.#noiseFloor) * alphaDown;
+          } else {
+            const alphaUpIdle = 1 - Math.exp(-dtMs / 1200);
+            this.#noiseFloor += (level - this.#noiseFloor) * alphaUpIdle;
+          }
+          this.#noiseFloor = clamp(this.#noiseFloor, 0.0005, 0.12);
+        }
+      }
+    } else {
+      this.#continuousOpenMs += dtMs;
+      if (dtMs > 0 && level < this.#noiseFloor) {
+        const alphaDown = 1 - Math.exp(-dtMs / 250);
+        this.#noiseFloor += (level - this.#noiseFloor) * alphaDown;
+      }
+
+      if (level < this.#openMinRms) {
+        this.#openMinRms = level;
+      } else if (dtMs > 0) {
+        const alphaMinRelax = 1 - Math.exp(-dtMs / 1500);
+        this.#openMinRms += (level - this.#openMinRms) * alphaMinRelax;
+      }
+
+      if (
+        dtMs > 0 &&
+        this.#continuousOpenMs >= this.#stuckOpenMs &&
+        this.#openMinRms > this.#noiseFloor
+      ) {
+        const alphaStuck = 1 - Math.exp(-dtMs / 1800);
+        this.#noiseFloor += (this.#openMinRms - this.#noiseFloor) * alphaStuck;
+      }
+
+      this.#noiseFloor = clamp(this.#noiseFloor, 0.0005, 0.12);
+
+      const closeThreshold = this.closeThreshold;
+      if (level >= closeThreshold) {
+        this.#lastAboveMs = nowMs;
+      } else if (nowMs - this.#lastAboveMs >= this.#holdMs) {
+        this.#active = false;
+        this.#continuousOpenMs = 0;
+        this.#onsetStartMs = null;
+      }
+    }
+
+    openThreshold = this.openThreshold;
+    return {
+      level,
+      active: this.#active,
+      openThreshold,
+      closeThreshold: this.closeThreshold,
+      noiseFloor: this.#noiseFloor,
+    };
+  }
+
+  #openGate(level: number, nowMs: number): void {
+    this.#active = true;
+    this.#lastAboveMs = nowMs;
+    this.#continuousOpenMs = 0;
+    this.#openMinRms = level;
+    this.#onsetStartMs = null;
+  }
+}
+
 export class VoiceChat {
   #config: VoiceChatConfig;
   #logger: LoggerInterface;
@@ -445,6 +666,7 @@ export class VoiceChat {
   #mode: VoiceTransmissionMode = 'voice-activity';
   #muted: boolean = false;
   #pushToTalkActive: boolean = false;
+  #vadMode: VadMode = 'auto';
   #vadActive: boolean = false;
   #vadLastAboveMs: number = -Infinity;
   #vadThreshold: number = 0.02;
@@ -452,6 +674,7 @@ export class VoiceChat {
   #vadIntervalMs: number = 50;
   #vadAutoPoll: boolean = true;
   #vadTimerId: number | null = null;
+  #adaptiveVad: AdaptiveVadTracker = new AdaptiveVadTracker({ holdMs: 300 });
   #inputLevel: number = 0;
   #isSpeaking: boolean = false;
   #lastBroadcastSpeaking: boolean | null = null;
@@ -491,6 +714,7 @@ export class VoiceChat {
   #localTxStream: MediaStreamLike | null = null;
   #ownsRawStream: boolean = false;
   #localAnalyserSource: AudioNodeLike | null = null;
+  #localAnalyserFilter: BiquadFilterNodeLike | null = null;
   #localAnalyser: AnalyserNodeLike | null = null;
   #localSamples: Float32Array<ArrayBuffer> = new Float32Array(256);
 
@@ -585,8 +809,22 @@ export class VoiceChat {
     return this.#outputDeviceId;
   }
 
+  get vadMode(): VadMode {
+    return this.#vadMode;
+  }
+
   get vadThreshold(): number {
     return this.#vadThreshold;
+  }
+
+  get effectiveVadThreshold(): number {
+    return this.#vadMode === 'auto'
+      ? this.#adaptiveVad.openThreshold
+      : this.#vadThreshold;
+  }
+
+  get vadNoiseFloor(): number {
+    return this.#adaptiveVad.noiseFloor;
   }
 
   get vadHoldMs(): number {
@@ -627,12 +865,19 @@ export class VoiceChat {
       if (options.muted !== undefined) {
         this.#muted = options.muted;
       }
+      if (options.vadMode !== undefined) {
+        this.#vadMode = options.vadMode;
+      } else if (options.vadThreshold !== undefined) {
+        this.#vadMode = 'manual';
+      }
       if (options.vadThreshold !== undefined) {
         this.#vadThreshold = clamp(options.vadThreshold, 0, 1);
       }
       if (options.vadHoldMs !== undefined) {
         this.#vadHoldMs = Math.max(0, options.vadHoldMs);
       }
+      this.#adaptiveVad.setHoldMs(this.#vadHoldMs);
+      this.#adaptiveVad.reset();
       if (options.vadIntervalMs !== undefined) {
         this.#vadIntervalMs = Math.max(10, options.vadIntervalMs);
       }
@@ -801,8 +1046,13 @@ export class VoiceChat {
     if (this.#localAnalyserSource?.disconnect) {
       this.#localAnalyserSource.disconnect();
     }
+    if (this.#localAnalyserFilter?.disconnect) {
+      this.#localAnalyserFilter.disconnect();
+    }
     this.#localAnalyserSource = null;
+    this.#localAnalyserFilter = null;
     this.#localAnalyser = null;
+    this.#adaptiveVad.reset();
 
     if (this.#localTxTrack && this.#localTxTrack !== this.#localRawTrack) {
       this.#localTxTrack.stop();
@@ -880,12 +1130,27 @@ export class VoiceChat {
     this.#emitStateChange();
   }
 
-  setVadConfig(config: { threshold?: number; holdMs?: number }): void {
+  setVadConfig(config: {
+    mode?: VadMode;
+    threshold?: number;
+    holdMs?: number;
+  }): void {
+    if (config.mode !== undefined) {
+      if (this.#vadMode !== config.mode) {
+        this.#vadMode = config.mode;
+        if (config.mode === 'auto') {
+          this.#adaptiveVad.reset();
+        }
+      }
+    } else if (config.threshold !== undefined) {
+      this.#vadMode = 'manual';
+    }
     if (config.threshold !== undefined) {
       this.#vadThreshold = clamp(config.threshold, 0, 1);
     }
     if (config.holdMs !== undefined) {
       this.#vadHoldMs = Math.max(0, config.holdMs);
+      this.#adaptiveVad.setHoldMs(this.#vadHoldMs);
     }
     this.#emitStateChange();
   }
@@ -905,14 +1170,19 @@ export class VoiceChat {
 
     if (this.#mode === 'voice-activity') {
       const now = this.#config.clock.performance.now();
-      if (rms >= this.#vadThreshold) {
-        this.#vadLastAboveMs = now;
-        this.#vadActive = true;
-      } else if (
-        this.#vadActive &&
-        now - this.#vadLastAboveMs >= this.#vadHoldMs
-      ) {
-        this.#vadActive = false;
+      if (this.#vadMode === 'auto') {
+        const sample = this.#adaptiveVad.update(rms, now);
+        this.#vadActive = sample.active;
+      } else {
+        if (rms >= this.#vadThreshold) {
+          this.#vadLastAboveMs = now;
+          this.#vadActive = true;
+        } else if (
+          this.#vadActive &&
+          now - this.#vadLastAboveMs >= this.#vadHoldMs
+        ) {
+          this.#vadActive = false;
+        }
       }
       const prevSpeaking = this.#isSpeaking;
       this.#applyTransmissionGate(true);
@@ -921,8 +1191,9 @@ export class VoiceChat {
       }
     }
 
+    const effectiveThreshold = this.effectiveVadThreshold;
     for (const listener of this.#listeners.level) {
-      listener(this.#inputLevel, this.#isSpeaking);
+      listener(this.#inputLevel, this.#isSpeaking, effectiveThreshold);
     }
     return rms;
   }
@@ -1220,7 +1491,21 @@ export class VoiceChat {
     const source = ctx.createMediaStreamSource(stream);
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
-    source.connect(analyser);
+    if (typeof ctx.createBiquadFilter === 'function') {
+      // Speech-band bandpass (~350 Hz - 3400 Hz) feeds the VAD analyser ONLY so
+      // low-frequency fan/desk rumble and high-frequency hiss don't false-trigger
+      // while the transmitted audio track remains full-bandwidth Opus.
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.value = 1100;
+      filter.Q.value = 0.65;
+      source.connect(filter);
+      filter.connect(analyser);
+      this.#localAnalyserFilter = filter;
+    } else {
+      source.connect(analyser);
+      this.#localAnalyserFilter = null;
+    }
     this.#localAnalyserSource = source;
     this.#localAnalyser = analyser;
     this.#localSamples = new Float32Array(analyser.fftSize);

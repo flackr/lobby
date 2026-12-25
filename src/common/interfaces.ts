@@ -60,6 +60,12 @@ export interface StereoPannerNodeLike extends AudioNodeLike {
   readonly pan: AudioParamLike;
 }
 
+export interface BiquadFilterNodeLike extends AudioNodeLike {
+  type: string;
+  readonly frequency: AudioParamLike;
+  readonly Q: AudioParamLike;
+}
+
 export interface AnalyserNodeLike extends AudioNodeLike {
   fftSize: number;
   getFloatTimeDomainData(array: Float32Array<ArrayBuffer>): void;
@@ -75,6 +81,7 @@ export interface AudioContextLike {
   createMediaStreamDestination?(): AudioNodeLike & { stream: MediaStreamLike };
   createGain(): GainNodeLike;
   createStereoPanner(): StereoPannerNodeLike;
+  createBiquadFilter?(): BiquadFilterNodeLike;
   createAnalyser(): AnalyserNodeLike;
 }
 

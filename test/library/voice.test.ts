@@ -5,12 +5,14 @@ import type {
   AnalyserNodeLike,
   AudioContextLike,
   AudioNodeLike,
+  BiquadFilterNodeLike,
   GainNodeLike,
   MediaStreamLike,
   MediaStreamTrackLike,
   StereoPannerNodeLike,
 } from '../../src/common/interfaces.ts';
 import {
+  AdaptiveVadTracker,
   computeSpatialMix,
   DEFAULT_ICE_SERVERS,
   enableOpusDtx,
@@ -101,6 +103,15 @@ class MockAnalyserNode extends MockAudioNode implements AnalyserNodeLike {
   }
 }
 
+class MockBiquadFilterNode
+  extends MockAudioNode
+  implements BiquadFilterNodeLike
+{
+  type: string = 'lowpass';
+  readonly frequency = { value: 350 };
+  readonly Q = { value: 1 };
+}
+
 class MockAudioContext implements AudioContextLike {
   state: string = 'suspended';
   resumed: boolean = false;
@@ -108,6 +119,7 @@ class MockAudioContext implements AudioContextLike {
   readonly destination: AudioNodeLike = new MockAudioNode();
   readonly gainNodes: MockGainNode[] = [];
   readonly pannerNodes: MockStereoPannerNode[] = [];
+  readonly filterNodes: MockBiquadFilterNode[] = [];
   readonly sources: { stream: MediaStreamLike; node: MockAudioNode }[] = [];
   readonly analysers: MockAnalyserNode[] = [];
   sinkId: string = '';
@@ -146,6 +158,12 @@ class MockAudioContext implements AudioContextLike {
   createStereoPanner(): StereoPannerNodeLike {
     const node = new MockStereoPannerNode();
     this.pannerNodes.push(node);
+    return node;
+  }
+
+  createBiquadFilter(): BiquadFilterNodeLike {
+    const node = new MockBiquadFilterNode();
+    this.filterNodes.push(node);
     return node;
   }
 
@@ -899,5 +917,181 @@ describe('VoiceChat: spatial audio, opt-in WebRTC media, push-to-talk, and VAD',
     // Leaves non-Opus SDPs untouched
     const pcmuOnly = 'v=0\r\na=rtpmap:0 PCMU/8000\r\n';
     expect(enableOpusDtx(pcmuOnly)).toBe(pcmuOnly);
+  });
+
+  test('AdaptiveVadTracker adapts to quiet mics, noisy fans, clicks, and mid-call noise changes', () => {
+    const tracker = new AdaptiveVadTracker({ holdMs: 300 });
+    let t = 0;
+    const step = (rms: number, dt = 50) => {
+      t += dt;
+      return tracker.update(rms, t);
+    };
+
+    // 1. Quiet room (~0.0008 ambient) with a quiet microphone speaking at 0.006.
+    for (let i = 0; i < 10; i++) {
+      const s = step(0.0008);
+      expect(s.active).toBe(false);
+    }
+    expect(tracker.openThreshold).toBeLessThan(0.0055);
+
+    // Single-frame moderate click (0.006 for 1 frame) should NOT trigger the gate.
+    expect(step(0.006).active).toBe(false);
+    expect(step(0.0008).active).toBe(false);
+
+    // Sustained quiet speech (0.006 across >= 45ms onset) opens cleanly.
+    expect(step(0.006).active).toBe(false); // onset begins
+    expect(step(0.006).active).toBe(true); // 50ms >= 45ms onset -> opens
+
+    // Hysteresis keeps the gate open when syllable dips slightly below openThreshold
+    // (0.0038 > closeThreshold ~0.0025).
+    expect(step(0.0038).active).toBe(true);
+
+    // Drops back to ambient -> holds for 300ms then closes.
+    for (let i = 0; i < 5; i++) {
+      expect(step(0.0008).active).toBe(true); // 50..250ms < 300ms hold
+    }
+    expect(step(0.0008).active).toBe(false); // 300ms hold elapsed -> closed
+
+    // 2. Strong loud speech opens immediately on the first frame (0ms onset delay).
+    expect(step(0.08).active).toBe(true);
+
+    // Continuous lively speech for 8 seconds (with natural inter-word valleys)
+    // must NOT be cut off by stuck-open recovery.
+    for (let i = 0; i < 160; i++) {
+      const rms = i % 6 === 0 ? 0.003 : 0.05;
+      expect(step(rms).active).toBe(true);
+    }
+
+    // End speech and let gate close.
+    for (let i = 0; i < 8; i++) step(0.0008);
+    expect(tracker.active).toBe(false);
+
+    // 3. Steady fan turns on mid-call (0.020 constant): initially opens, then
+    // stuck-open minimum-statistics recovery raises noiseFloor and closes it.
+    expect(step(0.02).active).toBe(true);
+    for (let i = 0; i < 140; i++) {
+      step(0.02);
+    }
+    expect(tracker.active).toBe(false);
+    expect(tracker.noiseFloor).toBeGreaterThan(0.015);
+    expect(tracker.openThreshold).toBeGreaterThan(0.04);
+
+    // Speaking above the fan (0.08) opens after onset, and strong speech (0.15) opens immediately!
+    step(0.08);
+    expect(step(0.08).active).toBe(true);
+    for (let i = 0; i < 8; i++) step(0.02);
+    expect(tracker.active).toBe(false);
+    expect(step(0.15).active).toBe(true);
+    for (let i = 0; i < 8; i++) step(0.02);
+    expect(tracker.active).toBe(false);
+
+    // 4. Fan turns off -> noise floor decays quickly so quiet speech triggers again.
+    for (let i = 0; i < 30; i++) {
+      expect(step(0.0008).active).toBe(false);
+    }
+    expect(tracker.openThreshold).toBeLessThan(0.006);
+    step(0.0065);
+    expect(step(0.0065).active).toBe(true);
+
+    // 5. Joining in an already noisy room (0.020 steady fan) stays closed immediately.
+    const noisyTracker = new AdaptiveVadTracker({ holdMs: 300 });
+    for (let i = 0; i < 20; i++) {
+      expect(noisyTracker.update(0.02, i * 50).active).toBe(false);
+    }
+    noisyTracker.update(0.09, 1000);
+    expect(noisyTracker.update(0.09, 1050).active).toBe(true);
+  });
+
+  test('VoiceChat defaults to auto VAD, wires speech bandpass filter, and supports auto/manual switching', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+    const mic = createMockStream('autovad-mic');
+    let micAmplitude = 0.0008;
+    const audioCtx = new MockAudioContext(() => micAmplitude);
+
+    const sdk = await authenticateUser(
+      world,
+      address,
+      'voice-autovad-alice',
+      'Alice',
+      {
+        getUserMedia: async () => mic.stream,
+        createAudioContext: () => audioCtx,
+      }
+    );
+
+    const created = await sdk.createRoom({
+      name: 'Auto VAD Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const room = await sdk.joinRoom({ roomId: created.id });
+
+    const levelEvents: {
+      rms: number;
+      speaking: boolean;
+      effectiveThreshold: number;
+    }[] = [];
+    room.voice.on('level', (rms, speaking, effectiveThreshold) => {
+      levelEvents.push({ rms, speaking, effectiveThreshold });
+    });
+
+    // No vadMode or vadThreshold specified -> defaults to adaptive 'auto' mode.
+    await room.voice.connect({
+      mode: 'voice-activity',
+      vadAutoPoll: false,
+    });
+    expect(room.voice.vadMode).toBe('auto');
+
+    // Verify speech-band bandpass BiquadFilterNode was inserted before AnalyserNode.
+    expect(audioCtx.filterNodes.length).toBe(1);
+    const filter = audioCtx.filterNodes[0];
+    expect(filter.type).toBe('bandpass');
+    expect(filter.frequency.value).toBe(1100);
+    expect(filter.Q.value).toBeCloseTo(0.65, 2);
+    expect(audioCtx.sources[0].node.connections).toContain(filter);
+    expect(filter.connections).toContain(audioCtx.analysers[0]);
+
+    // Settle in a quiet room (~0.0008) -> quiet voice (0.007) triggers cleanly.
+    for (let i = 0; i < 5; i++) {
+      await clock.advanceBy(50);
+      room.voice.sampleVoiceActivity();
+      expect(room.voice.isSpeaking).toBe(false);
+    }
+    expect(room.voice.effectiveVadThreshold).toBeLessThan(0.006);
+    expect(levelEvents[levelEvents.length - 1].effectiveThreshold).toBeCloseTo(
+      room.voice.effectiveVadThreshold,
+      5
+    );
+
+    micAmplitude = 0.007;
+    await clock.advanceBy(50);
+    room.voice.sampleVoiceActivity(); // onset start
+    await clock.advanceBy(50);
+    room.voice.sampleVoiceActivity(); // onset satisfied
+    expect(room.voice.isSpeaking).toBe(true);
+
+    // Switch to manual mode with a high threshold (0.05) -> 0.007 closes after hold.
+    room.voice.setVadConfig({ mode: 'manual', threshold: 0.05 });
+    expect(room.voice.vadMode).toBe('manual');
+    expect(room.voice.effectiveVadThreshold).toBe(0.05);
+    await clock.advanceBy(350);
+    room.voice.sampleVoiceActivity();
+    expect(room.voice.isSpeaking).toBe(false);
+
+    // Switch back to auto mode -> resets tracker and adapts again.
+    micAmplitude = 0.001;
+    room.voice.setVadConfig({ mode: 'auto' });
+    expect(room.voice.vadMode).toBe('auto');
+    await clock.advanceBy(50);
+    room.voice.sampleVoiceActivity();
+    expect(room.voice.effectiveVadThreshold).toBeLessThan(0.006);
+
+    room.voice.disconnect();
+    expect(filter.disconnected).toBe(true);
+
+    await room.leave();
+    await server.close();
   });
 });
