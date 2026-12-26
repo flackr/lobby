@@ -805,4 +805,139 @@ describe('Media retry, P2P media track relay, and connectivity-aware broadcaster
     await Promise.all([aliceRoom.leave(), bobRoom.leave(), cathyRoom.leave()]);
     await server.close();
   });
+
+  test('VoiceChat and VideoChat automatically retry failed peer media when PeerMesh upgrades from WS relay or on retryFailedPeers()', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      relayBeforeP2p: true,
+      limits: { maxCreatedUsersPerIPPerHour: 50 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://media-retry-upgrade.example';
+
+    const aliceCam = createMockVideoStream('alice-cam-recover');
+    const alice = await createPlayer(world, address, baseUrl, 'mru-alice', 'Alice', {
+      latency: 10,
+      extraConfig: {
+        mediaRetryBaseDelayMs: 50,
+        mediaMaxDirectRetries: 1,
+        getUserMedia: async (constraints) => {
+          if (constraints.video) return aliceCam.stream;
+          return createMockAudioStream('mru-alice-mic').stream;
+        },
+      },
+    });
+    const bob = await createPlayer(world, address, baseUrl, 'mru-bob', 'Bob', {
+      latency: 10,
+      extraConfig: {
+        mediaRetryBaseDelayMs: 50,
+        mediaMaxDirectRetries: 1,
+        getUserMedia: async () => createMockAudioStream('mru-bob-mic').stream,
+      },
+    });
+
+    // Block all WebRTC initially so PeerMesh runs on eager WS relay and
+    // both voice and video exhaust their quick retries while blocked.
+    world.blockWebRTC(alice.netClient, bob.netClient, true, 'all');
+
+    const created = await alice.sdk.createRoom({
+      name: 'Media Upgrade Recovery Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+
+    await bobRoom.waitForBroadcaster();
+    await clock.advanceBy(200);
+    expect(aliceRoom.mesh.isPeerRelayed(bobRoom.clientId)).toBe(true);
+    expect(bobRoom.mesh.isPeerRelayed(aliceRoom.clientId)).toBe(true);
+
+    // Join voice and start camera while WebRTC is blocked -> both exhaust retries and fail.
+    await Promise.all([
+      aliceRoom.voice.connect({ mode: 'open', vadAutoPoll: false }),
+      bobRoom.voice.connect({ mode: 'open', vadAutoPoll: false }),
+    ]);
+    await aliceRoom.video.startCamera();
+    await clock.advanceBy(500);
+
+    expect(aliceRoom.voice.getPeerAudioState(bobRoom.clientId).connected).toBe(
+      false
+    );
+    expect(bobRoom.voice.getPeerAudioState(aliceRoom.clientId).connected).toBe(
+      false
+    );
+    expect(
+      bobRoom.video.getStreams().filter((s) => !s.isLocal).length
+    ).toBe(0);
+
+    // 1. Network recovers -> PeerMesh upgrades from WS relay to direct P2P ->
+    // VoiceChat & VideoChat automatically detect onPeerUpgraded and recover media!
+    let resolveAliceUpgraded!: () => void;
+    const aliceUpgraded = new Promise<void>((r) => {
+      resolveAliceUpgraded = r;
+    });
+    aliceRoom.mesh.onPeerUpgraded(() => resolveAliceUpgraded());
+    let resolveBobUpgraded!: () => void;
+    const bobUpgraded = new Promise<void>((r) => {
+      resolveBobUpgraded = r;
+    });
+    bobRoom.mesh.onPeerUpgraded(() => resolveBobUpgraded());
+
+    world.blockWebRTC(alice.netClient, bob.netClient, false, 'all');
+    aliceRoom.mesh.retryRelayedUpgrades();
+    bobRoom.mesh.retryRelayedUpgrades();
+    await Promise.all([aliceUpgraded, bobUpgraded]);
+    await Promise.all([
+      aliceRoom.voice.waitForVoicePeers([bobRoom.clientId]),
+      bobRoom.voice.waitForVoicePeers([aliceRoom.clientId]),
+    ]);
+    await clock.advanceBy(200);
+
+    expect(aliceRoom.voice.getPeerAudioState(bobRoom.clientId).connected).toBe(
+      true
+    );
+    expect(bobRoom.voice.getPeerAudioState(aliceRoom.clientId).connected).toBe(
+      true
+    );
+    expect(
+      bobRoom.video.getStreams().some((s) => !s.isLocal && s.kind === 'camera')
+    ).toBe(true);
+
+    // 2. Simulate a mid-call media-only drop (DataChannel stays up) where quick
+    // media retries exhaust while media is blocked, then wake/online calls retryFailedPeers().
+    world.blockWebRTC(alice.netClient, bob.netClient, true, 'media');
+    world.dropWebRTC(alice.netClient, bob.netClient, 'failed', 'media');
+    await clock.advanceBy(500);
+
+    expect(aliceRoom.voice.getPeerAudioState(bobRoom.clientId).connected).toBe(
+      false
+    );
+    expect(
+      bobRoom.video.getStreams().filter((s) => !s.isLocal).length
+    ).toBe(0);
+
+    world.blockWebRTC(alice.netClient, bob.netClient, false, 'media');
+    bobRoom.voice.retryFailedPeers();
+    bobRoom.video.retryFailedPeers();
+    await Promise.all([
+      aliceRoom.voice.waitForVoicePeers([bobRoom.clientId]),
+      bobRoom.voice.waitForVoicePeers([aliceRoom.clientId]),
+    ]);
+    await clock.advanceBy(200);
+
+    expect(aliceRoom.voice.getPeerAudioState(bobRoom.clientId).connected).toBe(
+      true
+    );
+    expect(bobRoom.voice.getPeerAudioState(aliceRoom.clientId).connected).toBe(
+      true
+    );
+    expect(
+      bobRoom.video.getStreams().some((s) => !s.isLocal && s.kind === 'camera')
+    ).toBe(true);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
 });

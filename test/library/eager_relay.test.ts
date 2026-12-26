@@ -54,6 +54,7 @@ async function createPlayer(
   alias: string,
   options: {
     broadcasterOnlyWs?: boolean;
+    meshRelayUpgradeRetryDelaysMs?: number[];
     pcGate?: {
       released: boolean;
       pending: Array<() => void>;
@@ -111,6 +112,7 @@ async function createPlayer(
     RTCPeerConnection: RTCPeerConnectionCtor,
     clock: world.clock.api(),
     broadcasterOnlyWs: options.broadcasterOnlyWs,
+    meshRelayUpgradeRetryDelaysMs: options.meshRelayUpgradeRetryDelaysMs,
     autoStatsReporting: false,
   });
 
@@ -154,6 +156,7 @@ describe('Eager WS relay with seamless WebRTC P2P upgrade (RELAY_BEFORE_P2P)', (
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'relayed',
       relayBeforeP2p: true,
+      limits: { maxCreatedUsersPerIPPerHour: 50 },
     });
     const address = await server.listen();
     const baseUrl = 'https://eager-upgrade.example.com';
@@ -345,6 +348,7 @@ describe('Eager WS relay with seamless WebRTC P2P upgrade (RELAY_BEFORE_P2P)', (
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'relayed',
       relayBeforeP2p: true,
+      limits: { maxCreatedUsersPerIPPerHour: 50 },
     });
     const address = await server.listen();
     const baseUrl = 'https://eager-fail.example.com';
@@ -504,6 +508,7 @@ describe('Eager WS relay with seamless WebRTC P2P upgrade (RELAY_BEFORE_P2P)', (
     const { server } = createLobbyServer(world, {
       defaultBaseUrlApproval: 'relayed',
       relayBeforeP2p: true,
+      limits: { maxCreatedUsersPerIPPerHour: 50 },
     });
     const address = await server.listen();
     const baseUrl = 'https://eager-detach.example.com';
@@ -586,6 +591,285 @@ describe('Eager WS relay with seamless WebRTC P2P upgrade (RELAY_BEFORE_P2P)', (
       room2.mesh.sendTo(room1.clientId, 'ordered', { ok: 'post-detach-p2p' });
       await world.clock.advanceBy(100);
       expect(received).toEqual(['post-detach-p2p']);
+
+      await room2.leave();
+      await room1.leave();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('automatically retries direct WebRTC upgrade from WS relay after transient failure and supports retryRelayedUpgrades()', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      relayBeforeP2p: true,
+      limits: { maxCreatedUsersPerIPPerHour: 50 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://eager-retry.example.com';
+
+    try {
+      // 1. Automatic backed-off retry succeeds when transient WebRTC block clears before retry #1.
+      let offerCount = 0;
+      let unblockOnSecondOffer: (() => void) | null = null;
+      const onWsSend = (msg: Record<string, unknown>) => {
+        if (msg.type === 'signal.offer') {
+          offerCount += 1;
+          if (offerCount === 2 && unblockOnSecondOffer) {
+            unblockOnSecondOffer();
+            unblockOnSecondOffer = null;
+          }
+        }
+      };
+
+      const retrySchedule = [5_000, 15_000, 30_000, 60_000, 120_000];
+      const p1 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_r1',
+        'alice',
+        { onWsSend, meshRelayUpgradeRetryDelaysMs: retrySchedule }
+      );
+      const p2 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_r2',
+        'bob',
+        { onWsSend, meshRelayUpgradeRetryDelaysMs: retrySchedule }
+      );
+
+      world.blockWebRTC(p1.netClient, p2.netClient, true, 'all');
+      unblockOnSecondOffer = () => {
+        world.blockWebRTC(p1.netClient, p2.netClient, false, 'all');
+      };
+
+      const created = await p1.sdk.createRoom({
+        name: 'Retry Upgrade Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const room1 = await p1.sdk.joinRoom({ roomId: created.id });
+
+      let room1Upgrades = 0;
+      let room2Upgrades = 0;
+      let room1TransportChanges = 0;
+      let resolveRoom1Upgraded!: () => void;
+      const room1Upgraded = new Promise<void>((r) => {
+        resolveRoom1Upgraded = r;
+      });
+      room1.mesh.onPeerUpgraded(() => {
+        room1Upgrades += 1;
+        resolveRoom1Upgraded();
+      });
+      room1.mesh.onPeerTransportChange(() => {
+        room1TransportChanges += 1;
+      });
+
+      const room2 = await p2.sdk.joinRoom({ code: created.code });
+      let resolveRoom2Upgraded!: () => void;
+      const room2Upgraded = new Promise<void>((r) => {
+        resolveRoom2Upgraded = r;
+      });
+      if (!room2.mesh.isPeerRelayed(room1.clientId)) {
+        room2Upgrades = 1;
+        resolveRoom2Upgraded();
+      } else {
+        room2.mesh.onPeerUpgraded(() => {
+          room2Upgrades += 1;
+          resolveRoom2Upgraded();
+        });
+      }
+
+      await room2.waitForBroadcaster();
+      await world.clock.advanceBy(6_000);
+      await Promise.all([room1Upgraded, room2Upgraded]);
+      await world.clock.advanceBy(100);
+
+      // Initial offer failed, automatic 5s backoff retry fired (offerCount >= 2),
+      // and both sides seamlessly upgraded from WS relay to direct P2P!
+      expect(offerCount).toBeGreaterThanOrEqual(2);
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerReady(room1.clientId)).toBe(true);
+      expect(room1.mesh.isPeerRelayed(room2.clientId)).toBe(false);
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(false);
+      expect(room1Upgrades).toBe(1);
+      expect(room2Upgrades).toBe(1);
+      expect(room1TransportChanges).toBeGreaterThanOrEqual(1);
+
+      // Direct P2P messaging works after automatic upgrade.
+      const received: string[] = [];
+      room1.mesh.onMessage((_from, ch, data) => {
+        if (ch === 'ordered' && data && typeof data === 'object' && 'v' in data) {
+          received.push((data as { v: string }).v);
+        }
+      });
+      room2.mesh.sendTo(room1.clientId, 'ordered', { v: 'upgraded-p2p' });
+      await world.clock.advanceBy(100);
+      expect(received).toEqual(['upgraded-p2p']);
+
+      await room2.leave();
+      await room1.leave();
+
+      // 2. When all automatic retries exhaust while blocked, retryRelayedUpgrades()
+      // (e.g. triggered on wake/online) resets backoff and upgrades cleanly!
+      let exhaustedOfferCount = 0;
+      const p3 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_r3',
+        'cathy',
+        {
+          meshRelayUpgradeRetryDelaysMs: retrySchedule,
+          onWsSend: (msg) => {
+            if (msg.type === 'signal.offer') exhaustedOfferCount += 1;
+          },
+        }
+      );
+      const p4 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'eager_r4',
+        'donald',
+        {
+          meshRelayUpgradeRetryDelaysMs: retrySchedule,
+          onWsSend: (msg) => {
+            if (msg.type === 'signal.offer') exhaustedOfferCount += 1;
+          },
+        }
+      );
+
+      world.blockWebRTC(p3.netClient, p4.netClient, true, 'all');
+      const created2 = await p3.sdk.createRoom({
+        name: 'Exhausted Retry Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const room3 = await p3.sdk.joinRoom({ roomId: created2.id });
+      const room4 = await p4.sdk.joinRoom({ code: created2.code });
+
+      await room4.waitForBroadcaster();
+      await world.clock.advanceBy(300_000);
+
+      // 1 initial offer + 5 automatic retries = 6 offers while blocked; still on WS relay.
+      expect(exhaustedOfferCount).toBe(6);
+      expect(room3.mesh.isPeerRelayed(room4.clientId)).toBe(true);
+      expect(room4.mesh.isPeerRelayed(room3.clientId)).toBe(true);
+
+      let resolveRoom3Upgraded!: () => void;
+      const room3Upgraded = new Promise<void>((r) => {
+        resolveRoom3Upgraded = r;
+      });
+      room3.mesh.onPeerUpgraded(() => resolveRoom3Upgraded());
+      let resolveRoom4Upgraded!: () => void;
+      const room4Upgraded = new Promise<void>((r) => {
+        resolveRoom4Upgraded = r;
+      });
+      room4.mesh.onPeerUpgraded(() => resolveRoom4Upgraded());
+
+      world.blockWebRTC(p3.netClient, p4.netClient, false, 'all');
+      const initiated =
+        room3.mesh.retryRelayedUpgrades() + room4.mesh.retryRelayedUpgrades();
+      expect(initiated).toBe(1);
+      await Promise.all([room3Upgraded, room4Upgraded]);
+      await world.clock.advanceBy(100);
+
+      expect(room3.mesh.isPeerReady(room4.clientId)).toBe(true);
+      expect(room4.mesh.isPeerReady(room3.clientId)).toBe(true);
+      expect(room3.mesh.isPeerRelayed(room4.clientId)).toBe(false);
+      expect(room4.mesh.isPeerRelayed(room3.clientId)).toBe(false);
+
+      await room4.leave();
+      await room3.leave();
+    } finally {
+      await server.close();
+    }
+  });
+
+  test('broadcaster initiates reconnectPeer and restores direct P2P when its mesh link drops', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'relayed',
+      relayBeforeP2p: false,
+      limits: { maxCreatedUsersPerIPPerHour: 50 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://broadcaster-reconnect.example.com';
+
+    const p1Gate = {
+      released: true,
+      pending: [] as Array<() => void>,
+      instances: [] as RTCPeerConnectionInterface[],
+    };
+
+    try {
+      const p1 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'bcast_rec1',
+        'alice',
+        { pcGate: p1Gate }
+      );
+      const p2 = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'bcast_rec2',
+        'bob'
+      );
+
+      const created = await p1.sdk.createRoom({
+        name: 'Broadcaster Reconnect Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const room1 = await p1.sdk.joinRoom({ roomId: created.id });
+      const room2 = await p2.sdk.joinRoom({ code: created.code });
+
+      await Promise.all([
+        room2.waitForBroadcaster(),
+        room1.mesh.waitForPeers([room2.clientId]),
+      ]);
+      await world.clock.advanceBy(200);
+
+      expect(room1.isBroadcaster).toBe(true);
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(true);
+      expect(room1.mesh.isPeerRelayed(room2.clientId)).toBe(false);
+      expect(p1Gate.instances.length).toBeGreaterThanOrEqual(1);
+
+      // Simulate a one-sided failure on the broadcaster's mesh RTCPeerConnection.
+      const originalPc = p1Gate.instances[p1Gate.instances.length - 1] as unknown as {
+        _setFailedInternal: () => void;
+      };
+      originalPc._setFailedInternal();
+
+      await world.clock.advanceBy(500);
+      await Promise.all([
+        room1.mesh.waitForPeers([room2.clientId]),
+        room2.mesh.waitForPeers([room1.clientId]),
+      ]);
+
+      // Broadcaster must have initiated reconnectPeer (creating a new PC) and restored P2P!
+      expect(p1Gate.instances.length).toBeGreaterThanOrEqual(2);
+      expect(room1.mesh.isPeerReady(room2.clientId)).toBe(true);
+      expect(room2.mesh.isPeerReady(room1.clientId)).toBe(true);
+      expect(room1.mesh.isPeerRelayed(room2.clientId)).toBe(false);
+      expect(room2.mesh.isPeerRelayed(room1.clientId)).toBe(false);
+
+      const received: string[] = [];
+      room2.mesh.onMessage((_from, ch, data) => {
+        if (ch === 'ordered' && data && typeof data === 'object' && 'v' in data) {
+          received.push((data as { v: string }).v);
+        }
+      });
+      room1.mesh.sendTo(room2.clientId, 'ordered', { v: 'after-bcast-reconnect' });
+      await world.clock.advanceBy(100);
+      expect(received).toEqual(['after-bcast-reconnect']);
 
       await room2.leave();
       await room1.leave();

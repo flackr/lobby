@@ -108,6 +108,9 @@ type VideoWireMessage =
       streamId: string;
     }
   | {
+      __lobbyVideo: 'sync-request';
+    }
+  | {
       __lobbyVideo: 'relay-request';
       originClientId: string;
       targetClientId: string;
@@ -295,11 +298,74 @@ export class VideoChat {
           void this.#offerShareToPeer(share, entry.clientId, true);
         }
       }),
+      config.mesh.onPeerUpgraded((entry) => {
+        if (this.#destroyed || entry.clientId === this.#config.localClientId) {
+          return;
+        }
+        this.retryFailedPeers(entry.clientId);
+      }),
       config.mesh.onPeerLeft((clientId) => {
         if (this.#destroyed) return;
         this.#handlePeerLeft(clientId);
       }),
     ];
+  }
+
+  /**
+   * Re-offers any active outbound camera/screen shares to peers whose direct
+   * video connection failed or stalled, and requests remote sharers to re-sync
+   * any active shares that dropped while connectivity was disrupted.
+   */
+  retryFailedPeers(
+    targetClientId?: string,
+    requestRemoteSync: boolean = true
+  ): number {
+    if (this.#destroyed) return 0;
+    const targets = targetClientId
+      ? [targetClientId]
+      : this.#config.mesh.getReadyPeerIds();
+    let initiated = 0;
+
+    for (const share of this.#outbound.values()) {
+      for (const peerId of targets) {
+        if (
+          peerId === this.#config.localClientId ||
+          !this.#config.mesh.isPeerReady(peerId)
+        ) {
+          continue;
+        }
+        const rec = share.pcs.get(peerId);
+        if (
+          !rec ||
+          (!rec.connected &&
+            rec.relayedBy === null &&
+            rec.retryTimerId === null)
+        ) {
+          if (rec) {
+            rec.directAttempts = 0;
+            rec.failedRelays.clear();
+          }
+          void this.#offerShareToPeer(share, peerId, true);
+          initiated += 1;
+        }
+      }
+    }
+
+    if (requestRemoteSync) {
+      for (const peerId of targets) {
+        if (
+          peerId === this.#config.localClientId ||
+          !this.#config.mesh.isPeerReady(peerId)
+        ) {
+          continue;
+        }
+        this.#config.mesh.sendTo(peerId, 'ordered', {
+          __lobbyVideo: 'sync-request',
+        } satisfies VideoWireMessage);
+      }
+    }
+
+    return initiated;
   }
 
   get facingMode(): CameraFacingMode {
@@ -1116,8 +1182,14 @@ export class VideoChat {
         if (!share || share.streamId !== msg.streamId) return;
         const rec = share.pcs.get(fromClientId);
         if (rec && !rec.connected && rec.relayedBy === null) {
+          rec.directAttempts = 0;
+          rec.failedRelays.clear();
           void this.#offerShareToPeer(share, fromClientId, false);
         }
+        return;
+      }
+      case 'sync-request': {
+        this.retryFailedPeers(fromClientId, false);
         return;
       }
       case 'relay-request': {

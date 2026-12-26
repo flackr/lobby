@@ -354,6 +354,12 @@ export interface LobbyClientConfig {
    */
   meshDisconnectedGraceMs?: number;
   /**
+   * Backed-off delays (ms) for retrying direct WebRTC upgrades while a peer is
+   * running on server WS relay (defaults to `[5000, 15000, 30000, 60000, 120000]`
+   * in browsers, `[]` in Node unless configured).
+   */
+  meshRelayUpgradeRetryDelaysMs?: readonly number[];
+  /**
    * Keep the device screen awake via the Screen Wake Lock API while joined in a
    * room (default: `true`). Set to `false` for non-gaming apps (such as shared
    * documents) that prefer letting the screen sleep and resyncing on wake.
@@ -521,6 +527,8 @@ export class LobbyRoom {
   #reconnectStepTimeoutMs: number;
   #broadcasterConnectWatchdogMs: number;
   #broadcasterWatchdogTimerId: number | null = null;
+  #peerReconnectTimers: Map<string, number> = new Map();
+  #peerReconnectAttempts: Map<string, number> = new Map();
   #backgroundHandoffDelayMs: number;
   #backgroundHandoffTimerId: number | null = null;
   #isDocumentHidden: () => boolean;
@@ -651,6 +659,7 @@ export class LobbyRoom {
     onVisibilityChange?: (callback: () => void) => () => void;
     wsKeepaliveIntervalMs: number;
     meshDisconnectedGraceMs?: number;
+    meshRelayUpgradeRetryDelaysMs?: readonly number[];
     keepAwake: boolean;
     wakeLock?: WakeLockLike;
     peerPingIntervalMs: number;
@@ -821,6 +830,7 @@ export class LobbyRoom {
       eagerRelay: this.#eagerRelay,
       clock: this.#clock,
       disconnectedGraceMs: params.meshDisconnectedGraceMs,
+      relayUpgradeRetryDelaysMs: params.meshRelayUpgradeRetryDelaysMs,
       logger: this.#logger.child ? this.#logger.child('mesh') : this.#logger,
     });
 
@@ -970,6 +980,7 @@ export class LobbyRoom {
       ) {
         this.#onDescriptionBroadcasterSync();
       }
+      this.#clearPeerReconnect(peer.clientId, true);
       if (
         !this.#reconnecting &&
         this.#connectionStatus !== 'connected' &&
@@ -984,6 +995,7 @@ export class LobbyRoom {
 
     this.#mesh.onPeerUpgraded((peer) => {
       if (this.#left) return;
+      this.#clearPeerReconnect(peer.clientId, true);
       this.#sendPeerPingTo(peer.clientId);
       if (
         this.#deferredDetachRequested &&
@@ -996,6 +1008,7 @@ export class LobbyRoom {
 
     this.#mesh.onPeerLeft((leftClientId) => {
       this.#clearPeerPing(leftClientId);
+      this.#clearPeerReconnect(leftClientId, true);
       if (
         this.#deferredDetachRequested &&
         !this.#left &&
@@ -1020,12 +1033,11 @@ export class LobbyRoom {
       ) {
         void this.#recoverBroadcasterConnection('broadcaster-mesh-lost');
       } else if (
-        !this.isBroadcaster &&
         this.#mesh.getPeerEntry(disconnectedClientId) &&
         this.isServerWsConnected &&
-        this.#clientId < disconnectedClientId
+        (this.isBroadcaster || this.#clientId < disconnectedClientId)
       ) {
-        this.#mesh.reconnectPeer(disconnectedClientId);
+        this.#schedulePeerReconnect(disconnectedClientId);
       }
     });
 
@@ -1127,6 +1139,10 @@ export class LobbyRoom {
         if (this.#connectionStatus === 'disconnected') {
           this.#logger.info('browser came back online; retrying connection');
           void this.#recoverBroadcasterConnection('server-ws-lost');
+        } else if (this.isServerWsConnected) {
+          this.#mesh.retryRelayedUpgrades();
+          this.#voice.retryFailedPeers();
+          this.#video.retryFailedPeers();
         }
       };
       window.addEventListener('online', this.#onWindowOnline);
@@ -2182,6 +2198,60 @@ export class LobbyRoom {
     }
   }
 
+  #clearPeerReconnect(clientId: string, resetAttempts: boolean = false): void {
+    const timerId = this.#peerReconnectTimers.get(clientId);
+    if (timerId !== undefined) {
+      this.#clock.clearTimeout(timerId);
+      this.#peerReconnectTimers.delete(clientId);
+    }
+    if (resetAttempts) {
+      this.#peerReconnectAttempts.delete(clientId);
+    }
+  }
+
+  #clearAllPeerReconnects(): void {
+    for (const timerId of this.#peerReconnectTimers.values()) {
+      this.#clock.clearTimeout(timerId);
+    }
+    this.#peerReconnectTimers.clear();
+    this.#peerReconnectAttempts.clear();
+  }
+
+  #schedulePeerReconnect(clientId: string): void {
+    if (
+      this.#left ||
+      this.#peerReconnectTimers.has(clientId) ||
+      !this.#mesh.getPeerEntry(clientId) ||
+      !this.isServerWsConnected
+    ) {
+      return;
+    }
+    const delays = [250, 1_000, 2_500];
+    const attempt = this.#peerReconnectAttempts.get(clientId) ?? 0;
+    if (attempt >= delays.length) {
+      this.#logger.debug('peer mesh reconnect retry budget exhausted', {
+        clientId,
+        attempts: attempt,
+      });
+      return;
+    }
+    const delayMs = delays[attempt];
+    this.#peerReconnectAttempts.set(clientId, attempt + 1);
+    const timerId = this.#clock.setTimeout(() => {
+      this.#peerReconnectTimers.delete(clientId);
+      if (
+        this.#left ||
+        !this.isServerWsConnected ||
+        !this.#mesh.getPeerEntry(clientId) ||
+        this.#mesh.isPeerReady(clientId)
+      ) {
+        return;
+      }
+      this.#mesh.reconnectPeer(clientId);
+    }, delayMs);
+    this.#peerReconnectTimers.set(clientId, timerId);
+  }
+
   async #acquireWakeLock(): Promise<void> {
     if (
       !this.#keepAwake ||
@@ -2262,8 +2332,15 @@ export class LobbyRoom {
     ) {
       // Probe immediately on wake to detect half-open/zombie TCP sockets right away.
       void this.#runWsKeepalive();
+      this.#mesh.retryRelayedUpgrades();
+      this.#voice.retryFailedPeers();
+      this.#video.retryFailedPeers();
     } else if (!this.#detached && !this.#ws && !this.#reconnecting) {
       void this.#recoverBroadcasterConnection('server-ws-lost');
+    } else if (this.isServerWsConnected && !this.#reconnecting) {
+      this.#mesh.retryRelayedUpgrades();
+      this.#voice.retryFailedPeers();
+      this.#video.retryFailedPeers();
     }
   }
 
@@ -3613,6 +3690,7 @@ export class LobbyRoom {
     this.#clearTurnRefreshTimer();
     this.#clearBroadcasterConnectWatchdog();
     this.#clearBackgroundHandoffTimer();
+    this.#clearAllPeerReconnects();
     if (this.#unsubVisibilityChange) {
       this.#unsubVisibilityChange();
       this.#unsubVisibilityChange = null;
@@ -3988,6 +4066,7 @@ export class LobbyClient {
   #onVisibilityChange?: (callback: () => void) => () => void;
   #wsKeepaliveIntervalMs: number;
   #meshDisconnectedGraceMs?: number;
+  #meshRelayUpgradeRetryDelaysMs?: readonly number[];
   #keepAwake: boolean;
   #wakeLock?: WakeLockLike;
   #peerPingIntervalMs: number;
@@ -4074,6 +4153,7 @@ export class LobbyClient {
       config.wsKeepaliveIntervalMs ??
       (typeof window !== 'undefined' ? 25_000 : 0);
     this.#meshDisconnectedGraceMs = config.meshDisconnectedGraceMs;
+    this.#meshRelayUpgradeRetryDelaysMs = config.meshRelayUpgradeRetryDelaysMs;
     this.#keepAwake = config.keepAwake ?? true;
     this.#wakeLock = config.wakeLock;
     this.#peerPingIntervalMs =
@@ -4862,6 +4942,7 @@ export class LobbyClient {
       onVisibilityChange: this.#onVisibilityChange,
       wsKeepaliveIntervalMs: this.#wsKeepaliveIntervalMs,
       meshDisconnectedGraceMs: this.#meshDisconnectedGraceMs,
+      meshRelayUpgradeRetryDelaysMs: this.#meshRelayUpgradeRetryDelaysMs,
       keepAwake: options.keepAwake ?? this.#keepAwake,
       wakeLock: this.#wakeLock,
       peerPingIntervalMs: this.#peerPingIntervalMs,

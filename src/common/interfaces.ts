@@ -127,6 +127,7 @@ export type RTCPeerConnectionInterface = {
   getStats?(): Promise<Iterable<[string, RTCStatsReportEntry]>>;
   get connectionState(): 'new' | 'connecting' | 'connected' | 'disconnected' | 'failed' | 'closed';
   readonly iceConnectionState?: 'new' | 'checking' | 'connected' | 'completed' | 'failed' | 'disconnected' | 'closed';
+  readonly signalingState?: RTCSignalingState;
   close(): void;
 };
 export type RTCDataChannelInterface = {

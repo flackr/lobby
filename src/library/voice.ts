@@ -769,6 +769,10 @@ export class VoiceChat {
         }
         this.#emitParticipants();
       }),
+      config.mesh.onPeerUpgraded((entry) => {
+        if (this.#destroyed) return;
+        this.retryFailedPeers(entry.clientId);
+      }),
       config.mesh.onPeerLeft((clientId) => {
         if (this.#destroyed) return;
         this.#handlePeerDeparted(clientId, true);
@@ -1307,6 +1311,54 @@ export class VoiceChat {
     this.#closePeerConnection(rec, true);
     void this.#initiateVoiceOffer(rec);
     this.#emitParticipants();
+  }
+
+  /**
+   * Re-attempts direct voice WebRTC connections for any voice-joined peers
+   * whose media connection is currently failed, disconnected, or idle (without
+   * interrupting already-connected peers). Called automatically when a peer's
+   * PeerMesh link upgrades from WS relay or when the device wakes/comes online.
+   */
+  retryFailedPeers(targetClientId?: string): number {
+    if (!this.#connected || this.#destroyed) {
+      return 0;
+    }
+    let initiated = 0;
+    for (const rec of this.#peers.values()) {
+      if (targetClientId && rec.clientId !== targetClientId) {
+        continue;
+      }
+      if (
+        !rec.voiceJoined ||
+        rec.directConnected ||
+        rec.inboundRelayConnected ||
+        rec.relayPending ||
+        rec.retryTimerId !== null ||
+        rec.connectionState === 'connecting' ||
+        !this.#config.mesh.isPeerReady(rec.clientId)
+      ) {
+        continue;
+      }
+      this.#logger.info('retrying failed/disconnected voice peer connection', {
+        peerId: rec.clientId,
+        previousState: rec.connectionState,
+      });
+      rec.directAttempts = 0;
+      rec.failedRelays.clear();
+      this.#closePeerConnection(rec, false);
+      if (this.#config.localClientId < rec.clientId) {
+        void this.#initiateVoiceOffer(rec);
+      } else {
+        rec.connectionState = 'connecting';
+        this.#armDirectConnectWatchdog(rec);
+        this.#sendVoiceMessage(rec.clientId, { __lobbyVoice: 'retry' });
+      }
+      initiated += 1;
+    }
+    if (initiated > 0) {
+      this.#emitParticipants();
+    }
+    return initiated;
   }
 
   /**
@@ -1943,6 +1995,8 @@ export class VoiceChat {
             peerId: fromClientId,
           });
           this.#clearDirectTimers(rec);
+          rec.directAttempts = 0;
+          rec.failedRelays.clear();
           void this.#initiateVoiceOffer(rec);
         }
         return;

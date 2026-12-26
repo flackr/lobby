@@ -64,6 +64,11 @@ export interface PeerMeshConfig {
    * (default 5000; 0 tears down immediately).
    */
   disconnectedGraceMs?: number;
+  /**
+   * Backed-off delays (ms) for retrying direct WebRTC upgrades while a peer is
+   * running on server WS relay (default `[5000, 15000, 30000, 60000, 120000]`).
+   */
+  relayUpgradeRetryDelaysMs?: readonly number[];
   logger?: LoggerInterface;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
@@ -116,6 +121,8 @@ interface PeerConnectionRecord {
   remoteSignaled: boolean;
   closed: boolean;
   disconnectGraceTimerId: number | null;
+  relayUpgradeTimerId: number | null;
+  relayUpgradeAttempts: number;
   outboundQueue: { channel: MeshChannelName; data: unknown }[];
   inboundBuffer: { channel: MeshChannelName; data: unknown }[];
 }
@@ -196,10 +203,15 @@ function isStatsTelemetryData(data: unknown): boolean {
   return false;
 }
 
+const DEFAULT_RELAY_UPGRADE_RETRY_DELAYS_MS: readonly number[] = [
+  5_000, 15_000, 30_000, 60_000, 120_000,
+];
+
 export class PeerMesh {
   #config: PeerMeshConfig;
   #clock: ClockAPI;
   #disconnectedGraceMs: number;
+  #relayUpgradeRetryDelaysMs: number[];
   #logger: LoggerInterface;
   #directory: Map<string, PeerDirectoryEntry> = new Map();
   #peers: Map<string, PeerConnectionRecord> = new Map();
@@ -213,6 +225,7 @@ export class PeerMesh {
   #messageListeners: Set<MeshMessageListener> = new Set();
   #peerReadyListeners: Set<MeshPeerListener> = new Set();
   #peerUpgradedListeners: Set<MeshPeerListener> = new Set();
+  #peerTransportChangeListeners: Set<MeshPeerListener> = new Set();
   #peerLeftListeners: Set<MeshPeerLeftListener> = new Set();
   #peerDisconnectedListeners: Set<MeshPeerLeftListener> = new Set();
   #authFailedListeners: Set<(clientId: string) => void> = new Set();
@@ -232,6 +245,13 @@ export class PeerMesh {
     this.#config = config;
     this.#clock = config.clock ?? defaultClockAPI;
     this.#disconnectedGraceMs = config.disconnectedGraceMs ?? 5_000;
+    this.#relayUpgradeRetryDelaysMs = config.relayUpgradeRetryDelaysMs
+      ? config.relayUpgradeRetryDelaysMs.filter(
+          (d) => typeof d === 'number' && Number.isFinite(d) && d > 0
+        )
+      : typeof window !== 'undefined'
+        ? [...DEFAULT_RELAY_UPGRADE_RETRY_DELAYS_MS]
+        : [];
     this.#logger = config.logger ?? NOOP_LOGGER;
     this.#eagerRelay = Boolean(config.eagerRelay);
     this.#serverTurnUrls = config.serverTurnUrls
@@ -244,6 +264,100 @@ export class PeerMesh {
       this.#clock.clearTimeout(record.disconnectGraceTimerId);
       record.disconnectGraceTimerId = null;
     }
+  }
+
+  #clearRelayUpgradeTimer(record: PeerConnectionRecord): void {
+    if (record.relayUpgradeTimerId !== null) {
+      this.#clock.clearTimeout(record.relayUpgradeTimerId);
+      record.relayUpgradeTimerId = null;
+    }
+  }
+
+  #emitPeerTransportChange(entry: PeerDirectoryEntry): void {
+    for (const listener of this.#peerTransportChangeListeners) {
+      listener(entry);
+    }
+  }
+
+  #scheduleRelayUpgradeRetry(record: PeerConnectionRecord): void {
+    if (
+      this.#closed ||
+      record.closed ||
+      !record.viaRelay ||
+      record.relayUpgradeTimerId !== null ||
+      this.#config.localClientId >= record.entry.clientId
+    ) {
+      return;
+    }
+    if (record.relayUpgradeAttempts >= this.#relayUpgradeRetryDelaysMs.length) {
+      this.#logger.debug(
+        'relay upgrade retry budget exhausted; staying on WS relay',
+        {
+          peerId: record.entry.clientId,
+          attempts: record.relayUpgradeAttempts,
+        }
+      );
+      return;
+    }
+    const delayMs = this.#relayUpgradeRetryDelaysMs[record.relayUpgradeAttempts];
+    this.#logger.debug('scheduling direct WebRTC upgrade retry from WS relay', {
+      peerId: record.entry.clientId,
+      attempt: record.relayUpgradeAttempts + 1,
+      delayMs,
+    });
+    record.relayUpgradeTimerId = this.#clock.setTimeout(() => {
+      record.relayUpgradeTimerId = null;
+      if (
+        this.#closed ||
+        record.closed ||
+        !record.viaRelay ||
+        !this.#directory.has(record.entry.clientId)
+      ) {
+        return;
+      }
+      record.relayUpgradeAttempts += 1;
+      this.#logger.info('retrying direct WebRTC upgrade from WS relay', {
+        peerId: record.entry.clientId,
+        attempt: record.relayUpgradeAttempts,
+      });
+      this.#replacePeerConnectionForUpgrade(record);
+      void this.#initiateOffer(record);
+    }, delayMs);
+  }
+
+  /**
+   * Resets relay-upgrade backoff and immediately attempts a direct WebRTC
+   * upgrade for any peers currently running on WS relay (useful after the
+   * browser comes back online or returns from background).
+   */
+  retryRelayedUpgrades(): number {
+    if (this.#closed) return 0;
+    let initiated = 0;
+    for (const [clientId, record] of this.#peers) {
+      if (
+        record.closed ||
+        !record.viaRelay ||
+        !record.ready ||
+        !this.#directory.has(clientId)
+      ) {
+        continue;
+      }
+      record.relayUpgradeAttempts = 0;
+      if (
+        this.#config.localClientId < clientId &&
+        !record.offerPending
+      ) {
+        this.#clearRelayUpgradeTimer(record);
+        this.#logger.info(
+          'initiating direct WebRTC upgrade retry for WS-relayed peer',
+          { peerId: clientId }
+        );
+        this.#replacePeerConnectionForUpgrade(record);
+        void this.#initiateOffer(record);
+        initiated += 1;
+      }
+    }
+    return initiated;
   }
 
   setEagerRelay(enabled: boolean): void {
@@ -276,6 +390,11 @@ export class PeerMesh {
   onPeerUpgraded(listener: MeshPeerListener): () => void {
     this.#peerUpgradedListeners.add(listener);
     return () => this.#peerUpgradedListeners.delete(listener);
+  }
+
+  onPeerTransportChange(listener: MeshPeerListener): () => void {
+    this.#peerTransportChangeListeners.add(listener);
+    return () => this.#peerTransportChangeListeners.delete(listener);
   }
 
   onPeerLeft(listener: MeshPeerLeftListener): () => void {
@@ -517,6 +636,7 @@ export class PeerMesh {
     if (record) {
       this.#peers.delete(clientId);
       this.#clearDisconnectGraceTimer(record);
+      this.#clearRelayUpgradeTimer(record);
       if (!record.closed) {
         record.closed = true;
         record.pc.close();
@@ -553,6 +673,7 @@ export class PeerMesh {
       this.#saveOutboundQueue(clientId, existing.outboundQueue);
       this.#peers.delete(clientId);
       this.#clearDisconnectGraceTimer(existing);
+      this.#clearRelayUpgradeTimer(existing);
       if (!existing.closed) {
         existing.closed = true;
         existing.pc.close();
@@ -612,14 +733,18 @@ export class PeerMesh {
       peerId: clientId,
     });
     this.#clearDisconnectGraceTimer(record);
+    this.#clearRelayUpgradeTimer(record);
     record.viaRelay = true;
     record.verified = true;
+    record.offerPending = false;
     try {
       record.pc.close();
     } catch {
       // Ignore close errors on stalled peer connection.
     }
     this.#promotePeerReady(record);
+    this.#emitPeerTransportChange(record.entry);
+    this.#scheduleRelayUpgradeRetry(record);
     return true;
   }
 
@@ -667,26 +792,39 @@ export class PeerMesh {
       if (record && !record.closed) {
         // Glare resolution: if both sides sent offers simultaneously, the
         // impolite peer (lower clientId) ignores the incoming offer; otherwise
-        // replace any stale/prior PC cleanly so reconnect offers always succeed.
+        // replace any stale/prior PC cleanly so reconnect/upgrade offers always succeed.
         if (record.offerPending && this.#config.localClientId < fromClientId) {
           this.#logger.debug('offer glare: impolite side ignoring offer', {
             fromClientId,
           });
           return;
         }
-        if (
+        if (record.viaRelay) {
+          // Keep WS relay active seamlessly while swapping in a fresh RTCPeerConnection
+          // to accept the peer's direct WebRTC upgrade offer (preserving any ICE
+          // candidates that arrived just ahead of the new offer).
+          this.#logger.debug(
+            'replacing RTCPeerConnection for incoming WebRTC upgrade offer while on WS relay',
+            { fromClientId }
+          );
+          this.#replacePeerConnectionForUpgrade(record, true);
+        } else if (
           record.offerPending ||
           record.everDirectReady ||
           record.pc.remoteDescription
         ) {
-          this.#logger.debug('replacing existing peer connection on incoming offer', {
-            fromClientId,
-            offerPending: record.offerPending,
-            everDirectReady: record.everDirectReady,
-          });
+          this.#logger.debug(
+            'replacing existing peer connection on incoming offer',
+            {
+              fromClientId,
+              offerPending: record.offerPending,
+              everDirectReady: record.everDirectReady,
+            }
+          );
           this.#saveOutboundQueue(fromClientId, record.outboundQueue);
           this.#peers.delete(fromClientId);
           this.#clearDisconnectGraceTimer(record);
+          this.#clearRelayUpgradeTimer(record);
           record.closed = true;
           record.pc.close();
           record = this.#createPeerRecord(entry);
@@ -709,16 +847,30 @@ export class PeerMesh {
     }
 
     if (type === 'signal.answer') {
+      const pc = record.pc;
+      if (pc.remoteDescription && pc.signalingState === 'stable') {
+        return;
+      }
       record.offerPending = false;
-      await record.pc.setRemoteDescription(data as RTCSessionDescriptionInit);
+      try {
+        await pc.setRemoteDescription(data as RTCSessionDescriptionInit);
+      } catch {
+        return;
+      }
+      if (record.closed || record.pc !== pc) {
+        return;
+      }
       record.remoteSignaled = true;
-      await this.#flushPendingIce(record);
+      await this.#flushPendingIce(record, pc);
       return;
     }
 
     if (type === 'signal.ice') {
       const candidate = data as RTCIceCandidateInit;
-      if (record.pc.remoteDescription) {
+      const pcActive =
+        record.pc.connectionState !== 'closed' &&
+        record.pc.connectionState !== 'failed';
+      if (pcActive && record.pc.remoteDescription) {
         try {
           await record.pc.addIceCandidate(candidate);
         } catch {
@@ -734,12 +886,17 @@ export class PeerMesh {
     record: PeerConnectionRecord,
     offer: RTCSessionDescriptionInit
   ): Promise<void> {
-    if (record.closed) return;
-    await record.pc.setRemoteDescription(offer);
+    const pc = record.pc;
+    if (record.closed || record.pc !== pc) return;
+    await pc.setRemoteDescription(offer);
+    if (record.closed || record.pc !== pc) return;
     record.remoteSignaled = true;
-    await this.#flushPendingIce(record);
-    const answer = await record.pc.createAnswer();
-    await record.pc.setLocalDescription(answer);
+    await this.#flushPendingIce(record, pc);
+    if (record.closed || record.pc !== pc) return;
+    const answer = await pc.createAnswer();
+    if (record.closed || record.pc !== pc) return;
+    await pc.setLocalDescription(answer);
+    if (record.closed || record.pc !== pc) return;
     this.#config.sendSignal('signal.answer', record.entry.clientId, answer);
   }
 
@@ -911,6 +1068,7 @@ export class PeerMesh {
     this.#closed = true;
     for (const rec of this.#peers.values()) {
       this.#clearDisconnectGraceTimer(rec);
+      this.#clearRelayUpgradeTimer(rec);
       if (!rec.closed) {
         rec.closed = true;
         rec.pc.close();
@@ -927,6 +1085,7 @@ export class PeerMesh {
     this.#messageListeners.clear();
     this.#peerReadyListeners.clear();
     this.#peerUpgradedListeners.clear();
+    this.#peerTransportChangeListeners.clear();
     this.#peerLeftListeners.clear();
     this.#peerDisconnectedListeners.clear();
     this.#authFailedListeners.clear();
@@ -1003,13 +1162,53 @@ export class PeerMesh {
       remoteSignaled: false,
       closed: false,
       disconnectGraceTimerId: null,
+      relayUpgradeTimerId: null,
+      relayUpgradeAttempts: 0,
       outboundQueue: savedQueue,
       inboundBuffer: [],
     };
     this.#peers.set(entry.clientId, record);
+    this.#attachPeerConnection(record, pc);
+    return record;
+  }
+
+  #replacePeerConnectionForUpgrade(
+    record: PeerConnectionRecord,
+    preservePendingIce: boolean = false
+  ): void {
+    this.#clearDisconnectGraceTimer(record);
+    this.#clearRelayUpgradeTimer(record);
+    const oldPc = record.pc;
+    const newPc = new this.#config.RTCPeerConnection(
+      this.#config.rtcConfiguration
+    );
+    const nonceBytes = this.#config.crypto.getRandomValues(new Uint8Array(16));
+    record.pc = newPc;
+    record.channels = {};
+    if (!preservePendingIce) {
+      record.pendingIceCandidates = [];
+    }
+    record.localNonce = bytesToBase64Url(nonceBytes);
+    record.helloSent = false;
+    record.verified = false;
+    record.offerPending = false;
+    record.remoteSignaled = false;
+    this.#attachPeerConnection(record, newPc);
+    try {
+      oldPc.close();
+    } catch {
+      // Ignore close errors on stale peer connection.
+    }
+  }
+
+  #attachPeerConnection(
+    record: PeerConnectionRecord,
+    pc: RTCPeerConnectionInterface
+  ): void {
+    const entry = record.entry;
 
     pc.addEventListener('icecandidate', (event) => {
-      if (event.candidate && !record.closed) {
+      if (event.candidate && !record.closed && record.pc === pc) {
         this.#config.sendSignal(
           'signal.ice',
           entry.clientId,
@@ -1019,7 +1218,7 @@ export class PeerMesh {
     });
 
     const handleConnectionState = () => {
-      if (record.closed || this.#closed) {
+      if (record.closed || this.#closed || record.pc !== pc) {
         return;
       }
       const rawState = pc.connectionState;
@@ -1058,17 +1257,20 @@ export class PeerMesh {
         this.#clearDisconnectGraceTimer(record);
         if (record.viaRelay) {
           // Background WebRTC upgrade failed while already running on WS relay ->
-          // close the failed peer connection and continue seamlessly on WS relay.
+          // close the failed peer connection, continue seamlessly on WS relay,
+          // and schedule a backed-off retry to upgrade back to direct WebRTC.
           this.#logger.info(
             'background WebRTC upgrade failed; continuing on WS relay',
             { peerId: entry.clientId }
           );
           record.offerPending = false;
+          record.pendingIceCandidates = [];
           try {
             pc.close();
           } catch {
             // Ignore close errors on failed peer connection.
           }
+          this.#scheduleRelayUpgradeRetry(record);
           return;
         }
         const canRelay = this.#canRelayNow();
@@ -1079,7 +1281,16 @@ export class PeerMesh {
           });
           record.viaRelay = true;
           record.verified = true;
+          record.offerPending = false;
+          record.pendingIceCandidates = [];
+          try {
+            pc.close();
+          } catch {
+            // Ignore close errors on failed peer connection.
+          }
           this.#promotePeerReady(record);
+          this.#emitPeerTransportChange(record.entry);
+          this.#scheduleRelayUpgradeRetry(record);
           return;
         }
         if (!record.viaRelay) {
@@ -1087,6 +1298,7 @@ export class PeerMesh {
             peerId: entry.clientId,
             canRelay,
           });
+          this.#clearRelayUpgradeTimer(record);
           record.ready = false;
           record.closed = true;
           this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
@@ -1102,7 +1314,12 @@ export class PeerMesh {
       if (state === 'disconnected' && record.everDirectReady && !record.viaRelay) {
         const teardownDisconnected = () => {
           this.#clearDisconnectGraceTimer(record);
-          if (record.closed || this.#closed || record.viaRelay) {
+          if (
+            record.closed ||
+            this.#closed ||
+            record.viaRelay ||
+            record.pc !== pc
+          ) {
             return;
           }
           const curIce = pc.iceConnectionState;
@@ -1114,6 +1331,7 @@ export class PeerMesh {
           ) {
             return;
           }
+          this.#clearRelayUpgradeTimer(record);
           record.ready = false;
           record.closed = true;
           this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
@@ -1146,6 +1364,7 @@ export class PeerMesh {
 
       if (state === 'closed' && !record.viaRelay) {
         this.#clearDisconnectGraceTimer(record);
+        this.#clearRelayUpgradeTimer(record);
         record.ready = false;
         record.closed = true;
         this.#saveOutboundQueue(entry.clientId, record.outboundQueue);
@@ -1165,6 +1384,9 @@ export class PeerMesh {
     pc.addEventListener('iceconnectionstatechange', handleConnectionState);
 
     pc.addEventListener('datachannel', (event) => {
+      if (record.closed || record.pc !== pc) {
+        return;
+      }
       const channel = event.channel as unknown as RTCDataChannelInterface;
       const label = channel.label as MeshChannelName;
       if (
@@ -1175,29 +1397,32 @@ export class PeerMesh {
         this.#attachChannel(record, label, channel);
       }
     });
-
-    return record;
   }
 
   async #initiateOffer(record: PeerConnectionRecord): Promise<void> {
+    const pc = record.pc;
+    if (record.closed || record.pc !== pc) return;
     record.offerPending = true;
     for (const def of MESH_CHANNELS) {
-      const channel = record.pc.createDataChannel(def.name, def.init);
+      const channel = pc.createDataChannel(def.name, def.init);
       this.#attachChannel(record, def.name, channel);
     }
-    const offer = await record.pc.createOffer();
-    if (record.closed) return;
-    await record.pc.setLocalDescription(offer);
-    if (record.closed) return;
+    const offer = await pc.createOffer();
+    if (record.closed || record.pc !== pc) return;
+    await pc.setLocalDescription(offer);
+    if (record.closed || record.pc !== pc) return;
     this.#config.sendSignal('signal.offer', record.entry.clientId, offer);
   }
 
-  async #flushPendingIce(record: PeerConnectionRecord): Promise<void> {
+  async #flushPendingIce(
+    record: PeerConnectionRecord,
+    pc: RTCPeerConnectionInterface = record.pc
+  ): Promise<void> {
     const queued = record.pendingIceCandidates.splice(0);
     for (const candidate of queued) {
-      if (record.closed) return;
+      if (record.closed || record.pc !== pc) return;
       try {
-        await record.pc.addIceCandidate(candidate);
+        await pc.addIceCandidate(candidate);
       } catch {
         // Ignore stale or unsupported ICE candidates so remaining ones are still added.
       }
@@ -1212,7 +1437,7 @@ export class PeerMesh {
     record.channels[name] = channel;
 
     const handleOpen = () => {
-      if (record.closed) return;
+      if (record.closed || record.channels[name] !== channel) return;
       if (name === 'ordered' && !record.helloSent) {
         record.helloSent = true;
         const hello: AuthHelloMessage = {
@@ -1227,7 +1452,7 @@ export class PeerMesh {
     };
 
     channel.addEventListener('message', (event) => {
-      if (record.closed) return;
+      if (record.closed || record.channels[name] !== channel) return;
       let parsed: unknown;
       try {
         const raw =
@@ -1265,7 +1490,8 @@ export class PeerMesh {
         record.closed ||
         this.#closed ||
         record.viaRelay ||
-        !record.everDirectReady
+        !record.everDirectReady ||
+        record.channels[name] !== channel
       ) {
         return;
       }
@@ -1275,6 +1501,7 @@ export class PeerMesh {
           channel: name,
         });
         this.#clearDisconnectGraceTimer(record);
+        this.#clearRelayUpgradeTimer(record);
         record.ready = false;
         record.closed = true;
         this.#saveOutboundQueue(record.entry.clientId, record.outboundQueue);
@@ -1415,6 +1642,8 @@ export class PeerMesh {
     if (record.closed || !record.viaRelay) {
       return;
     }
+    this.#clearRelayUpgradeTimer(record);
+    record.relayUpgradeAttempts = 0;
     record.viaRelay = false;
     record.everDirectReady = true;
     record.offerPending = false;
@@ -1431,6 +1660,7 @@ export class PeerMesh {
     for (const listener of this.#peerUpgradedListeners) {
       listener(record.entry);
     }
+    this.#emitPeerTransportChange(record.entry);
 
     const inbound = record.inboundBuffer.splice(0);
     for (const item of inbound) {
@@ -1439,23 +1669,32 @@ export class PeerMesh {
   }
 
   async #detectTurnForRecord(record: PeerConnectionRecord): Promise<void> {
+    const pc = record.pc;
     if (
       record.closed ||
       record.viaRelay ||
-      typeof record.pc.getStats !== 'function'
+      typeof pc.getStats !== 'function'
     ) {
       return;
     }
     try {
-      const report = await record.pc.getStats();
-      if (record.closed || record.viaRelay) {
+      const report = await pc.getStats();
+      if (record.closed || record.viaRelay || record.pc !== pc) {
         return;
       }
+      const prevTurn = record.usedTurn;
+      const prevServerTurn = record.usedServerTurn;
       const entries = Array.from(report);
       record.usedTurn = isReportAnyTurnRelayed(entries);
       record.usedServerTurn =
         record.usedTurn &&
         isReportServerTurnRelayed(entries, this.#serverTurnUrls);
+      if (
+        record.usedTurn !== prevTurn ||
+        record.usedServerTurn !== prevServerTurn
+      ) {
+        this.#emitPeerTransportChange(record.entry);
+      }
     } catch {
       // Ignore getStats errors on closing peer connections.
     }
