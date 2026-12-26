@@ -47,7 +47,7 @@ export interface PeerMeshConfig {
     type: 'signal.offer' | 'signal.answer' | 'signal.ice',
     targetClientId: string,
     data: RTCSessionDescriptionInit | RTCIceCandidateInit
-  ) => void;
+  ) => boolean | void;
   sendRelay?: (
     targetClientId: string,
     channel: MeshChannelName,
@@ -101,6 +101,23 @@ interface ForwardEnvelope {
   targetClientId?: string;
   ttl: number;
   data: unknown;
+}
+
+interface MeshSignalEnvelope {
+  __meshSignal: 'signal.offer' | 'signal.answer' | 'signal.ice';
+  data: RTCSessionDescriptionInit | RTCIceCandidateInit;
+}
+
+function isMeshSignalEnvelope(data: unknown): data is MeshSignalEnvelope {
+  if (!data || typeof data !== 'object' || !('__meshSignal' in data)) {
+    return false;
+  }
+  const type = (data as MeshSignalEnvelope).__meshSignal;
+  return (
+    type === 'signal.offer' ||
+    type === 'signal.answer' ||
+    type === 'signal.ice'
+  );
 }
 
 interface PeerConnectionRecord {
@@ -358,6 +375,75 @@ export class PeerMesh {
       }
     }
     return initiated;
+  }
+
+  /**
+   * Returns `true` when at least one other peer has an active direct
+   * DataChannel that can forward WebRTC signaling envelopes to `targetClientId`
+   * if the Lobby server WebSocket is unavailable or detached.
+   */
+  canForwardSignalTo(targetClientId: string): boolean {
+    if (this.#closed || !this.#directory.has(targetClientId)) {
+      return false;
+    }
+    for (const [peerId, rec] of this.#peers) {
+      if (
+        peerId !== targetClientId &&
+        !rec.closed &&
+        rec.ready &&
+        !rec.viaRelay
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  #sendSignal(
+    type: 'signal.offer' | 'signal.answer' | 'signal.ice',
+    targetClientId: string,
+    data: RTCSessionDescriptionInit | RTCIceCandidateInit
+  ): void {
+    const sentViaServer = this.#config.sendSignal(type, targetClientId, data);
+    if (sentViaServer === false) {
+      this.#forwardSignalViaPeers(type, targetClientId, data);
+    }
+  }
+
+  #forwardSignalViaPeers(
+    type: 'signal.offer' | 'signal.answer' | 'signal.ice',
+    targetClientId: string,
+    data: RTCSessionDescriptionInit | RTCIceCandidateInit
+  ): boolean {
+    if (this.#closed || !this.#directory.has(targetClientId)) {
+      return false;
+    }
+    const signalPayload: MeshSignalEnvelope = {
+      __meshSignal: type,
+      data,
+    };
+    const envelope = this.#nextForwardEnvelope(signalPayload, targetClientId);
+    let sentCount = 0;
+    for (const [peerId, rec] of this.#peers) {
+      if (
+        peerId === targetClientId ||
+        rec.closed ||
+        !rec.ready ||
+        rec.viaRelay
+      ) {
+        continue;
+      }
+      this.#sendDirect(rec, 'ordered', envelope);
+      sentCount += 1;
+    }
+    if (sentCount > 0) {
+      this.#logger.debug('forwarded mesh signal via peer DataChannels', {
+        type,
+        targetClientId,
+        relayPeers: sentCount,
+      });
+    }
+    return sentCount > 0;
   }
 
   setEagerRelay(enabled: boolean): void {
@@ -897,7 +983,7 @@ export class PeerMesh {
     if (record.closed || record.pc !== pc) return;
     await pc.setLocalDescription(answer);
     if (record.closed || record.pc !== pc) return;
-    this.#config.sendSignal('signal.answer', record.entry.clientId, answer);
+    this.#sendSignal('signal.answer', record.entry.clientId, answer);
   }
 
   handleRelayMessage(
@@ -1110,9 +1196,18 @@ export class PeerMesh {
 
       const isForUs =
         !fwd.targetClientId || fwd.targetClientId === this.#config.localClientId;
+      const isSignal = isMeshSignalEnvelope(fwd.data);
       if (isForUs) {
-        for (const listener of this.#messageListeners) {
-          listener(fwd.originClientId, channel, fwd.data);
+        if (isSignal) {
+          void this.handleSignal(
+            (fwd.data as MeshSignalEnvelope).__meshSignal,
+            fwd.originClientId,
+            (fwd.data as MeshSignalEnvelope).data
+          );
+        } else {
+          for (const listener of this.#messageListeners) {
+            listener(fwd.originClientId, channel, fwd.data);
+          }
         }
       }
 
@@ -1124,6 +1219,12 @@ export class PeerMesh {
         const nextHop: ForwardEnvelope = { ...fwd, ttl: fwd.ttl - 1 };
         for (const [peerId, peerRec] of this.#peers) {
           if (peerId === hopClientId || peerId === fwd.originClientId) {
+            continue;
+          }
+          if (
+            isSignal &&
+            (peerRec.closed || !peerRec.ready || peerRec.viaRelay)
+          ) {
             continue;
           }
           this.#sendDirect(peerRec, channel, nextHop);
@@ -1209,7 +1310,7 @@ export class PeerMesh {
 
     pc.addEventListener('icecandidate', (event) => {
       if (event.candidate && !record.closed && record.pc === pc) {
-        this.#config.sendSignal(
+        this.#sendSignal(
           'signal.ice',
           entry.clientId,
           event.candidate.toJSON()
@@ -1411,7 +1512,7 @@ export class PeerMesh {
     if (record.closed || record.pc !== pc) return;
     await pc.setLocalDescription(offer);
     if (record.closed || record.pc !== pc) return;
-    this.#config.sendSignal('signal.offer', record.entry.clientId, offer);
+    this.#sendSignal('signal.offer', record.entry.clientId, offer);
   }
 
   async #flushPendingIce(

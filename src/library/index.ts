@@ -810,12 +810,16 @@ export class LobbyRoom {
       partialMeshThreshold: params.partialMeshThreshold,
       partialMeshDegree: params.partialMeshDegree,
       sendSignal: (type, targetClientId, data) => {
+        if (!this.isServerWsConnected) {
+          return false;
+        }
         this.#sendWs<SignalPayload>({
           v: PROTOCOL_VERSION,
           type,
           roomId: this.#room.id,
           payload: { targetClientId, data },
         });
+        return true;
       },
       sendRelay: (targetClientId, channel, data) => {
         this.#sendWs<RelayPayload>({
@@ -1034,7 +1038,8 @@ export class LobbyRoom {
         void this.#recoverBroadcasterConnection('broadcaster-mesh-lost');
       } else if (
         this.#mesh.getPeerEntry(disconnectedClientId) &&
-        this.isServerWsConnected &&
+        (this.isServerWsConnected ||
+          this.#mesh.canForwardSignalTo(disconnectedClientId)) &&
         (this.isBroadcaster || this.#clientId < disconnectedClientId)
       ) {
         this.#schedulePeerReconnect(disconnectedClientId);
@@ -2222,7 +2227,7 @@ export class LobbyRoom {
       this.#left ||
       this.#peerReconnectTimers.has(clientId) ||
       !this.#mesh.getPeerEntry(clientId) ||
-      !this.isServerWsConnected
+      (!this.isServerWsConnected && !this.#mesh.canForwardSignalTo(clientId))
     ) {
       return;
     }
@@ -2241,7 +2246,7 @@ export class LobbyRoom {
       this.#peerReconnectTimers.delete(clientId);
       if (
         this.#left ||
-        !this.isServerWsConnected ||
+        (!this.isServerWsConnected && !this.#mesh.canForwardSignalTo(clientId)) ||
         !this.#mesh.getPeerEntry(clientId) ||
         this.#mesh.isPeerReady(clientId)
       ) {
@@ -3400,6 +3405,43 @@ export class LobbyRoom {
             attempt,
             error: err instanceof Error ? err.message : String(err),
           });
+          // If the Lobby server is unreachable, try re-negotiating the broadcaster
+          // DataChannel by forwarding WebRTC signals through other connected peers.
+          const targetBroadcaster = this.#broadcasterClientId;
+          if (
+            !this.#left &&
+            !this.isBroadcaster &&
+            targetBroadcaster &&
+            targetBroadcaster !== this.#clientId &&
+            !this.#mesh.isPeerReady(targetBroadcaster) &&
+            this.#mesh.canForwardSignalTo(targetBroadcaster)
+          ) {
+            this.#logger.info(
+              'server unreachable during recovery; attempting peer-forwarded mesh reconnect to broadcaster',
+              { attempt, targetBroadcaster }
+            );
+            this.#mesh.reconnectPeer(targetBroadcaster);
+            const peerRecovered = await this.#waitForPeerMeshRecovery(
+              targetBroadcaster,
+              stepTimeout
+            );
+            if (peerRecovered && !this.#left) {
+              if (this.#voice.connected) {
+                const voicePeer =
+                  this.#voice.getPeerAudioState(targetBroadcaster);
+                if (voicePeer.voiceJoined && !voicePeer.connected) {
+                  this.#voice.reconnectPeer(targetBroadcaster);
+                  await this.#waitForPeerVoiceRecovery(
+                    targetBroadcaster,
+                    stepTimeout
+                  );
+                }
+              }
+              this.#state.setReconnecting(false);
+              this.#setConnectionStatus('connected', undefined, 0);
+              return;
+            }
+          }
         }
 
         if (this.#left) {

@@ -877,4 +877,171 @@ describe('Eager WS relay with seamless WebRTC P2P upgrade (RELAY_BEFORE_P2P)', (
       await server.close();
     }
   });
+
+  test('forwards mesh WebRTC signaling through other peer DataChannels when server WS is detached or offline', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 50 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://peer-signal-forward.example.com';
+
+    let serverSignalCount = 0;
+    const countServerSignals = (msg: Record<string, unknown>) => {
+      if (
+        msg.type === 'signal.offer' ||
+        msg.type === 'signal.answer' ||
+        msg.type === 'signal.ice'
+      ) {
+        serverSignalCount += 1;
+      }
+    };
+
+    let serverClosed = false;
+    try {
+      const alice = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'psf_alice',
+        'alice',
+        { broadcasterOnlyWs: true, onWsSend: countServerSignals }
+      );
+      const bob = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'psf_bob',
+        'bob',
+        { broadcasterOnlyWs: true, onWsSend: countServerSignals }
+      );
+      const cathy = await createPlayer(
+        world,
+        address,
+        baseUrl,
+        'psf_cathy',
+        'cathy',
+        { broadcasterOnlyWs: true, onWsSend: countServerSignals }
+      );
+
+      const created = await alice.sdk.createRoom({
+        name: 'Peer Forward Signal Room',
+        visibility: 'public',
+        persistenceMode: 'p2p_only',
+      });
+      const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+      const [bobRoom, cathyRoom] = await Promise.all([
+        bob.sdk.joinRoom({ code: created.code }),
+        cathy.sdk.joinRoom({ code: created.code }),
+      ]);
+
+      const allIds = [aliceRoom.clientId, bobRoom.clientId, cathyRoom.clientId];
+      await Promise.all([
+        aliceRoom.waitForMesh(allIds),
+        bobRoom.waitForMesh(allIds),
+        cathyRoom.waitForMesh(allIds),
+      ]);
+      await world.clock.advanceBy(150);
+
+      // Non-broadcasters detached their server WS once direct mesh was ready.
+      expect(aliceRoom.isBroadcaster).toBe(true);
+      expect(bobRoom.isServerWsConnected).toBe(false);
+      expect(cathyRoom.isServerWsConnected).toBe(false);
+
+      // Verify internal __meshSignal envelopes never leak to app message listeners.
+      let leakedSignalMessages = 0;
+      const checkLeak = (_from: string, _ch: string, data: unknown) => {
+        if (data && typeof data === 'object' && '__meshSignal' in data) {
+          leakedSignalMessages += 1;
+        }
+      };
+      aliceRoom.mesh.onMessage(checkLeak);
+      bobRoom.mesh.onMessage(checkLeak);
+      cathyRoom.mesh.onMessage(checkLeak);
+
+      // 1. Drop Bob <-> Cathy's direct DataChannel while both have detached WS.
+      // Signaling must forward through Alice's DataChannels with ZERO server WS signals!
+      const signalsBeforeBobCathy = serverSignalCount;
+      const droppedBC = world.dropWebRTC(
+        bob.netClient,
+        cathy.netClient,
+        'failed',
+        'data'
+      );
+      expect(droppedBC).toBe(1);
+
+      await world.clock.advanceBy(600);
+      await Promise.all([
+        bobRoom.mesh.waitForPeers([cathyRoom.clientId]),
+        cathyRoom.mesh.waitForPeers([bobRoom.clientId]),
+      ]);
+
+      expect(serverSignalCount).toBe(signalsBeforeBobCathy);
+      expect(bobRoom.mesh.isPeerReady(cathyRoom.clientId)).toBe(true);
+      expect(cathyRoom.mesh.isPeerReady(bobRoom.clientId)).toBe(true);
+      expect(bobRoom.mesh.isPeerRelayed(cathyRoom.clientId)).toBe(false);
+      expect(leakedSignalMessages).toBe(0);
+
+      const receivedOnCathy: string[] = [];
+      cathyRoom.mesh.onMessage((_from, ch, data) => {
+        if (ch === 'ordered' && data && typeof data === 'object' && 'v' in data) {
+          receivedOnCathy.push((data as { v: string }).v);
+        }
+      });
+      bobRoom.mesh.sendTo(cathyRoom.clientId, 'ordered', {
+        v: 'reconnected-via-alice',
+      });
+      await world.clock.advanceBy(100);
+      expect(receivedOnCathy).toEqual(['reconnected-via-alice']);
+
+      // 2. Shut down the Lobby server completely, then drop Alice (broadcaster) <-> Bob.
+      // Alice and Bob must heal their direct DataChannel by forwarding signals via Cathy!
+      await server.close();
+      serverClosed = true;
+      await world.clock.advanceBy(100);
+      expect(aliceRoom.isServerWsConnected).toBe(false);
+      expect(bobRoom.isServerWsConnected).toBe(false);
+
+      const droppedAB = world.dropWebRTC(
+        alice.netClient,
+        bob.netClient,
+        'failed',
+        'data'
+      );
+      expect(droppedAB).toBe(1);
+
+      await world.clock.advanceBy(600);
+      await Promise.all([
+        aliceRoom.mesh.waitForPeers([bobRoom.clientId]),
+        bobRoom.mesh.waitForPeers([aliceRoom.clientId]),
+      ]);
+
+      expect(aliceRoom.mesh.isPeerReady(bobRoom.clientId)).toBe(true);
+      expect(bobRoom.mesh.isPeerReady(aliceRoom.clientId)).toBe(true);
+      expect(leakedSignalMessages).toBe(0);
+
+      const receivedOnAlice: string[] = [];
+      aliceRoom.mesh.onMessage((_from, ch, data) => {
+        if (ch === 'ordered' && data && typeof data === 'object' && 'v' in data) {
+          receivedOnAlice.push((data as { v: string }).v);
+        }
+      });
+      bobRoom.mesh.sendTo(aliceRoom.clientId, 'ordered', {
+        v: 'healed-without-server',
+      });
+      await world.clock.advanceBy(100);
+      expect(receivedOnAlice).toEqual(['healed-without-server']);
+
+      await Promise.all([
+        bobRoom.leave().catch(() => {}),
+        cathyRoom.leave().catch(() => {}),
+        aliceRoom.leave().catch(() => {}),
+      ]);
+    } finally {
+      if (!serverClosed) {
+        await server.close();
+      }
+    }
+  });
 });
