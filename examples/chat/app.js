@@ -78,12 +78,6 @@ function saveVoiceSettings(patch) {
 const savedServer = localStorage.getItem(SERVER_STORAGE_KEY);
 if (savedServer) {
   serverUrlInput.value = savedServer;
-} else if (
-  (window.location.protocol === 'http:' ||
-    window.location.protocol === 'https:') &&
-  !window.location.hostname.endsWith('.github.io')
-) {
-  serverUrlInput.value = window.location.origin;
 }
 
 let client = null;

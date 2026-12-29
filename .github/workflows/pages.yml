@@ -38,7 +38,7 @@ jobs:
           cp -r site/* _site/
           cp dist/lobby.min.js _site/
           cp dist/lobby.min.js.map _site/
-          cp -r dist/examples _site/examples
+          cp -r examples _site/examples
           touch _site/.nojekyll
 
       - name: Setup Pages
