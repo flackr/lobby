@@ -78,6 +78,12 @@ function saveVoiceSettings(patch) {
 const savedServer = localStorage.getItem(SERVER_STORAGE_KEY);
 if (savedServer) {
   serverUrlInput.value = savedServer;
+} else if (
+  (window.location.protocol === 'http:' ||
+    window.location.protocol === 'https:') &&
+  !window.location.hostname.endsWith('.github.io')
+) {
+  serverUrlInput.value = window.location.origin;
 }
 
 let client = null;
@@ -803,7 +809,8 @@ document
     try {
       showLobbyError('');
       const name = document.getElementById('room-name').value.trim();
-      const visibility = document.getElementById('room-visibility').value;
+      const rawVisibility = document.getElementById('room-visibility').value;
+      const visibility = rawVisibility === 'friends' ? 'friends' : 'private';
       const persistenceMode = document.getElementById('room-persistence').value;
       const room = await client.createRoom({
         name,

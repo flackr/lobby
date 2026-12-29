@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Lobby — Hybrid WebRTC Multiplayer Lobby, Shared State &amp; Voice SDK</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0b1120;
+        --surface: #151f32;
+        --surface-alt: #0f172a;
+        --border: #28354d;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-hover: #0ea5e9;
+        --accent-soft: rgba(56, 189, 248, 0.14);
+        --green: #4ade80;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+          Roboto, sans-serif;
+        background: radial-gradient(
+            ellipse 80% 50% at 50% -10%,
+            rgba(56, 189, 248, 0.14),
+            transparent 65%
+          ),
+          var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+      }
+
+      a {
+        color: var(--accent);
+        text-decoration: none;
+      }
+
+      a:hover {
+        text-decoration: underline;
+      }
+
+      .container {
+        max-width: 1040px;
+        margin: 0 auto;
+        padding: 0 20px;
+      }
+
+      nav.topbar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+        padding: 18px 0;
+        border-bottom: 1px solid var(--border);
+      }
+
+      .brand {
+        font-size: 1.15rem;
+        font-weight: 700;
+        letter-spacing: -0.02em;
+        color: var(--text);
+      }
+
+      .brand span {
+        color: var(--accent);
+      }
+
+      .top-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 16px;
+        font-size: 0.92rem;
+      }
+
+      .top-links a {
+        color: var(--muted);
+      }
+
+      .top-links a:hover {
+        color: var(--text);
+        text-decoration: none;
+      }
+
+      .hero {
+        padding: 56px 0 40px;
+      }
+
+      .pill {
+        display: inline-block;
+        padding: 4px 12px;
+        border-radius: 999px;
+        background: var(--accent-soft);
+        color: var(--accent);
+        font-size: 0.8rem;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+        margin-bottom: 14px;
+      }
+
+      .hero h1 {
+        margin: 0 0 14px;
+        font-size: clamp(2rem, 4.4vw, 3rem);
+        line-height: 1.15;
+        letter-spacing: -0.03em;
+        max-width: 22ch;
+      }
+
+      .hero p {
+        margin: 0 0 26px;
+        color: var(--muted);
+        font-size: 1.08rem;
+        max-width: 64ch;
+      }
+
+      .cta-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 18px;
+        border-radius: 10px;
+        font-weight: 600;
+        font-size: 0.94rem;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        transition: border-color 140ms ease, background 140ms ease;
+      }
+
+      .btn:hover {
+        text-decoration: none;
+        border-color: var(--accent);
+      }
+
+      .btn.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #082f49;
+      }
+
+      .btn.primary:hover {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
+
+      section.block {
+        padding: 28px 0;
+      }
+
+      section.block h2 {
+        margin: 0 0 8px;
+        font-size: 1.45rem;
+        letter-spacing: -0.02em;
+      }
+
+      section.block .lead {
+        margin: 0 0 20px;
+        color: var(--muted);
+        max-width: 68ch;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        gap: 16px;
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 18px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .card h3 {
+        margin: 0;
+        font-size: 1.04rem;
+      }
+
+      .card p {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.91rem;
+      }
+
+      .card .card-link {
+        margin-top: auto;
+        padding-top: 8px;
+        font-size: 0.89rem;
+        font-weight: 600;
+      }
+
+      .code-card {
+        background: var(--surface-alt);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px 18px;
+        overflow-x: auto;
+      }
+
+      pre {
+        margin: 0;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          monospace;
+        font-size: 0.84rem;
+        line-height: 1.55;
+        color: #e2e8f0;
+      }
+
+      .kw {
+        color: #7dd3fc;
+      }
+
+      .str {
+        color: #86efac;
+      }
+
+      .cmt {
+        color: #64748b;
+      }
+
+      .mode-list {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+        gap: 14px;
+      }
+
+      .mode {
+        background: var(--surface-alt);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 14px 16px;
+      }
+
+      .mode code {
+        color: var(--accent);
+        font-weight: 600;
+        font-size: 0.92rem;
+      }
+
+      .mode p {
+        margin: 6px 0 0;
+        color: var(--muted);
+        font-size: 0.88rem;
+      }
+
+      footer {
+        margin-top: 40px;
+        padding: 24px 0 40px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 0.86rem;
+        color: var(--muted);
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <nav class="topbar">
+        <div class="brand">Lobby<span>.js</span></div>
+        <div class="top-links">
+          <a href="#demos">Live Demos</a>
+          <a href="#guides">Guides</a>
+          <a href="#consistency">State Model</a>
+          <a href="https://github.com/flackr/lobby">GitHub</a>
+        </div>
+      </nav>
+
+      <header class="hero">
+        <span class="pill">Open-Source WebRTC Multiplayer Infrastructure</span>
+        <h1>Build multiplayer web games without running a game server.</h1>
+        <p>
+          <strong>Lobby</strong> is a self-hostable TypeScript backend and
+          drop-in browser SDK (<code>lobby.min.js</code>) providing OAuth PKCE
+          sign-in, room discovery, WebRTC peer-to-peer mesh networking,
+          three-tier synchronized shared state, optional event persistence, and
+          spatial voice &amp; video chat.
+        </p>
+        <div class="cta-row">
+          <a
+            class="btn primary"
+            href="https://github.com/flackr/lobby/blob/main/docs/GAME_AUTHOR_GUIDE.md"
+          >
+            Read the Game Author Guide
+          </a>
+          <a class="btn" href="./examples/benchmark/">
+            Run Crypto &amp; 60 Hz Benchmark
+          </a>
+          <a class="btn" href="./examples/chat/">
+            Try P2P Chat &amp; Voice Demo
+          </a>
+        </div>
+      </header>
+
+      <section id="demos" class="block">
+        <h2>Interactive Demos &amp; Benchmarks</h2>
+        <p class="lead">
+          Test Lobby directly in your browser — no local build or server setup
+          required.
+        </p>
+        <div class="grid">
+          <div class="card">
+            <h3>Crypto &amp; 60 Hz Signing Benchmark</h3>
+            <p>
+              Measures Lobby's Web Crypto envelope signing and verification
+              (ECDSA P-256) against Ed25519, HMAC-SHA256, and unsigned JSON on
+              your device, including 60 Hz frame-budget impact across 2–10
+              peers and a copyable Markdown report.
+            </p>
+            <a class="card-link" href="./examples/benchmark/">
+              Launch Benchmark &rarr;
+            </a>
+          </div>
+          <div class="card">
+            <h3>P2P Chat &amp; Spatial Voice Example</h3>
+            <p>
+              A complete single-page app demonstrating OAuth PKCE login, room
+              creation/joining, ordered chat history, eventual topics &amp;
+              counters, transient typing indicators, and opt-in WebRTC voice
+              with spatial audio.
+            </p>
+            <a class="card-link" href="./examples/chat/">
+              Open Chat Demo &rarr;
+            </a>
+          </div>
+          <div class="card">
+            <h3>Drop-In Browser Bundle</h3>
+            <p>
+              Include a single zero-dependency script tag from your Lobby server
+              (or this site) to expose the <code>window.lobby</code> SDK global.
+            </p>
+            <a class="card-link" href="./lobby.min.js">
+              Inspect lobby.min.js &rarr;
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <section id="consistency" class="block">
+        <h2>Three Consistency Modes in One Shared State API</h2>
+        <p class="lead">
+          Pick the exact trade-off between strict global ordering, low-latency
+          P2P convergence, and zero-overhead ephemeral updates on a per-write
+          basis.
+        </p>
+        <div class="mode-list">
+          <div class="mode">
+            <code>state.ordered.*</code>
+            <p>
+              Routed through the elected room broadcaster with strict global
+              sequence numbers, automatic broadcaster failover, and optional
+              PostgreSQL persistence &amp; snapshots.
+            </p>
+          </div>
+          <div class="mode">
+            <code>state.eventual.*</code>
+            <p>
+              Broadcast peer-to-peer with Hybrid Logical Clock (HLC) ordering,
+              last-write-wins registers, commutative counters, and CRDT
+              lists/sets — converging automatically even offline or across
+              partitions.
+            </p>
+          </div>
+          <div class="mode">
+            <code>state.transient.*</code>
+            <p>
+              Sent directly over an unreliable, unordered WebRTC data channel
+              with zero persistence and zero per-message signing overhead —
+              ideal for cursors, transforms, and high-frequency telemetry.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>Quick Taste of the SDK</h2>
+        <div class="code-card">
+          <pre><span class="kw">const</span> client = <span class="kw">new</span> lobby.LobbyClient({
+  serverUrl: <span class="str">'https://lobby.serializer.ca'</span>,
+  persistSession: <span class="kw">true</span>,
+});
+
+<span class="cmt">// Restore session or complete OAuth PKCE redirect callback</span>
+<span class="kw">const</span> session = (<span class="kw">await</span> client.handleRedirectCallback()) || (<span class="kw">await</span> client.restoreSession());
+<span class="kw">const</span> room = <span class="kw">await</span> client.joinRoom({ code: <span class="str">'ABC123'</span> });
+<span class="kw">const</span> state = room.createSharedState({ scores: {}, log: [], cursors: {} });
+
+<span class="kw">await</span> state.ordered.log.push({ text: <span class="str">'Match started!'</span> });  <span class="cmt">// strictly ordered</span>
+<span class="kw">await</span> state.scores.at(session.user.username).add(1);    <span class="cmt">// eventual commutative counter</span>
+state.transient.cursors.at(room.clientId).set({ x, y }); <span class="cmt">// unreliable P2P update</span></pre>
+        </div>
+      </section>
+
+      <section class="block">
+        <h2>Core Capabilities</h2>
+        <div class="grid">
+          <div class="card">
+            <h3>Zero Server Private-Key Custody</h3>
+            <p>
+              Clients generate non-extractable ECDSA P-256 keys in IndexedDB per
+              session and per game <code>base_url</code>. Lobby never receives
+              or stores user private keys, isolating every game origin.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Automatic NAT Traversal &amp; Failover</h3>
+            <p>
+              Negotiates direct WebRTC P2P meshes with optional WebSocket relay
+              fallback, split low-bandwidth/video TURN policies, peer-forwarded
+              signaling, and automatic background P2P upgrades.
+            </p>
+          </div>
+          <div class="card">
+            <h3>Built-In Voice &amp; Video Chat</h3>
+            <p>
+              Opt-in WebRTC voice with adaptive auto-VAD, push-to-talk, and
+              Web Audio 2D/3D spatial panning, plus multi-track camera &amp;
+              screen-share video support.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section id="guides" class="block">
+        <h2>Documentation &amp; Guides</h2>
+        <p class="lead">
+          Everything you need to integrate the browser SDK or self-host your own
+          Lobby instance.
+        </p>
+        <div class="grid">
+          <div class="card">
+            <h3>Game Author Guide</h3>
+            <p>
+              End-to-end walkthrough for integrating authentication, rooms,
+              shared state, voice/video, and reconnect handling into your game.
+            </p>
+            <a
+              class="card-link"
+              href="https://github.com/flackr/lobby/blob/main/docs/GAME_AUTHOR_GUIDE.md"
+            >
+              Read Guide &rarr;
+            </a>
+          </div>
+          <div class="card">
+            <h3>Shared Data Structures</h3>
+            <p>
+              Detailed reference for maps, registers, counters, CRDT lists,
+              sets, atomic transactions, and version conflict guards.
+            </p>
+            <a
+              class="card-link"
+              href="https://github.com/flackr/lobby/blob/main/docs/DATA_STRUCTURES.md"
+            >
+              Read Reference &rarr;
+            </a>
+          </div>
+          <div class="card">
+            <h3>System Architecture</h3>
+            <p>
+              Deep dive into OAuth PKCE scoping, Web Crypto identity, WebSocket
+              signaling, broadcaster epochs, partial meshes, and persistence.
+            </p>
+            <a
+              class="card-link"
+              href="https://github.com/flackr/lobby/blob/main/docs/ARCHITECTURE.md"
+            >
+              Read Architecture &rarr;
+            </a>
+          </div>
+          <div class="card">
+            <h3>Self-Hosting &amp; Server Setup</h3>
+            <p>
+              Production setup with PostgreSQL migrations, coturn TURN servers,
+              per-origin approval policies, systemd, and live telemetry.
+            </p>
+            <a
+              class="card-link"
+              href="https://github.com/flackr/lobby/blob/main/docs/SERVER_SETUP.md"
+            >
+              Read Setup Guide &rarr;
+            </a>
+          </div>
+        </div>
+      </section>
+
+      <footer>
+        <span>Lobby — Open-source multiplayer lobby &amp; WebRTC SDK</span>
+        <span>
+          <a href="https://github.com/flackr/lobby">Source on GitHub</a> ·
+          <a href="./examples/benchmark/">Benchmark</a> ·
+          <a href="./examples/chat/">Chat Demo</a>
+        </span>
+      </footer>
+    </div>
+  </body>
+</html>

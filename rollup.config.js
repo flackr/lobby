@@ -31,7 +31,8 @@ export default [{
     plugins: [typescript(), terser(), copy({
       targets: [
         { src: 'src/public/index.html', dest: 'dist' },
-        { src: 'src/public/css/style.css', dest: 'dist/css' }
+        { src: 'src/public/css/style.css', dest: 'dist/css' },
+        { src: 'examples', dest: 'dist' }
       ]
     })]
   }];

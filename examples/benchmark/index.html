@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <title>Lobby — Crypto &amp; 60 Hz Signing Benchmark</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #0f172a;
+        --surface: #1e293b;
+        --surface-alt: #162033;
+        --border: #334155;
+        --text: #f1f5f9;
+        --muted: #94a3b8;
+        --accent: #38bdf8;
+        --accent-hover: #0ea5e9;
+        --good: #22c55e;
+        --warn: #f59e0b;
+        --bad: #ef4444;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI',
+          Roboto, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+
+      main {
+        max-width: 1080px;
+        margin: 0 auto;
+        padding: 24px 16px 56px;
+      }
+
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 16px;
+        margin-bottom: 20px;
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.65rem;
+        letter-spacing: -0.02em;
+      }
+
+      .subtitle {
+        margin: 0;
+        color: var(--muted);
+        max-width: 68ch;
+        font-size: 0.95rem;
+      }
+
+      .nav-links {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+
+      .nav-links a {
+        color: var(--accent);
+        text-decoration: none;
+        font-size: 0.875rem;
+        padding: 6px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface);
+      }
+
+      .nav-links a:hover {
+        border-color: var(--accent);
+      }
+
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px 18px;
+        margin-bottom: 18px;
+      }
+
+      .card h2 {
+        margin: 0 0 10px;
+        font-size: 1.1rem;
+      }
+
+      .card p.note {
+        margin: 0 0 12px;
+        color: var(--muted);
+        font-size: 0.88rem;
+      }
+
+      .controls {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+      }
+
+      label.control {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 0.9rem;
+        color: var(--muted);
+      }
+
+      select,
+      button {
+        font: inherit;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--surface-alt);
+        color: var(--text);
+        padding: 8px 14px;
+        cursor: pointer;
+      }
+
+      button.primary {
+        background: var(--accent);
+        color: #082f49;
+        border-color: var(--accent);
+        font-weight: 600;
+      }
+
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      button:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
+      }
+
+      .status-bar {
+        margin-top: 12px;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 0.88rem;
+        color: var(--muted);
+      }
+
+      .progress-track {
+        width: 100%;
+        height: 6px;
+        background: var(--surface-alt);
+        border-radius: 999px;
+        overflow: hidden;
+        margin-top: 10px;
+      }
+
+      .progress-fill {
+        height: 100%;
+        width: 0%;
+        background: var(--accent);
+        transition: width 120ms ease;
+      }
+
+      .env-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 10px;
+        font-size: 0.86rem;
+      }
+
+      .env-item {
+        background: var(--surface-alt);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px 10px;
+      }
+
+      .env-item .k {
+        display: block;
+        color: var(--muted);
+        font-size: 0.75rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+
+      .env-item .v {
+        display: block;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          monospace;
+        word-break: break-word;
+        margin-top: 2px;
+      }
+
+      .table-wrap {
+        overflow-x: auto;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.86rem;
+      }
+
+      th,
+      td {
+        padding: 8px 10px;
+        border-bottom: 1px solid var(--border);
+        text-align: right;
+        white-space: nowrap;
+      }
+
+      th:first-child,
+      td:first-child {
+        text-align: left;
+      }
+
+      th {
+        color: var(--muted);
+        font-weight: 600;
+        font-size: 0.78rem;
+        text-transform: uppercase;
+        letter-spacing: 0.03em;
+      }
+
+      td.mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          monospace;
+      }
+
+      .badge {
+        display: inline-block;
+        padding: 2px 7px;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 600;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          monospace;
+      }
+
+      .badge.good {
+        background: rgba(34, 197, 94, 0.16);
+        color: #86efac;
+      }
+
+      .badge.warn {
+        background: rgba(245, 158, 11, 0.18);
+        color: #fde68a;
+      }
+
+      .badge.bad {
+        background: rgba(239, 68, 68, 0.18);
+        color: #fca5a5;
+      }
+
+      .badge.na {
+        background: rgba(148, 163, 184, 0.16);
+        color: var(--muted);
+      }
+
+      pre#markdown-output {
+        margin: 0;
+        padding: 12px;
+        background: var(--surface-alt);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+          monospace;
+        font-size: 0.78rem;
+        overflow-x: auto;
+        max-height: 360px;
+        white-space: pre;
+      }
+
+      .hidden {
+        display: none;
+      }
+
+      .error-box {
+        background: rgba(239, 68, 68, 0.14);
+        border: 1px solid rgba(239, 68, 68, 0.45);
+        color: #fecaca;
+        border-radius: 8px;
+        padding: 10px 12px;
+        margin-top: 10px;
+        font-size: 0.88rem;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <div>
+          <h1>Lobby Crypto &amp; 60 Hz Signing Benchmark</h1>
+          <p class="subtitle">
+            Measures Lobby's production Web Crypto envelope signing and
+            verification (<code style="color: var(--accent)">ECDSA P-256</code>)
+            against <code style="color: var(--accent)">Ed25519</code>,
+            <code style="color: var(--accent)">HMAC-SHA256</code>, and unsigned
+            JSON serialization, translated into 60 Hz frame budget impact across
+            2–10 peers.
+          </p>
+        </div>
+        <nav class="nav-links">
+          <a href="../../">Home</a>
+          <a href="../chat/">P2P Chat Example</a>
+        </nav>
+      </header>
+
+      <section class="card">
+        <h2>Device &amp; Runtime</h2>
+        <div id="env-grid" class="env-grid"></div>
+      </section>
+
+      <section class="card">
+        <h2>Run Benchmark</h2>
+        <p class="note">
+          Everything runs locally in your browser via Web Crypto (no server
+          required). Close heavy tabs and keep the screen awake for accurate
+          numbers.
+        </p>
+        <div class="controls">
+          <button id="btn-run" class="primary" type="button">
+            Run Benchmark
+          </button>
+          <label class="control">
+            Preset:
+            <select id="preset-select">
+              <option value="quick">Quick (~2–4s, 200 ops)</option>
+              <option value="standard" selected>Standard (~6–12s, 600 ops)</option>
+              <option value="thorough">Thorough (~15–30s, 1500 ops)</option>
+            </select>
+          </label>
+          <button id="btn-copy-md" type="button" disabled>
+            Copy Markdown Report
+          </button>
+          <span id="copy-feedback" style="color: var(--good); font-size: 0.85rem"></span>
+        </div>
+        <div class="progress-track">
+          <div id="progress-fill" class="progress-fill"></div>
+        </div>
+        <div class="status-bar">
+          <span id="status-text">Ready. Click "Run Benchmark" to begin.</span>
+          <span id="elapsed-text"></span>
+        </div>
+        <div id="error-box" class="error-box hidden"></div>
+      </section>
+
+      <section id="results-section" class="hidden">
+        <section class="card">
+          <h2>Per-Operation Latency &amp; Throughput — Small Payload (~100 B input frame)</h2>
+          <p class="note">
+            Representative of a 60 Hz rollback / action game input packet.
+            "Batch Verify (×9)" awaits 9 concurrent verifications via
+            <code>Promise.all</code> to show browser background-thread scaling
+            for a 10-player tick.
+          </p>
+          <div class="table-wrap">
+            <table id="table-small"></table>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Per-Operation Latency &amp; Throughput — Medium Payload (~1 KB state patch)</h2>
+          <p class="note">
+            Representative of a richer shared-state update or multi-entity sync
+            delta.
+          </p>
+          <div class="table-wrap">
+            <table id="table-medium"></table>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>60 Hz Frame Budget Impact (16.67 ms/frame, Small Payload)</h2>
+          <p class="note">
+            Estimated per-frame crypto + serialization cost for a peer sending
+            <strong>1 signed op</strong> and verifying
+            <strong>(N − 1) remote ops</strong> every 16.67 ms tick.
+            <span class="badge good">&lt; 10%</span>
+            <span class="badge warn">10–30%</span>
+            <span class="badge bad">&gt; 30%</span>
+          </p>
+          <div class="table-wrap">
+            <table id="table-budget"></table>
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>Shareable Markdown Report</h2>
+          <p class="note">
+            Click <strong>Copy Markdown Report</strong> above to paste results
+            from each device you test.
+          </p>
+          <pre id="markdown-output"></pre>
+        </section>
+      </section>
+    </main>
+
+    <script src="../../lobby.min.js"></script>
+    <script>
+      if (typeof window.lobby === 'undefined') {
+        document.write(
+          '<script src="https://lobby.serializer.ca/lobby.min.js"><\/script>'
+        );
+      }
+    </script>
+    <script src="./benchmark.js"></script>
+  </body>
+</html>

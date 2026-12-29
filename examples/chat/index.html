@@ -294,9 +294,8 @@
             required
           />
           <select id="room-visibility">
-            <option value="public">Public</option>
-            <option value="friends">Friends</option>
             <option value="private">Private</option>
+            <option value="friends">Friends</option>
           </select>
           <select id="room-persistence">
             <option value="p2p_only">Peer-only (ephemeral)</option>
@@ -479,11 +478,18 @@
     </main>
 
     <!--
-      Load the bundled Lobby SDK directly from the hosted Lobby server so this
-      example works standalone without a local build or server. For local SDK
-      development, you can swap this to ../../dist/lobby.min.js.
+      Load the bundled Lobby SDK from the hosting server (works both when served
+      directly from a Lobby server at /examples/chat/ and on GitHub Pages),
+      falling back to lobby.serializer.ca when opened standalone.
     -->
-    <script src="https://lobby.serializer.ca/lobby.min.js"></script>
+    <script src="../../lobby.min.js"></script>
+    <script>
+      if (typeof window.lobby === 'undefined') {
+        document.write(
+          '<script src="https://lobby.serializer.ca/lobby.min.js"><\/script>'
+        );
+      }
+    </script>
     <script src="./app.js"></script>
   </body>
 </html>

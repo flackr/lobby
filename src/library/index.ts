@@ -13,7 +13,11 @@ import {
 } from '../common/connectivity.ts';
 import {
   bytesToBase64Url,
+  canonicalize,
   generateSigningKeyPair,
+  importPublicKey,
+  signEnvelope,
+  verifyEnvelope,
 } from '../common/crypto.ts';
 import {
   compareHlc,
@@ -132,6 +136,11 @@ import {
 
 export {
   DEFAULT_ICE_SERVERS,
+  canonicalize,
+  generateSigningKeyPair,
+  importPublicKey,
+  signEnvelope,
+  verifyEnvelope,
   createLogger,
   normalizeLogLevel,
   SharedState,
