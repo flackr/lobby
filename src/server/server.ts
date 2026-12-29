@@ -97,7 +97,6 @@ interface ServerConfig {
   clock: ClockAPI;
   port: number;
   emailFrom: string;
-  keyEncryptionSecret: string;
   crypto: Crypto;
   safeNames: boolean;
   defaultBaseUrlApproval: ApprovalLevel;
@@ -130,7 +129,6 @@ const requiredConfig = [
   'transport',
   'port',
   'emailFrom',
-  'keyEncryptionSecret',
 ];
 const defaultConfig: Partial<ServerConfig> = {
   clock: defaultClockAPI,
@@ -236,7 +234,6 @@ export class Server {
       emailFrom: this.#config.emailFrom,
       safeNames: this.#config.safeNames,
       limits: this.#config.limits,
-      keyEncryptionSecret: this.#config.keyEncryptionSecret,
       crypto: this.#config.crypto,
       bcryptSaltRounds: this.#config.bcryptSaltRounds,
       inactiveSessionDays: this.#config.cleanupDelays.inactiveSessionDays,
@@ -1001,8 +998,6 @@ export class Server {
         username: '',
         email: '',
         password: '',
-        publicKeyJwk: null,
-        privateKeyJwk: null,
       };
       try {
         const fields = (await form.parse(req))[0];
@@ -1010,23 +1005,11 @@ export class Server {
           if (!fields[name]) return null;
           return fields[name][0];
         };
-        const parseJsonField = (name: string): JsonWebKey | null => {
-          const raw = optfield(name);
-          if (!raw) return null;
-          try {
-            return JSON.parse(raw) as JsonWebKey;
-          } catch {
-            return null;
-          }
-        };
         data = {
           username: optfield('username'),
           password: optfield('password'),
           email: optfield('email'),
           alias: fields.alias ? fields.alias[0] : '',
-          algorithm: (optfield('algorithm') as KeyAlgorithm) || undefined,
-          publicKeyJwk: parseJsonField('publicKeyJwk'),
-          privateKeyJwk: parseJsonField('privateKeyJwk'),
         };
       } catch (err) {
         console.error(err);
@@ -1049,7 +1032,6 @@ export class Server {
       res.end(
         JSON.stringify({
           message: result.message,
-          ...(result.key ? { key: result.key } : {}),
         })
       );
       return;
@@ -1086,7 +1068,6 @@ export class Server {
       res.end(
         JSON.stringify({
           message: result.message,
-          ...(result.key !== undefined ? { key: result.key } : {}),
         })
       );
       return;
@@ -1103,10 +1084,28 @@ export class Server {
         res.end(String(err));
         return;
       }
+      let publicKeyJwk: JsonWebKey | null | undefined = undefined;
+      const rawPubKey = body.public_key_jwk ?? body.publicKeyJwk;
+      if (rawPubKey !== undefined) {
+        try {
+          publicKeyJwk = JSON.parse(rawPubKey) as JsonWebKey;
+        } catch {
+          res.writeHead(400, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify({ message: 'Invalid cryptographic public key' })
+          );
+          return;
+        }
+      }
       const result = await this.#authHandler.exchangeAuthCode(requestIp(req), {
         code: body.code || '',
         redirectUri: body.redirect_uri || body.redirectUri || '',
         codeVerifier: body.code_verifier || body.codeVerifier || null,
+        algorithm: (body.algorithm as KeyAlgorithm) || undefined,
+        publicKeyJwk,
       });
       res.writeHead(result.resultCode, {
         ...headers,
@@ -1435,17 +1434,10 @@ export class Server {
           JSON.stringify(result.data ? result.data : { message: result.message })
         );
         return;
-      } else if (req.url == '/api/keys/revoke' && req.method == 'POST') {
-        if (!isFirstPartySession(session)) {
-          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ message: 'Forbidden: First-party session required' }));
-          return;
-        }
-        const form = formidable({});
-        let kid = '';
+      } else if (req.url == '/api/keys/register' && req.method == 'POST') {
+        let body: Record<string, string>;
         try {
-          const fields = (await form.parse(req))[0];
-          kid = fields.kid ? fields.kid[0] : '';
+          body = await this.#parseBody(req);
         } catch (err) {
           console.error(err);
           res.writeHead(err.httpCode || 400, {
@@ -1455,7 +1447,60 @@ export class Server {
           res.end(String(err));
           return;
         }
-        const revoked = await this.#authHandler.revokeUserKey(session, kid);
+        let publicKeyJwk: JsonWebKey | null = null;
+        const rawPubKey = body.public_key_jwk ?? body.publicKeyJwk;
+        if (rawPubKey) {
+          try {
+            publicKeyJwk = JSON.parse(rawPubKey) as JsonWebKey;
+          } catch {
+            publicKeyJwk = null;
+          }
+        }
+        const result = await this.#authHandler.registerSessionKey(session, {
+          algorithm: (body.algorithm as KeyAlgorithm) || undefined,
+          publicKeyJwk,
+        });
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify(
+            result.key
+              ? { message: result.message, key: result.key }
+              : { message: result.message }
+          )
+        );
+        return;
+      } else if (req.url == '/api/keys/revoke' && req.method == 'POST') {
+        if (!isFirstPartySession(session)) {
+          res.writeHead(403, { ...headers, 'Content-Type': 'application/json' });
+          res.end(
+            JSON.stringify({ message: 'Forbidden: First-party session required' })
+          );
+          return;
+        }
+        let body: Record<string, string>;
+        try {
+          body = await this.#parseBody(req);
+        } catch (err) {
+          console.error(err);
+          res.writeHead(err.httpCode || 400, {
+            ...headers,
+            'Content-Type': 'text/plain',
+          });
+          res.end(String(err));
+          return;
+        }
+        const kid = body.kid || '';
+        const { revoked, sessionId: revokedSessionId } =
+          await this.#authHandler.revokeUserKey(session, kid);
+        if (revoked && revokedSessionId !== null) {
+          this.#signalingHandler.disconnectSession(
+            revokedSessionId,
+            'Signing key revoked'
+          );
+        }
         res.writeHead(revoked ? 200 : 404, {
           ...headers,
           'Content-Type': 'application/json',
@@ -1565,7 +1610,12 @@ export class Server {
         const userKeysMatch = req.url.match(/^\/api\/users\/(\d+)\/keys$/);
         if (userKeysMatch) {
           const targetUserId = parseInt(userKeysMatch[1], 10);
-          const keys = await this.#authHandler.getUserPublicKeys(targetUserId);
+          const keys = await this.#authHandler.getUserPublicKeys(
+            targetUserId,
+            isFirstPartySession(session)
+              ? undefined
+              : { baseUrl: session.url ?? null }
+          );
           res.writeHead(200, {
             ...headers,
             'Content-Type': 'application/json',
@@ -1667,6 +1717,10 @@ export class Server {
           );
           return;
         }
+        this.#signalingHandler.disconnectSession(
+          logoutSessionId,
+          'Session logged out'
+        );
         res.writeHead(200, {
           ...headers,
           'Content-Type': 'application/json',

@@ -22,7 +22,6 @@ const lobbyDb = new MockDB({
 
 export type LobbyServerOptions = {
   emailFrom?: string;
-  keyEncryptionSecret?: string;
   allowedOrigins?: string[];
   defaultBaseUrlApproval?: ApprovalLevel;
   relayBeforeP2p?: boolean;
@@ -52,8 +51,6 @@ const createLobbyServer = (
       hostname,
       port: 8000,
       emailFrom: sender,
-      keyEncryptionSecret:
-        options.keyEncryptionSecret || 'test-lobby-key-encryption-secret',
       safeNames: true,
       bcryptSaltRounds: 4,
       defaultBaseUrlApproval: options.defaultBaseUrlApproval,

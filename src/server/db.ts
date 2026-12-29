@@ -333,6 +333,47 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 13,
+    description:
+      'Client-generated per-session signing keys: scope user_keys to session_id/base_url, add retired_at, drop encrypted_private_key, and index room_events.kid',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE user_keys ADD COLUMN session_id INTEGER NULL REFERENCES sessions(id) ON DELETE SET NULL;`
+      );
+      await client.query(
+        `ALTER TABLE user_keys ADD COLUMN base_url TEXT NULL;`
+      );
+      await client.query(
+        `ALTER TABLE user_keys ADD COLUMN retired_at TIMESTAMP WITH TIME ZONE NULL;`
+      );
+      await client.query(`
+        UPDATE user_keys
+        SET retired_at = now()
+        WHERE retired_at IS NULL AND revoked_at IS NULL AND session_id IS NULL;
+      `);
+      await client.query(
+        `ALTER TABLE user_keys DROP COLUMN IF EXISTS encrypted_private_key;`
+      );
+      await client.query(
+        `CREATE INDEX idx_user_keys_session_id ON user_keys (session_id) WHERE session_id IS NOT NULL;`
+      );
+      await client.query(
+        `CREATE INDEX idx_user_keys_user_base_url ON user_keys (user_id, base_url, created_at DESC);`
+      );
+      await client.query(
+        `ALTER TABLE room_events ADD COLUMN kid TEXT NULL;`
+      );
+      await client.query(`
+        UPDATE room_events
+        SET kid = event_data->>'kid'
+        WHERE kid IS NULL AND event_data ? 'kid';
+      `);
+      await client.query(
+        `CREATE INDEX idx_room_events_kid ON room_events (kid) WHERE kid IS NOT NULL;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {

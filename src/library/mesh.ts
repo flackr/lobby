@@ -1680,7 +1680,7 @@ export class PeerMesh {
       }
 
       const matchingKey = record.entry.publicKeys.find(
-        (k) => k.kid === env.kid && k.revoked_at === null
+        (k) => k.kid === env.kid && k.revoked_at === null && !k.retired_at
       );
       if (!matchingKey) {
         this.#failPeerAuth(record);

@@ -16,6 +16,7 @@ export interface CleanupReport {
   expiredAuthCodes: number;
   removedSessions: number;
   removedRooms: number;
+  removedKeys: number;
   removedUnverifiedUsers: number;
   removedInactiveUsers: number;
 }
@@ -296,7 +297,15 @@ export class MaintenanceHandler {
       []
     );
 
-    // 3. Delete inactive sessions.
+    // 3. Retire signing keys attached to inactive sessions, then delete those sessions.
+    await this.#config.db.query(
+      `UPDATE user_keys uk
+       SET retired_at = COALESCE(uk.retired_at, now())
+       FROM sessions s
+       WHERE uk.session_id = s.id
+         AND s.updated_at < now() - ($1 * INTERVAL '1 day');`,
+      [cleanupDelays.inactiveSessionDays]
+    );
     const removedSessionsRes = await this.#config.db.query<{ id: number }>(
       `DELETE FROM sessions
        WHERE updated_at < now() - ($1 * INTERVAL '1 day')
@@ -333,6 +342,20 @@ export class MaintenanceHandler {
     );
     await recordDeletedRoomStatistics(this.#config.db, removedRoomsRes.rows);
 
+    // 4b. Delete retired/revoked signing keys that are no longer attached to an active
+    //     session, are past the commit grace window, and are not referenced by any persisted room_events.
+    const removedKeysRes = await this.#config.db.query<{ kid: string }>(
+      `DELETE FROM user_keys uk
+       WHERE uk.session_id IS NULL
+         AND (uk.retired_at IS NOT NULL OR uk.revoked_at IS NOT NULL)
+         AND COALESCE(uk.revoked_at, uk.retired_at) < now() - INTERVAL '5 minutes'
+         AND NOT EXISTS (
+           SELECT 1 FROM room_events re WHERE re.kid = uk.kid
+         )
+       RETURNING uk.kid;`,
+      []
+    );
+
     // 5. Delete inactive unverified/guest users past unverifiedUserDays (preserving active users and users referenced by rooms/events).
     const removedUnverifiedRes = await this.#config.db.query<{ id: number }>(
       `DELETE FROM users u
@@ -361,6 +384,7 @@ export class MaintenanceHandler {
       expiredAuthCodes: expiredCodesRes.rows.length,
       removedSessions: removedSessionsRes.rows.length,
       removedRooms: removedRoomsRes.rows.length,
+      removedKeys: removedKeysRes.rows.length,
       removedUnverifiedUsers: removedUnverifiedRes.rows.length,
       removedInactiveUsers: removedInactiveRes.rows.length,
     };

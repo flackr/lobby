@@ -49,7 +49,6 @@ Minimum recommended `.env`:
 ```ini
 PORT=8000
 EMAIL_FROM=no-reply@lobby.example.com
-KEY_ENCRYPTION_SECRET=<generate with: openssl rand -hex 32>
 
 DB_HOST=localhost
 DB_PORT=5432

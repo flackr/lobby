@@ -1773,7 +1773,10 @@ export class SignalingHandler {
     }
 
     const [publicKeys, serverTime] = await Promise.all([
-      this.#config.authHandler.getUserPublicKeys(session.user_id),
+      this.#config.authHandler.getUserPublicKeys(session.user_id, {
+        baseUrl: session.url ?? null,
+        activeOnly: true,
+      }),
       this.#getServerTime(),
     ]);
 
@@ -2408,12 +2411,16 @@ export class SignalingHandler {
       return;
     }
 
-    // Refresh public keys in case any key was revoked after WS connected.
-    client.publicKeys = await this.#config.authHandler.getUserPublicKeys(
-      client.userId
-    );
-
     const { room, members, snapshot, events } = joinResult.data;
+
+    // Refresh public keys scoped to this room's base_url (excluding retired/revoked keys).
+    client.publicKeys = await this.#config.authHandler.getUserPublicKeys(
+      client.userId,
+      {
+        baseUrl: room.base_url ?? null,
+        activeOnly: true,
+      }
+    );
     const effectiveApproval = room.base_url
       ? await this.#config.roomsHandler.getEffectiveApprovalLevel(room.base_url)
       : 'p2p_only';
@@ -2965,7 +2972,10 @@ export class SignalingHandler {
     }
   }
 
-  async #verifyEventOriginator(item: CommittedEventItem): Promise<boolean> {
+  async #verifyEventOriginator(
+    item: CommittedEventItem,
+    roomBaseUrl: string
+  ): Promise<boolean> {
     if (
       !Number.isInteger(item.senderId) ||
       typeof item.kid !== 'string' ||
@@ -2975,14 +2985,34 @@ export class SignalingHandler {
     ) {
       return false;
     }
-    const keyRes = await this.#config.db.query<{
-      public_key_jwk: JsonWebKey;
-    }>(
-      `SELECT public_key_jwk
-       FROM user_keys
-       WHERE kid = $1 AND user_id = $2 AND revoked_at IS NULL;`,
-      [item.kid, item.senderId]
-    );
+    const scopedBaseUrl =
+      roomBaseUrl && roomBaseUrl !== '(direct)' ? roomBaseUrl : null;
+    const keyRes =
+      scopedBaseUrl !== null
+        ? await this.#config.db.query<{
+            public_key_jwk: JsonWebKey;
+          }>(
+            `SELECT public_key_jwk
+             FROM user_keys
+             WHERE kid = $1
+               AND user_id = $2
+               AND base_url = $3
+               AND revoked_at IS NULL
+               AND (retired_at IS NULL OR retired_at >= now() - INTERVAL '1 minute');`,
+            [item.kid, item.senderId, scopedBaseUrl]
+          )
+        : await this.#config.db.query<{
+            public_key_jwk: JsonWebKey;
+          }>(
+            `SELECT public_key_jwk
+             FROM user_keys
+             WHERE kid = $1
+               AND user_id = $2
+               AND base_url IS NULL
+               AND revoked_at IS NULL
+               AND (retired_at IS NULL OR retired_at >= now() - INTERVAL '1 minute');`,
+            [item.kid, item.senderId]
+          );
     if (keyRes.rows.length === 0) {
       return false;
     }
@@ -3088,7 +3118,10 @@ export class SignalingHandler {
         );
         return;
       }
-      const validSig = await this.#verifyEventOriginator(item);
+      const validSig = await this.#verifyEventOriginator(
+        item,
+        roomState.baseUrl
+      );
       if (!validSig) {
         this.#sendError(
           client.socket,
@@ -3132,10 +3165,16 @@ export class SignalingHandler {
         id: string | number;
         bytes: string | number;
       }>(
-        `INSERT INTO room_events (room_id, user_id, event_type, event_data)
-         VALUES ($1, $2, $3, $4::jsonb)
+        `INSERT INTO room_events (room_id, user_id, event_type, kid, event_data)
+         VALUES ($1, $2, $3, $4, $5::jsonb)
          RETURNING id, octet_length(event_data::text) AS bytes;`,
-        [roomState.roomId, item.senderId, eventType, JSON.stringify(eventData)]
+        [
+          roomState.roomId,
+          item.senderId,
+          eventType,
+          item.kid,
+          JSON.stringify(eventData),
+        ]
       );
       persistedIds.push(inserted.rows[0].id);
       addedBytes += Number(inserted.rows[0].bytes ?? 0);

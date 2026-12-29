@@ -13,7 +13,7 @@ import {
 } from '../common/connectivity.ts';
 import {
   bytesToBase64Url,
-  importPrivateKey,
+  generateSigningKeyPair,
 } from '../common/crypto.ts';
 import {
   compareHlc,
@@ -75,6 +75,7 @@ import type {
   RoomSummary,
   RoomVisibility,
   TurnPolicy,
+  UserKeyBundle,
   UserPublicKey,
 } from '../common/types.ts';
 import { computePartialMeshNeighbors, PeerMesh } from './mesh.ts';
@@ -381,8 +382,12 @@ export interface LobbyClientConfig {
   logger?: LoggerInterface;
   partialMeshThreshold?: number;
   partialMeshDegree?: number;
+  /** Persist authenticated sessions across page reloads (defaults to false). */
   persistSession?: boolean;
+  /** Custom key/value storage for persisted session metadata (defaults to localStorage). */
   sessionStorage?: StorageLike;
+  /** Custom async CryptoKey store for non-extractable signing keys (defaults to IndexedDB in browsers). */
+  keyStore?: KeyStoreLike;
   getUserMedia?: (constraints: {
     audio?: boolean | MediaTrackConstraints;
     video?: boolean | MediaTrackConstraints;
@@ -396,11 +401,13 @@ export interface LobbyClientConfig {
 
 export interface RestoreSessionOptions {
   storage?: StorageLike;
+  keyStore?: KeyStoreLike;
   verify?: boolean;
 }
 
 export interface LogoutOptions {
   storage?: StorageLike;
+  keyStore?: KeyStoreLike;
   revokeRemote?: boolean;
 }
 
@@ -441,6 +448,116 @@ export interface StorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
+}
+
+export interface KeyStoreLike {
+  get(key: string): Promise<CryptoKey | null>;
+  set(key: string, value: CryptoKey): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+export class MemoryKeyStore implements KeyStoreLike {
+  #keys: Map<string, CryptoKey> = new Map();
+
+  async get(key: string): Promise<CryptoKey | null> {
+    return this.#keys.get(key) ?? null;
+  }
+
+  async set(key: string, value: CryptoKey): Promise<void> {
+    this.#keys.set(key, value);
+  }
+
+  async delete(key: string): Promise<void> {
+    this.#keys.delete(key);
+  }
+}
+
+export class IndexedDBKeyStore implements KeyStoreLike {
+  #dbName: string;
+  #storeName: string;
+  #dbPromise: Promise<IDBDatabase | null> | null = null;
+
+  constructor(
+    dbName: string = 'lobby-signing-keys',
+    storeName: string = 'keys'
+  ) {
+    this.#dbName = dbName;
+    this.#storeName = storeName;
+  }
+
+  #open(): Promise<IDBDatabase | null> {
+    if (this.#dbPromise) {
+      return this.#dbPromise;
+    }
+    if (typeof indexedDB === 'undefined') {
+      this.#dbPromise = Promise.resolve(null);
+      return this.#dbPromise;
+    }
+    this.#dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+      try {
+        const req = indexedDB.open(this.#dbName, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(this.#storeName)) {
+            db.createObjectStore(this.#storeName);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return this.#dbPromise;
+  }
+
+  async get(key: string): Promise<CryptoKey | null> {
+    const db = await this.#open();
+    if (!db) return null;
+    return new Promise<CryptoKey | null>((resolve) => {
+      try {
+        const tx = db.transaction(this.#storeName, 'readonly');
+        const req = tx.objectStore(this.#storeName).get(key);
+        req.onsuccess = () =>
+          resolve((req.result as CryptoKey | undefined) ?? null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async set(key: string, value: CryptoKey): Promise<void> {
+    const db = await this.#open();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(this.#storeName, 'readwrite');
+        tx.objectStore(this.#storeName).put(value, key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
+
+  async delete(key: string): Promise<void> {
+    const db = await this.#open();
+    if (!db) return;
+    await new Promise<void>((resolve) => {
+      try {
+        const tx = db.transaction(this.#storeName, 'readwrite');
+        tx.objectStore(this.#storeName).delete(key);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+        tx.onabort = () => resolve();
+      } catch {
+        resolve();
+      }
+    });
+  }
 }
 
 export interface RedirectAuthOptions extends AuthorizeUrlOptions {
@@ -4126,6 +4243,8 @@ export class LobbyClient {
   #partialMeshDegree?: number;
   #persistSession: boolean;
   #sessionStorage?: StorageLike;
+  #keyStore?: KeyStoreLike;
+  #fallbackKeyStore: KeyStoreLike | null = null;
   #getUserMedia?: (constraints: {
     audio?: boolean | MediaTrackConstraints;
     video?: boolean | MediaTrackConstraints;
@@ -4226,6 +4345,7 @@ export class LobbyClient {
     this.#partialMeshDegree = config.partialMeshDegree;
     this.#persistSession = config.persistSession ?? false;
     this.#sessionStorage = config.sessionStorage;
+    this.#keyStore = config.keyStore;
     this.#getUserMedia = config.getUserMedia;
     this.#getDisplayMedia = config.getDisplayMedia;
     this.#createAudioContext = config.createAudioContext;
@@ -4468,26 +4588,50 @@ export class LobbyClient {
     return this.exchangeAuthCode({ code, redirectUri, codeVerifier });
   }
 
-  async setSession(auth: AuthTokenResponse): Promise<void> {
+  #resolveKeyStore(override?: KeyStoreLike): KeyStoreLike {
+    if (override) {
+      return override;
+    }
+    if (this.#keyStore) {
+      return this.#keyStore;
+    }
+    if (!this.#fallbackKeyStore) {
+      this.#fallbackKeyStore =
+        typeof indexedDB !== 'undefined'
+          ? new IndexedDBKeyStore()
+          : new MemoryKeyStore();
+    }
+    return this.#fallbackKeyStore;
+  }
+
+  async setSession(
+    auth: AuthTokenResponse,
+    privateKey?: CryptoKey | null,
+    keyStore?: KeyStoreLike
+  ): Promise<void> {
     this.#session = auth;
     this.#timeSync.seed(auth.serverTime);
-    if (auth.key) {
-      this.#privateKey = await importPrivateKey(
-        auth.key.privateKeyJwk,
-        this.#crypto.subtle
-      );
+    const store = this.#resolveKeyStore(keyStore);
+    if (privateKey !== undefined) {
+      this.#privateKey = privateKey;
+    } else if (auth.key?.kid) {
+      this.#privateKey = await store.get(auth.key.kid).catch(() => null);
     } else {
       this.#privateKey = null;
     }
     if (this.#persistSession) {
       this.saveSession();
+      if (auth.key?.kid && this.#privateKey) {
+        await store.set(auth.key.kid, this.#privateKey).catch(() => {});
+      }
     }
   }
 
   /**
-   * Saves the active authenticated session to storage (defaults to `localStorage`).
+   * Saves the active authenticated session metadata to storage (defaults to `localStorage`)
+   * and persists the non-extractable signing key in `keyStore` (defaults to IndexedDB).
    */
-  saveSession(storage?: StorageLike): void {
+  saveSession(storage?: StorageLike, keyStore?: KeyStoreLike): void {
     if (!this.#session) {
       return;
     }
@@ -4495,22 +4639,90 @@ export class LobbyClient {
     if (target) {
       target.setItem(this.#sessionStorageKey(), JSON.stringify(this.#session));
     }
+    if (this.#session.key?.kid && this.#privateKey) {
+      const store = this.#resolveKeyStore(keyStore);
+      void store.set(this.#session.key.kid, this.#privateKey).catch(() => {});
+    }
   }
 
   /**
    * Removes any persisted session from storage without revoking on the server.
    */
-  clearStoredSession(storage?: StorageLike): void {
+  clearStoredSession(storage?: StorageLike, keyStore?: KeyStoreLike): void {
     const target = this.#resolveSessionStorage(storage);
+    let storedKid: string | null = this.#session?.key?.kid ?? null;
     if (target) {
+      if (!storedKid) {
+        try {
+          const raw = target.getItem(this.#sessionStorageKey());
+          if (raw) {
+            const parsed = JSON.parse(raw) as Partial<AuthTokenResponse>;
+            storedKid = parsed?.key?.kid ?? null;
+          }
+        } catch {
+          // ignore malformed stored session
+        }
+      }
       target.removeItem(this.#sessionStorageKey());
+    }
+    if (storedKid) {
+      const store = this.#resolveKeyStore(keyStore);
+      void store.delete(storedKid).catch(() => {});
     }
   }
 
   /**
-   * Restores a previously saved session from storage (defaults to `localStorage`).
-   * Unless `verify: false` is passed, validates the token against the Lobby server
-   * and automatically clears stale/revoked sessions.
+   * Generates a fresh non-extractable signing keypair on the client and registers
+   * its public key with Lobby for the active session.
+   */
+  async registerSigningKey(options?: {
+    keyStore?: KeyStoreLike;
+  }): Promise<UserKeyBundle> {
+    if (!this.#session) {
+      throw new Error('LobbyClient is not authenticated');
+    }
+    const previousKid = this.#session.key?.kid ?? null;
+    const keyPair = await generateSigningKeyPair(this.#crypto.subtle);
+    const response = await this.#fetch(`${this.#serverUrl}/api/keys/register`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.#session.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        algorithm: keyPair.algorithm,
+        public_key_jwk: keyPair.publicKeyJwk,
+      }),
+    });
+    if (!response.ok) {
+      const err = (await response.json().catch(() => ({}))) as {
+        message?: string;
+      };
+      throw new Error(
+        err.message || `Signing key registration failed (${response.status})`
+      );
+    }
+    const body = (await response.json()) as { key: UserKeyBundle };
+    const updatedSession: AuthTokenResponse = {
+      ...this.#session,
+      key: body.key,
+    };
+    const store = this.#resolveKeyStore(options?.keyStore);
+    if (previousKid && previousKid !== body.key.kid) {
+      await store.delete(previousKid).catch(() => {});
+    }
+    await store.set(body.key.kid, keyPair.privateKey).catch(() => {});
+    await this.setSession(updatedSession, keyPair.privateKey, store);
+    return body.key;
+  }
+
+  /**
+   * Restores a previously saved session from storage (defaults to `localStorage`)
+   * and its non-extractable signing key from `keyStore` (defaults to IndexedDB).
+   * Unless `verify: false` is passed, validates the token against the Lobby server,
+   * automatically clears stale/revoked sessions, and registers a fresh local signing
+   * key if the stored key is missing (e.g. after upgrading from a legacy session or
+   * clearing IndexedDB).
    */
   async restoreSession(
     options: RestoreSessionOptions = {}
@@ -4535,6 +4747,21 @@ export class LobbyClient {
       target.removeItem(this.#sessionStorageKey());
       return null;
     }
+    // Strip any legacy privateKeyJwk field from pre-migration localStorage entries.
+    let hadLegacyPrivateKey = false;
+    if (
+      saved.key &&
+      typeof saved.key === 'object' &&
+      'privateKeyJwk' in saved.key
+    ) {
+      hadLegacyPrivateKey = true;
+      const { kid, algorithm, publicKeyJwk, baseUrl } = saved.key;
+      saved = {
+        ...saved,
+        key: { kid, algorithm, publicKeyJwk, ...(baseUrl !== undefined ? { baseUrl } : {}) },
+      };
+    }
+
     const expectedScope = this.#resolveScopeBaseUrl();
     if (
       expectedScope &&
@@ -4554,7 +4781,7 @@ export class LobbyClient {
         headers: { Authorization: `Bearer ${saved.token}` },
       });
       if (resp.status === 401 || resp.status === 403) {
-        target.removeItem(this.#sessionStorageKey());
+        this.clearStoredSession(options.storage, options.keyStore);
         return null;
       }
       if (resp.ok && checkEndpoint === '/api/userinfo') {
@@ -4562,33 +4789,71 @@ export class LobbyClient {
           id?: number;
           username?: string;
           alias?: string;
+          user?: { id?: number; username?: string; alias?: string };
         } | null;
-        if (userInfo && typeof userInfo.id === 'number') {
+        const infoUser = userInfo?.user ?? userInfo;
+        if (infoUser && typeof infoUser.id === 'number') {
           saved = {
             ...saved,
             user: {
-              id: userInfo.id,
-              username: userInfo.username ?? saved.user.username,
-              alias: userInfo.alias ?? saved.user.alias,
+              id: infoUser.id,
+              username: infoUser.username ?? saved.user.username,
+              alias: infoUser.alias ?? saved.user.alias,
             },
           };
         }
       }
     }
 
-    await this.setSession(saved);
+    const store = this.#resolveKeyStore(options.keyStore);
+    const localPrivateKey = saved.key?.kid
+      ? await store.get(saved.key.kid).catch(() => null)
+      : null;
+
+    if (!localPrivateKey) {
+      if (options.verify === false) {
+        await this.setSession(saved, null, store);
+        return saved;
+      }
+      // Seamlessly upgrade legacy sessions or recover after IndexedDB eviction by
+      // registering a fresh client-generated non-extractable key on the valid session.
+      await this.setSession(saved, null, store);
+      try {
+        await this.registerSigningKey({ keyStore: store });
+      } catch {
+        this.#session = null;
+        this.#privateKey = null;
+        this.clearStoredSession(options.storage, options.keyStore);
+        return null;
+      }
+      if (this.#persistSession || hadLegacyPrivateKey) {
+        this.saveSession(options.storage, store);
+      }
+      return this.#session;
+    }
+
+    await this.setSession(saved, localPrivateKey, store);
+    if (hadLegacyPrivateKey) {
+      this.saveSession(options.storage, store);
+    }
     return saved;
   }
 
   /**
-   * Logs out the current session: clears local credentials and stored session,
-   * and revokes the delegated bearer token on the Lobby server (unless `revokeRemote: false`).
+   * Logs out the current session: clears local credentials, deletes the stored
+   * non-extractable key, and revokes the delegated bearer token on the Lobby
+   * server (unless `revokeRemote: false`).
    */
   async logout(options: LogoutOptions = {}): Promise<void> {
     const token = this.#session?.token;
+    const kid = this.#session?.key?.kid;
     this.#session = null;
     this.#privateKey = null;
-    this.clearStoredSession(options.storage);
+    this.clearStoredSession(options.storage, options.keyStore);
+    if (kid) {
+      const store = this.#resolveKeyStore(options.keyStore);
+      await store.delete(kid).catch(() => {});
+    }
 
     if (token && options.revokeRemote !== false) {
       try {
@@ -4610,7 +4875,9 @@ export class LobbyClient {
     code: string;
     redirectUri: string;
     codeVerifier?: string;
+    keyStore?: KeyStoreLike;
   }): Promise<AuthTokenResponse> {
+    const keyPair = await generateSigningKeyPair(this.#crypto.subtle);
     const response = await this.#fetch(`${this.#serverUrl}/api/auth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -4618,6 +4885,8 @@ export class LobbyClient {
         code: params.code,
         redirect_uri: params.redirectUri,
         ...(params.codeVerifier ? { code_verifier: params.codeVerifier } : {}),
+        algorithm: keyPair.algorithm,
+        public_key_jwk: keyPair.publicKeyJwk,
       }),
     });
     if (!response.ok) {
@@ -4629,7 +4898,11 @@ export class LobbyClient {
       );
     }
     const auth = (await response.json()) as AuthTokenResponse;
-    await this.setSession(auth);
+    const store = this.#resolveKeyStore(params.keyStore);
+    if (auth.key?.kid) {
+      await store.set(auth.key.kid, keyPair.privateKey).catch(() => {});
+    }
+    await this.setSession(auth, keyPair.privateKey, store);
     return auth;
   }
 

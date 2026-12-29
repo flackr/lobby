@@ -96,12 +96,14 @@ To prevent peer impersonation in P2P meshes and guarantee that relayed actions g
 
 ### 3.1 Key Generation, Storage & Distribution
 - **Algorithm:** Asymmetric signing key pair (e.g., **ECDSA P-256** with SHA-256 for universal browser and Node.js Web Crypto support, versioned via `algorithm` and key ID `kid` for future upgrades such as Ed25519).
-- **Client-Generated, Server-Synced Key Pair:**
-  - **During registration**, the client generates the user's Web Crypto key pair locally (`crypto.subtle.generateKey(...)`) and exports the public and private JWK to pass to the server as part of the registration payload (for both standard accounts and guest registrations).
-  - The server validates that the submitted public and private keys are well-formed and match (e.g., via key validation / proof-of-possession), stores the public key (`public_key_jwk`) in PostgreSQL for distribution to room peers, and encrypts the private key at rest (using a server master key from environment/KMS).
-  - On subsequent logins or token exchanges from any device, browser, or tab, the server **returns the encrypted user's private key to the authenticated user** over TLS, where the client imports it into Web Crypto (`extractable: false` in memory when possible).
-  - This ensures every connection for a given user automatically shares the same signing identity without requiring out-of-band key transfer between devices.
-- **Key Rotation:** Keys are identified by `kid` in a `user_keys` table so a client can generate and upload a replacement key pair without invalidating verification of older persisted events.
+- **Client-Generated, Non-Extractable Per-Session Keys:**
+  - **During OAuth token exchange (`POST /api/auth/token`) or via `POST /api/keys/register`**, the client generates a fresh Web Crypto key pair locally with `extractable: false` (`crypto.subtle.generateKey(...)`) and exports **only the public JWK** (`public_key_jwk`) to register with Lobby.
+  - The server **never receives, stores, or returns private keys**. Each registered public key in `user_keys` is scoped to `(user_id, session_id, base_url)`, so a compromised game origin can never sign events or authenticate peers for any other game.
+  - In browsers, `LobbyClient` persists the non-extractable `CryptoKey` in IndexedDB (`IndexedDBKeyStore`, replaceable via `KeyStoreLike` for testing) so page reloads reuse the same signing key without re-authenticating; if a stored key is missing on a valid session, `restoreSession()` transparently registers a fresh key via `POST /api/keys/register`.
+- **Key Lifecycle, Revocation & Cleanup:**
+  - Keys are identified by `kid` in `user_keys` (with `retired_at` for normal session logout/expiry and `revoked_at` for compromise revocation).
+  - Normal logout retires the session's key (rejecting new peer handshakes immediately while allowing a short 1-minute commit grace window for in-flight `events.commit` batches); compromise revocation (`POST /api/keys/revoke`) disconnects the session and immediately rejects all commits.
+  - Retired/revoked public keys remain stored as long as any persisted `room_events` row references their `kid` (tracked via an indexed `room_events.kid` column) and are automatically pruned by `MaintenanceHandler.runCleanup()` once unreferenced and past the grace window.
 
 ### 3.2 How Keys Are Used
 1. **Peer Connection Authenticity:**
@@ -377,4 +379,4 @@ game.transient.cursors.at(room.clientId).set({ x: 42, y: 108 }); // Transient un
 - **CORS:** Replace wildcard `Access-Control-Allow-Origin: *` on authenticated routes with strict origin handling and `Authorization: Bearer` tokens for cross-origin game APIs.
 - **Rate Limiting:** Enforce per-IP and global limits on user creation, verification email sending (with per-email cooldown), login attempts, room creation, and WebSocket message rates.
 - **Payload Bounds:** Cap maximum event payload size, snapshot size, and events-per-second per room/user to prevent storage and memory abuse.
-- **Private Key Protection:** Encrypt user private keys at rest using authenticated encryption (AES-256-GCM) with a server-side master key (`KEY_ENCRYPTION_SECRET`), never logging or exposing them to other users.
+- **Zero Server Private Key Custody:** Signing private keys are generated client-side with `extractable: false` (persisted in IndexedDB), scoped per `(session_id, base_url)`, and never transmitted to or stored on the Lobby server.

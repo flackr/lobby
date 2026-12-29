@@ -3,8 +3,7 @@ import { beforeAll, describe, expect, test } from '@jest/globals';
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import {
-  generateUserKeyPair,
-  importPrivateKey,
+  generateSigningKeyPair,
   signEnvelope,
 } from '../../src/common/crypto.ts';
 import type {
@@ -93,14 +92,10 @@ async function setupPlayer(
 ) {
   const uiClient = world.createClient();
   const gameClient = world.createClient({ latency: options.latency ?? 0 });
-  const keys = await generateUserKeyPair();
   const formData = new FormData();
   formData.set('username', username);
   formData.set('password', 'supersecret');
   formData.set('alias', alias);
-  formData.set('algorithm', keys.algorithm);
-  formData.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
-  formData.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
   const regResp = await uiClient.fetch(`${address}/api/register`, {
     method: 'POST',
     body: formData,
@@ -122,15 +117,21 @@ async function setupPlayer(
   expect(authResp.status).toBe(200);
   const { code } = (await authResp.json()) as { code: string };
 
+  const keyPair = await generateSigningKeyPair();
   const tokenResp = await gameClient.fetch(`${address}/api/auth/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ code, redirect_uri: redirectUri }),
+    body: JSON.stringify({
+      code,
+      redirect_uri: redirectUri,
+      algorithm: keyPair.algorithm,
+      public_key_jwk: keyPair.publicKeyJwk,
+    }),
   });
   expect(tokenResp.status).toBe(200);
   const auth = (await tokenResp.json()) as AuthTokenResponse;
 
-  return { uiClient, gameClient, userInfo, auth };
+  return { uiClient, gameClient, userInfo, auth, privateKey: keyPair.privateKey };
 }
 
 async function createRoom(
@@ -490,12 +491,11 @@ describe('WebSocket signaling, wire protocol & broadcaster coordination', () => 
     expect(await msgBC).toBe('hi-cathy-from-bob');
 
     // Verify p2p_only room rejects events.commit and snapshot.commit with 403.
-    const privA = await importPrivateKey(alice.auth.key!.privateKeyJwk);
     const signed = await signEnvelope(
       alice.userInfo.user.id,
       alice.auth.key!.kid,
       { move: 'a1' },
-      privA
+      alice.privateKey
     );
     aConn.wsClient.send({
       v: PROTOCOL_VERSION,
@@ -614,8 +614,8 @@ describe('WebSocket signaling, wire protocol & broadcaster coordination', () => 
     expect(aConn.joined.epoch).toBe(1);
     expect(bConn.joined.broadcasterClientId).toBe(aConn.clientId);
 
-    const privAlice = await importPrivateKey(alice.auth.key!.privateKeyJwk);
-    const privBob = await importPrivateKey(bob.auth.key!.privateKeyJwk);
+    const privAlice = alice.privateKey;
+    const privBob = bob.privateKey;
 
     // 1. Forged event test: Alice (broadcaster) tries to commit an action claiming senderId=Bob signed with Alice's key -> 403.
     const forged = await signEnvelope(
@@ -967,6 +967,318 @@ describe('WebSocket signaling, wire protocol & broadcaster coordination', () => 
     expect(relayOrigin!.approvalLevel).toBe('relayed');
     expect(relayOrigin!.relayMessagesTotal).toBe(1);
     expect(relayOrigin!.relayBytesTotal).toBeGreaterThan(100);
+
+    await server.close();
+  });
+
+  test('Supports multiple session keys in one room, logout commit grace window, and base_url key isolation', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+    });
+    const address = await server.listen();
+    const wsBase = address.replace('http://', 'ws://');
+    const gameAUrl = 'https://multi-key-game-a.example';
+    const gameBUrl = 'https://multi-key-game-b.example';
+
+    const alice = await setupPlayer(
+      world,
+      address,
+      gameAUrl,
+      'multikey-alice',
+      'Alice'
+    );
+    const bob = await setupPlayer(
+      world,
+      address,
+      gameAUrl,
+      'multikey-bob',
+      'Bob'
+    );
+
+    // Also authorize Alice on a second game origin (game B) with its own signing key.
+    const authBResp = await alice.uiClient.fetch(
+      `${address}/api/auth/authorize`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: `${gameBUrl}/cb`,
+          base_url: gameBUrl,
+          scope: 'profile rooms',
+        }),
+      }
+    );
+    expect(authBResp.status).toBe(200);
+    const { code: codeB } = (await authBResp.json()) as { code: string };
+    const keyPairB = await generateSigningKeyPair();
+    const tokenBResp = await alice.gameClient.fetch(
+      `${address}/api/auth/token`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: codeB,
+          redirect_uri: `${gameBUrl}/cb`,
+          algorithm: keyPairB.algorithm,
+          public_key_jwk: keyPairB.publicKeyJwk,
+        }),
+      }
+    );
+    expect(tokenBResp.status).toBe(200);
+    const authGameB = (await tokenBResp.json()) as AuthTokenResponse;
+
+    const room = await createRoom(
+      bob.gameClient,
+      address,
+      bob.auth.token,
+      'Multi-Key Persisted Match',
+      'persisted'
+    );
+
+    const joinAs = async (
+      gameClient: MockClient,
+      token: string
+    ) => {
+      const wsClient = new TestWsClient(
+        new gameClient.WebSocket(
+          `${wsBase}/ws?v=${PROTOCOL_VERSION}&token=${token}`
+        )
+      );
+      const welcome = await wsClient.nextMessage<WelcomePayload>(
+        (m) => m.type === 'welcome'
+      );
+      wsClient.send({
+        v: PROTOCOL_VERSION,
+        type: 'room.join',
+        roomId: room.id,
+      });
+      const joined = await wsClient.nextMessage<RoomJoinedPayload>(
+        (m) => m.type === 'room.joined'
+      );
+      return {
+        wsClient,
+        clientId: welcome.payload!.clientId,
+        joined: joined.payload!,
+      };
+    };
+
+    // Bob is broadcaster; Alice joins with session 1 (kid1).
+    const bConn = await joinAs(bob.gameClient, bob.auth.token);
+    const aConn1 = await joinAs(alice.gameClient, alice.auth.token);
+    const kid1 = alice.auth.key!.kid;
+
+    // Peer directory for Game A must NOT include Alice's Game B key.
+    const alicePeerEntry = aConn1.joined.peers.find(
+      (p) => p.userId === alice.userInfo.user.id
+    )!;
+    expect(alicePeerEntry.publicKeys.map((k) => k.kid)).toEqual([kid1]);
+
+    // 1. Cross-base_url key isolation: signing with Alice's Game B key for Game A's room is rejected (403).
+    const crossOriginEv = await signEnvelope(
+      alice.userInfo.user.id,
+      authGameB.key!.kid,
+      { move: 'wrong-origin' },
+      keyPairB.privateKey
+    );
+    bConn.wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'events.commit',
+      id: 'cross-origin',
+      roomId: room.id,
+      payload: {
+        epoch: 1,
+        events: [
+          {
+            seq: 1,
+            senderId: crossOriginEv.senderId,
+            kid: crossOriginEv.kid,
+            payload: crossOriginEv.payload,
+            signature: crossOriginEv.signature,
+          },
+        ],
+      },
+    });
+    const crossErr = await bConn.wsClient.nextMessage<ErrorPayload>(
+      (m) => m.type === 'error' && m.id === 'cross-origin'
+    );
+    expect(crossErr.payload!.code).toBe(403);
+
+    // 2. Alice signs move 1 with kid1 and commits.
+    const ev1 = await signEnvelope(
+      alice.userInfo.user.id,
+      kid1,
+      { move: 'turn-1' },
+      alice.privateKey
+    );
+    bConn.wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'events.commit',
+      id: 'mk-1',
+      roomId: room.id,
+      payload: {
+        epoch: 1,
+        events: [
+          {
+            seq: 1,
+            senderId: ev1.senderId,
+            kid: ev1.kid,
+            payload: ev1.payload,
+            signature: ev1.signature,
+          },
+        ],
+      },
+    });
+    const c1 = await bConn.wsClient.nextMessage<EventsCommittedPayload>(
+      (m) => m.type === 'events.committed' && m.id === 'mk-1'
+    );
+    expect(c1.payload!.lastSeq).toBe(1);
+
+    // 3. Alice signs move 2 with kid1, then logs out session 1 BEFORE Bob commits move 2.
+    const ev2 = await signEnvelope(
+      alice.userInfo.user.id,
+      kid1,
+      { move: 'turn-2-before-logout' },
+      alice.privateKey
+    );
+    const logoutResp = await alice.gameClient.fetch(`${address}/api/logout`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${alice.auth.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: '{}',
+    });
+    expect(logoutResp.status).toBe(200);
+    // Logging out disconnects Alice's active WS for that session.
+    await aConn1.wsClient.closed;
+
+    // In-flight commit for move 2 within the 1-minute logout grace window SUCCEEDS!
+    bConn.wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'events.commit',
+      id: 'mk-2',
+      roomId: room.id,
+      payload: {
+        epoch: 1,
+        events: [
+          {
+            seq: 2,
+            senderId: ev2.senderId,
+            kid: ev2.kid,
+            payload: ev2.payload,
+            signature: ev2.signature,
+          },
+        ],
+      },
+    });
+    const c2 = await bConn.wsClient.nextMessage<EventsCommittedPayload>(
+      (m) => m.type === 'events.committed' && m.id === 'mk-2'
+    );
+    expect(c2.payload!.lastSeq).toBe(2);
+
+    // 4. Alice logs back in with a new session and new key (kid2) and signs move 3.
+    const authA2Resp = await alice.uiClient.fetch(
+      `${address}/api/auth/authorize`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          redirect_uri: `${gameAUrl}/cb`,
+          base_url: gameAUrl,
+          scope: 'profile rooms',
+        }),
+      }
+    );
+    const { code: codeA2 } = (await authA2Resp.json()) as { code: string };
+    const keyPairA2 = await generateSigningKeyPair();
+    const tokenA2Resp = await alice.gameClient.fetch(
+      `${address}/api/auth/token`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code: codeA2,
+          redirect_uri: `${gameAUrl}/cb`,
+          algorithm: keyPairA2.algorithm,
+          public_key_jwk: keyPairA2.publicKeyJwk,
+        }),
+      }
+    );
+    const authA2 = (await tokenA2Resp.json()) as AuthTokenResponse;
+    const kid2 = authA2.key!.kid;
+    expect(kid2).not.toBe(kid1);
+
+    const aConn2 = await joinAs(alice.gameClient, authA2.token);
+    expect(aConn2.joined.events.length).toBe(2);
+
+    const ev3 = await signEnvelope(
+      alice.userInfo.user.id,
+      kid2,
+      { move: 'turn-3-new-session' },
+      keyPairA2.privateKey
+    );
+    bConn.wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'events.commit',
+      id: 'mk-3',
+      roomId: room.id,
+      payload: {
+        epoch: 1,
+        events: [
+          {
+            seq: 3,
+            senderId: ev3.senderId,
+            kid: ev3.kid,
+            payload: ev3.payload,
+            signature: ev3.signature,
+          },
+        ],
+      },
+    });
+    const c3 = await bConn.wsClient.nextMessage<EventsCommittedPayload>(
+      (m) => m.type === 'events.committed' && m.id === 'mk-3'
+    );
+    expect(c3.payload!.lastSeq).toBe(3);
+
+    // Persisted room_events rows record the exact kid column for each move.
+    const storedEvs = await lobbyDb.query<{ kid: string | null }>(
+      `SELECT kid FROM room_events WHERE room_id = $1 ORDER BY id ASC;`,
+      [room.id]
+    );
+    expect(storedEvs.rows.map((r) => r.kid)).toEqual([kid1, kid1, kid2]);
+
+    // 5. After the 1-minute logout grace window expires, retired kid1 can no longer commit new events (403).
+    await clock.advanceBy(65_000);
+    const staleKid1Ev = await signEnvelope(
+      alice.userInfo.user.id,
+      kid1,
+      { move: 'too-late-for-kid1' },
+      alice.privateKey
+    );
+    bConn.wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'events.commit',
+      id: 'mk-expired-kid1',
+      roomId: room.id,
+      payload: {
+        epoch: 1,
+        events: [
+          {
+            seq: 4,
+            senderId: staleKid1Ev.senderId,
+            kid: staleKid1Ev.kid,
+            payload: staleKid1Ev.payload,
+            signature: staleKid1Ev.signature,
+          },
+        ],
+      },
+    });
+    const staleKid1Err = await bConn.wsClient.nextMessage<ErrorPayload>(
+      (m) => m.type === 'error' && m.id === 'mk-expired-kid1'
+    );
+    expect(staleKid1Err.payload!.code).toBe(403);
 
     await server.close();
   });

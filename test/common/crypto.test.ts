@@ -2,19 +2,17 @@ import { describe, expect, test } from '@jest/globals';
 
 import {
   canonicalize,
+  generateSigningKeyPair,
   generateUserKeyPair,
   importPrivateKey,
   importPublicKey,
   signEnvelope,
   signPayload,
   validateKeyPairMatch,
+  validatePublicKeyJwk,
   verifyEnvelope,
   verifyPayload,
 } from '../../src/common/crypto.ts';
-import {
-  decryptPrivateKey,
-  encryptPrivateKey,
-} from '../../src/server/crypto.ts';
 
 describe('web crypto identity helpers', () => {
   test('Canonicalizes objects deterministically regardless of key order', () => {
@@ -96,26 +94,40 @@ describe('web crypto identity helpers', () => {
     expect(await validateKeyPairMatch(pairA.publicKeyJwk, null)).toBe(false);
   });
 
-  test('Encrypts and decrypts private keys at rest with AES-256-GCM', async () => {
-    const pair = await generateUserKeyPair();
-    const secret = 'super-secret-master-key';
+  test('Generates non-extractable signing key pairs and validates public JWKs', async () => {
+    const signingPair = await generateSigningKeyPair();
+    expect(signingPair.privateKey.extractable).toBe(false);
+    expect(signingPair.publicKey.extractable).toBe(true);
+    expect(signingPair.publicKeyJwk.d).toBeUndefined();
+    expect(await validatePublicKeyJwk(signingPair.publicKeyJwk)).toBe(true);
 
-    const encrypted1 = await encryptPrivateKey(pair.privateKeyJwk, secret);
-    const encrypted2 = await encryptPrivateKey(pair.privateKeyJwk, secret);
-
-    // Random IVs ensure ciphertexts differ and plaintext JWK is not leaked.
-    expect(encrypted1).not.toBe(encrypted2);
-    expect(encrypted1).not.toContain(pair.privateKeyJwk.d!);
-
-    const decrypted = await decryptPrivateKey(encrypted1, secret);
-    expect(decrypted).toEqual(pair.privateKeyJwk);
-
-    // Wrong secret or tampered ciphertext fails decryption.
+    // Private key cannot be exported.
     await expect(
-      decryptPrivateKey(encrypted1, 'wrong-secret')
+      globalThis.crypto.subtle.exportKey('jwk', signingPair.privateKey)
     ).rejects.toThrow();
-    await expect(
-      decryptPrivateKey(`${encrypted1}tamper`, secret)
-    ).rejects.toThrow();
+
+    // Can sign and verify envelopes using the non-extractable private key.
+    const pub = await importPublicKey(signingPair.publicKeyJwk);
+    const envelope = await signEnvelope(
+      7,
+      'kid-non-ext',
+      { move: 'knight-f3' },
+      signingPair.privateKey
+    );
+    expect(await verifyEnvelope(envelope, pub, 7)).toBe(true);
+
+    // validatePublicKeyJwk rejects private material `d`, bad curves, and malformed values.
+    const exportablePair = await generateUserKeyPair();
+    expect(await validatePublicKeyJwk(exportablePair.privateKeyJwk)).toBe(
+      false
+    );
+    expect(
+      await validatePublicKeyJwk({
+        ...signingPair.publicKeyJwk,
+        crv: 'P-384',
+      })
+    ).toBe(false);
+    expect(await validatePublicKeyJwk(null)).toBe(false);
+    expect(await validatePublicKeyJwk({ kty: 'EC', crv: 'P-256' })).toBe(false);
   });
 });

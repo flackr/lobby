@@ -3,7 +3,10 @@ import { beforeAll, describe, expect, test } from '@jest/globals';
 import { MockEnvironment, MockClient } from '../mock/environment.ts';
 import { MockTransport } from '../mock/transport.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
-import { bytesToBase64Url, generateUserKeyPair } from '../../src/common/crypto.ts';
+import {
+  bytesToBase64Url,
+  generateSigningKeyPair,
+} from '../../src/common/crypto.ts';
 import { Server } from '../../src/server/server.ts';
 import type { PGInterface } from '../../src/server/types.ts';
 import type {
@@ -29,7 +32,6 @@ async function registerUser(
     alias?: string;
   } = {}
 ) {
-  const keys = await generateUserKeyPair();
   const formData = new FormData();
   if (options.username !== null) {
     formData.set('username', options.username ?? 'authuser');
@@ -38,15 +40,12 @@ async function registerUser(
     formData.set('password', options.password ?? 'supersecret');
   }
   formData.set('alias', options.alias ?? 'Alice');
-  formData.set('algorithm', keys.algorithm);
-  formData.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
-  formData.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
   const response = await client.fetch(`${address}/api/register`, {
     method: 'POST',
     body: formData,
   });
   expect(response.status).toBe(200);
-  return { response, keys };
+  return { response };
 }
 
 describe('delegated authorization (auth codes & scoped sessions)', () => {
@@ -62,7 +61,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
 
     const lobbyUiClient = world.createClient();
     const gameClient = world.createClient();
-    const { keys } = await registerUser(lobbyUiClient, address, {
+    await registerUser(lobbyUiClient, address, {
       username: 'oauth-pkce-user',
     });
 
@@ -119,7 +118,8 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
     });
     expect(response.status).toBe(400);
 
-    // Valid exchange succeeds and returns scoped Bearer token, synced key bundle, and serverTime.
+    // Valid exchange registers the client-generated public key and returns a scoped Bearer token (never a private key).
+    const clientKey = await generateSigningKeyPair();
     response = await gameClient.fetch(`${address}/api/auth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -127,6 +127,8 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
         code: authData.code,
         redirect_uri: redirectUri,
         code_verifier: verifier,
+        algorithm: clientKey.algorithm,
+        public_key_jwk: clientKey.publicKeyJwk,
       }),
     });
     expect(response.status).toBe(200);
@@ -136,7 +138,12 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
     expect(tokenData.baseUrl).toBe('https://game-a.example/wormy');
     expect(tokenData.scopes).toEqual(['profile', 'rooms']);
     expect(tokenData.user.username).toBe('oauth-pkce-user');
-    expect(tokenData.key?.privateKeyJwk).toEqual(keys.privateKeyJwk);
+    expect(tokenData.key?.kid).toBeTruthy();
+    expect(tokenData.key?.publicKeyJwk).toEqual(clientKey.publicKeyJwk);
+    expect(tokenData.key?.baseUrl).toBe('https://game-a.example/wormy');
+    expect(
+      (tokenData.key as unknown as Record<string, unknown>)?.privateKeyJwk
+    ).toBeUndefined();
     expect(typeof tokenData.serverTime).toBe('number');
     expect(tokenData.serverTime).toBeGreaterThan(0);
 
@@ -238,10 +245,16 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
       );
       expect(authResp.status).toBe(200);
       const { code } = (await authResp.json()) as { code: string };
+      const clientKey = await generateSigningKeyPair();
       const tokenResp = await gameClient.fetch(`${address}/api/auth/token`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code, redirect_uri: redirectUri }),
+        body: JSON.stringify({
+          code,
+          redirect_uri: redirectUri,
+          algorithm: clientKey.algorithm,
+          public_key_jwk: clientKey.publicKeyJwk,
+        }),
       });
       expect(tokenResp.status).toBe(200);
       return (await tokenResp.json()) as AuthTokenResponse;
@@ -299,6 +312,28 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
       headers: { Authorization: `Bearer ${tokenProfileOnly.token}` },
     });
     expect(resp.status).toBe(403);
+
+    // Wormy token's /api/users/:id/keys ONLY sees keys scoped to /wormy (never /foo).
+    resp = await gameAClient.fetch(`${address}/api/users/${userId}/keys`, {
+      headers: { Authorization: `Bearer ${tokenA.token}` },
+    });
+    expect(resp.status).toBe(200);
+    const keysSeenByA = (
+      (await resp.json()) as { keys: { kid: string; base_url: string }[] }
+    ).keys;
+    expect(keysSeenByA.map((k) => k.kid)).toEqual([tokenA.key!.kid]);
+    expect(keysSeenByA[0].base_url).toBe('https://games.example/wormy');
+
+    // Foo token's /api/users/:id/keys ONLY sees keys scoped to /foo.
+    resp = await gameBClient.fetch(`${address}/api/users/${userId}/keys`, {
+      headers: { Authorization: `Bearer ${tokenB.token}` },
+    });
+    expect(resp.status).toBe(200);
+    const keysSeenByB = (
+      (await resp.json()) as { keys: { kid: string; base_url: string }[] }
+    ).keys;
+    expect(keysSeenByB.map((k) => k.kid)).toEqual([tokenB.key!.kid]);
+    expect(keysSeenByB[0].base_url).toBe('https://games.example/foo');
 
     // Delegated Bearer tokens are forbidden from first-party account endpoints.
     resp = await gameAClient.fetch(`${address}/api/auth/authorize`, {
@@ -420,7 +455,7 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
 
     const guestUiClient = world.createClient();
     const gameClient = world.createClient();
-    const { keys } = await registerUser(guestUiClient, address, {
+    await registerUser(guestUiClient, address, {
       username: null,
       password: null,
       alias: 'Cathy',
@@ -442,17 +477,26 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
     expect(authResp.status).toBe(200);
     const { code } = (await authResp.json()) as { code: string };
 
+    const guestKey = await generateSigningKeyPair();
     const tokenResp = await gameClient.fetch(`${address}/api/auth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ code, redirect_uri: redirectUri }),
+      body: JSON.stringify({
+        code,
+        redirect_uri: redirectUri,
+        algorithm: guestKey.algorithm,
+        public_key_jwk: guestKey.publicKeyJwk,
+      }),
     });
     expect(tokenResp.status).toBe(200);
     const tokenData = (await tokenResp.json()) as AuthTokenResponse;
     expect(tokenData.baseUrl).toBe('https://guest-game.example/play');
     expect(tokenData.user.alias).toBe('Cathy');
     expect(tokenData.user.username).toMatch(/^user-\d+$/);
-    expect(tokenData.key?.privateKeyJwk).toEqual(keys.privateKeyJwk);
+    expect(tokenData.key?.publicKeyJwk).toEqual(guestKey.publicKeyJwk);
+    expect(
+      (tokenData.key as unknown as Record<string, unknown>)?.privateKeyJwk
+    ).toBeUndefined();
 
     await server.close();
   });
@@ -480,7 +524,6 @@ describe('delegated authorization (auth codes & scoped sessions)', () => {
       hostname: 'pg-compat.example.com',
       port: 8000,
       emailFrom: 'no-reply@pg-compat.example.com',
-      keyEncryptionSecret: 'pg-compat-secret',
       db: pgShapedDb,
       clock: world.clock.api(),
       transport: new MockTransport(),

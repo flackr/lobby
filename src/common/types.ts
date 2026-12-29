@@ -85,9 +85,12 @@ export interface Session {
 export interface UserPublicKey {
   kid: string;
   user_id: number;
+  session_id?: number | null;
+  base_url?: string | null;
   algorithm: KeyAlgorithm;
   public_key_jwk: JsonWebKey;
   created_at: Date;
+  retired_at?: Date | null;
   revoked_at: Date | null;
 }
 
@@ -95,7 +98,7 @@ export interface UserKeyBundle {
   kid: string;
   algorithm: KeyAlgorithm;
   publicKeyJwk: JsonWebKey;
-  privateKeyJwk: JsonWebKey;
+  baseUrl?: string | null;
 }
 
 export type UserInfo = {
@@ -236,6 +239,7 @@ export interface AdminUserDetailResponse {
   user: AdminUserEntry;
   sessions: Session[];
   activeKeyCount: number;
+  retiredKeyCount?: number;
   revokedKeyCount: number;
   friendsCount: number;
   recentRooms: AdminUserRoomItem[];

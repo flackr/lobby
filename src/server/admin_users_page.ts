@@ -804,7 +804,7 @@ export function renderAdminUsersPage(): string {
             '<dt>Account Type</dt><dd>' + (u.isGuest ? 'Guest (no password set)' : 'Full Account') + '</dd>' +
             '<dt>Email</dt><dd>' + renderEmailCell(u) + '</dd>' +
             '<dt>Created IP</dt><dd class="mono">' + esc(u.createdIp) + '</dd>' +
-            '<dt>Signing Keys</dt><dd>' + detail.activeKeyCount + ' active · ' + detail.revokedKeyCount + ' revoked</dd>' +
+            '<dt>Signing Keys</dt><dd>' + detail.activeKeyCount + ' active' + (detail.retiredKeyCount ? ' · ' + detail.retiredKeyCount + ' retired' : '') + ' · ' + detail.revokedKeyCount + ' revoked</dd>' +
             '<dt>Friends</dt><dd>' + detail.friendsCount + '</dd>' +
             '<dt>Rooms Created</dt><dd>' + u.roomsCreated + '</dd>' +
             (u.bannedAt

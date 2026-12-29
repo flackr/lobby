@@ -1,5 +1,4 @@
 import type { FriendEntry, Session, UserInfo } from '../common/types.ts';
-import { generateUserKeyPair } from '../common/crypto.ts';
 
 interface PendingAuthRequest {
   redirectUri: string;
@@ -471,11 +470,7 @@ function initializeUI() {
       messageElement.classList.remove('error');
     }
     registerForm.classList.add('loading');
-    const keyPair = await generateUserKeyPair();
     const formData = new FormData(registerForm);
-    formData.set('algorithm', keyPair.algorithm);
-    formData.set('publicKeyJwk', JSON.stringify(keyPair.publicKeyJwk));
-    formData.set('privateKeyJwk', JSON.stringify(keyPair.privateKeyJwk));
     const response = await fetch('/api/register', {
       method: 'POST',
       body: formData,
@@ -511,13 +506,9 @@ function initializeUI() {
       if (submitBtn) submitBtn.disabled = true;
       guestForm.classList.add('loading');
       try {
-        const keyPair = await generateUserKeyPair();
         const formData = new FormData(guestForm);
         const rawAlias = String(formData.get('alias') || '').trim();
         formData.set('alias', rawAlias || 'Guest');
-        formData.set('algorithm', keyPair.algorithm);
-        formData.set('publicKeyJwk', JSON.stringify(keyPair.publicKeyJwk));
-        formData.set('privateKeyJwk', JSON.stringify(keyPair.privateKeyJwk));
         const response = await fetch('/api/register', {
           method: 'POST',
           body: formData,

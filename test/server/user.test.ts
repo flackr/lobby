@@ -9,8 +9,8 @@ import type {
   UserPublicKey,
 } from '../../src/common/types.ts';
 import {
+  generateSigningKeyPair,
   generateUserKeyPair,
-  importPrivateKey,
   importPublicKey,
   signEnvelope,
   verifyEnvelope,
@@ -468,7 +468,7 @@ describe('user management', () => {
     await server.close();
   });
 
-  test('Syncs client-generated Web Crypto keys across devices and isolates private keys', async () => {
+  test('Registers client-generated per-session public keys without ever storing or returning private keys', async () => {
     await lobbyDb.initialized;
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world);
@@ -478,32 +478,47 @@ describe('user management', () => {
     const deviceB = world.createClient();
     const peerClient = world.createClient();
 
-    // Device A generates a key pair locally and submits it during registration.
-    const clientKeys = await generateUserKeyPair();
+    // Registration no longer requires or returns cryptographic keys.
     let response = await tryCreate(deviceA, address, {
       username: 'crypto-user-1',
       password: 'supersecret',
       alias: 'Alice',
-      publicKeyJwk: clientKeys.publicKeyJwk,
-      privateKeyJwk: clientKeys.privateKeyJwk,
     });
     expect(response.status).toBe(200);
-    const registerBody = (await response.json()) as {
-      message: string;
-      key: UserKeyBundle;
-    };
-    expect(registerBody.key.kid).toBeTruthy();
-    expect(registerBody.key.publicKeyJwk.x).toBe(clientKeys.publicKeyJwk.x);
-    expect(registerBody.key.privateKeyJwk).toEqual(clientKeys.privateKeyJwk);
+    const registerBody = (await response.json()) as Record<string, unknown>;
+    expect(registerBody.key).toBeUndefined();
 
-    // Fetch userId for crypto-user-1.
+    // Fetch userId for crypto-user-1 (no key registered on this session yet).
     response = await deviceA.fetch(`${address}/api/userinfo`);
     expect(response.status).toBe(200);
     const userInfoA = (await response.json()) as UserInfo;
-    expect(userInfoA.activeKey).toEqual(registerBody.key);
+    expect(userInfoA.activeKey).toBeNull();
     const userIdA = userInfoA.user.id;
 
-    // Device B logs into the same account and receives the exact same key bundle.
+    // Device A generates a non-extractable keypair locally and registers ONLY its public JWK.
+    const keyPairA = await generateSigningKeyPair();
+    expect(keyPairA.privateKey.extractable).toBe(false);
+    response = await deviceA.fetch(`${address}/api/keys/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        algorithm: keyPairA.algorithm,
+        public_key_jwk: keyPairA.publicKeyJwk,
+      }),
+    });
+    expect(response.status).toBe(200);
+    const regKeyA = (await response.json()) as {
+      key: UserKeyBundle & Record<string, unknown>;
+    };
+    expect(regKeyA.key.kid).toBeTruthy();
+    expect(regKeyA.key.publicKeyJwk.x).toBe(keyPairA.publicKeyJwk.x);
+    expect(regKeyA.key.privateKeyJwk).toBeUndefined();
+
+    response = await deviceA.fetch(`${address}/api/userinfo`);
+    const userInfoAAfterReg = (await response.json()) as UserInfo;
+    expect(userInfoAAfterReg.activeKey).toEqual(regKeyA.key);
+
+    // Device B logs into the same account -> receives NO private key and registers its own distinct key.
     response = await tryLogin(
       deviceB,
       address,
@@ -511,11 +526,21 @@ describe('user management', () => {
       'supersecret'
     );
     expect(response.status).toBe(200);
-    const loginBody = (await response.json()) as {
-      message: string;
-      key: UserKeyBundle;
-    };
-    expect(loginBody.key).toEqual(registerBody.key);
+    const loginBody = (await response.json()) as Record<string, unknown>;
+    expect(loginBody.key).toBeUndefined();
+
+    const keyPairB = await generateSigningKeyPair();
+    response = await deviceB.fetch(`${address}/api/keys/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        algorithm: keyPairB.algorithm,
+        public_key_jwk: keyPairB.publicKeyJwk,
+      }),
+    });
+    expect(response.status).toBe(200);
+    const regKeyB = (await response.json()) as { key: UserKeyBundle };
+    expect(regKeyB.key.kid).not.toBe(regKeyA.key.kid);
 
     // Register a separate peer user who fetches user A's public keys.
     response = await tryCreate(peerClient, address, {
@@ -532,23 +557,25 @@ describe('user management', () => {
       keys: (UserPublicKey & Record<string, unknown>)[];
     };
     expect(publicKeysBody.userId).toBe(userIdA);
-    expect(publicKeysBody.keys.length).toBe(1);
-    const fetchedPubKey = publicKeysBody.keys[0];
-    expect(fetchedPubKey.kid).toBe(registerBody.key.kid);
-    expect(fetchedPubKey.revoked_at).toBeNull();
-    // Private key material must NEVER be exposed to other users.
-    expect(fetchedPubKey.encrypted_private_key).toBeUndefined();
-    expect(fetchedPubKey.privateKeyJwk).toBeUndefined();
-    expect(fetchedPubKey.public_key_jwk.d).toBeUndefined();
+    expect(publicKeysBody.keys.length).toBe(2);
+    const fetchedPubKeyB = publicKeysBody.keys.find(
+      (k) => k.kid === regKeyB.key.kid
+    )!;
+    expect(fetchedPubKeyB).toBeDefined();
+    expect(fetchedPubKeyB.revoked_at).toBeNull();
+    expect(fetchedPubKeyB.retired_at).toBeNull();
+    // Private key material must NEVER exist in DB responses.
+    expect(fetchedPubKeyB.encrypted_private_key).toBeUndefined();
+    expect(fetchedPubKeyB.privateKeyJwk).toBeUndefined();
+    expect(fetchedPubKeyB.public_key_jwk.d).toBeUndefined();
 
-    // Device B signs an action using the synced private key; peer verifies with public key.
-    const privB = await importPrivateKey(loginBody.key.privateKeyJwk);
-    const pubFromServer = await importPublicKey(fetchedPubKey.public_key_jwk);
+    // Device B signs an action using its non-extractable private key; peer verifies with public key.
+    const pubFromServer = await importPublicKey(fetchedPubKeyB.public_key_jwk);
     const signed = await signEnvelope(
       userIdA,
-      loginBody.key.kid,
+      regKeyB.key.kid,
       { move: 'e2e4' },
-      privB
+      keyPairB.privateKey
     );
     expect(await verifyEnvelope(signed, pubFromServer, userIdA)).toBe(true);
     // Tampering fails verification.
@@ -562,14 +589,15 @@ describe('user management', () => {
 
     // Another user cannot revoke user A's key.
     const revokeForm = new FormData();
-    revokeForm.set('kid', registerBody.key.kid);
+    revokeForm.set('kid', regKeyA.key.kid);
     response = await peerClient.fetch(`${address}/api/keys/revoke`, {
       method: 'POST',
       body: revokeForm,
     });
     expect(response.status).toBe(404);
 
-    // User A revokes their own key -> revoked_at is set and activeKey becomes null.
+    // User A revokes device A's key -> revoked_at is set and device A's activeKey becomes null,
+    // while device B's key remains active.
     response = await deviceA.fetch(`${address}/api/keys/revoke`, {
       method: 'POST',
       body: revokeForm,
@@ -581,7 +609,10 @@ describe('user management', () => {
       userId: number;
       keys: UserPublicKey[];
     };
-    expect(afterRevoke.keys[0].revoked_at).not.toBeNull();
+    const keyARow = afterRevoke.keys.find((k) => k.kid === regKeyA.key.kid)!;
+    const keyBRow = afterRevoke.keys.find((k) => k.kid === regKeyB.key.kid)!;
+    expect(keyARow.revoked_at).not.toBeNull();
+    expect(keyBRow.revoked_at).toBeNull();
 
     response = await deviceA.fetch(`${address}/api/userinfo`);
     const userInfoAfterRevoke = (await response.json()) as UserInfo;
@@ -590,45 +621,74 @@ describe('user management', () => {
     await server.close();
   });
 
-  test('Rejects registration with missing, malformed, or mismatched key pairs', async () => {
+  test('Rejects signing key registration with missing, malformed, or private-material JWKs', async () => {
     await lobbyDb.initialized;
     const world = new MockEnvironment(clock);
     const { server } = createLobbyServer(world);
     const address = await server.listen();
 
     const client = world.createClient();
-    const pairA = await generateUserKeyPair();
-    const pairB = await generateUserKeyPair();
-
-    // Missing keys.
     expect(
       (
         await tryCreate(client, address, {
-          username: 'bad-keys-1',
-          publicKeyJwk: null,
-          privateKeyJwk: null,
+          username: 'bad-keys-user',
+          password: 'supersecret',
+          alias: 'Alice',
+        })
+      ).status
+    ).toBe(200);
+
+    const exportablePair = await generateUserKeyPair();
+
+    // Missing public key.
+    expect(
+      (
+        await client.fetch(`${address}/api/keys/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({}),
         })
       ).status
     ).toBe(400);
 
-    // Mismatched public and private keys.
+    // Unsupported algorithm.
     expect(
       (
-        await tryCreate(client, address, {
-          username: 'bad-keys-2',
-          publicKeyJwk: pairA.publicKeyJwk,
-          privateKeyJwk: pairB.privateKeyJwk,
+        await client.fetch(`${address}/api/keys/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            algorithm: 'RS256',
+            public_key_jwk: exportablePair.publicKeyJwk,
+          }),
         })
       ).status
     ).toBe(400);
 
-    // Private key passed as public key (`d` present in publicKeyJwk).
+    // Private key passed as public key (`d` present in public_key_jwk) must be rejected.
     expect(
       (
-        await tryCreate(client, address, {
-          username: 'bad-keys-3',
-          publicKeyJwk: pairA.privateKeyJwk,
-          privateKeyJwk: pairA.privateKeyJwk,
+        await client.fetch(`${address}/api/keys/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            algorithm: 'ECDSA-P256',
+            public_key_jwk: exportablePair.privateKeyJwk,
+          }),
+        })
+      ).status
+    ).toBe(400);
+
+    // Malformed JWK rejected.
+    expect(
+      (
+        await client.fetch(`${address}/api/keys/register`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            algorithm: 'ECDSA-P256',
+            public_key_jwk: { kty: 'EC', crv: 'P-256', x: 'not-valid', y: '' },
+          }),
         })
       ).status
     ).toBe(400);
@@ -666,9 +726,6 @@ describe('user management', () => {
       email: null,
     });
     expect(guestReg.status).toBe(200);
-    const guestRegBody = (await guestReg.json()) as {
-      key: UserKeyBundle;
-    };
 
     const beforeResp = await guestDevice.fetch(`${address}/api/userinfo`);
     expect(beforeResp.status).toBe(200);
@@ -676,9 +733,9 @@ describe('user management', () => {
     expect(beforeInfo.isGuest).toBe(true);
     expect(beforeInfo.user.username).toBe(`user-${beforeInfo.user.id}`);
     expect(beforeInfo.user.alias).toBe('Guest');
-    expect(beforeInfo.activeKey?.kid).toBe(guestRegBody.key.kid);
 
-    // Also obtain a delegated OAuth token for this guest to confirm delegated tokens cannot upgrade.
+    // Also obtain a delegated OAuth token with a client-generated key for this guest.
+    const guestGameKey = await generateSigningKeyPair();
     const authResp = await guestDevice.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -696,12 +753,17 @@ describe('user management', () => {
       body: JSON.stringify({
         code,
         redirect_uri: 'https://game.example/cb',
+        algorithm: guestGameKey.algorithm,
+        public_key_jwk: guestGameKey.publicKeyJwk,
       }),
     });
     expect(tokenResp.status).toBe(200);
-    const { token: delegatedToken } = (await tokenResp.json()) as {
-      token: string;
-    };
+    const { token: delegatedToken, key: guestDelegatedKey } =
+      (await tokenResp.json()) as {
+        token: string;
+        key: UserKeyBundle;
+      };
+    expect(guestDelegatedKey.kid).toBeTruthy();
 
     // 2. Auth & validation checks.
     expect(
@@ -812,15 +874,21 @@ describe('user management', () => {
     expect(afterInfo.user.alias).toBe('Alice');
     expect(afterInfo.user.verification_email).toBe('upgraded-guest@example.com');
     expect(afterInfo.activeKey).toEqual(beforeInfo.activeKey);
-    // Existing sessions (first-party + game session) remain intact.
+    // Existing sessions (first-party + game session) and their registered signing keys remain intact.
     expect(afterInfo.sessions.length).toBeGreaterThanOrEqual(2);
+    const gameInfoAfterUpgrade = (await (
+      await anonClient.fetch(`${address}/api/userinfo`, {
+        headers: { Authorization: `Bearer ${delegatedToken}` },
+      })
+    ).json()) as UserInfo;
+    expect(gameInfoAfterUpgrade.activeKey?.kid).toBe(guestDelegatedKey.kid);
 
     // Verification email was sent and can be verified.
     const mail = transport.getLastMail();
     expect(mail).not.toBeNull();
     expect(mail!.to).toBe('upgraded-guest@example.com');
 
-    // 4. Another device can now log into the exact same account & receive the same key!
+    // 4. Another device can now log into the exact same account!
     const loginResp = await tryLogin(
       otherDevice,
       address,
@@ -828,8 +896,6 @@ describe('user management', () => {
       'newpassword123'
     );
     expect(loginResp.status).toBe(200);
-    const loginBody = (await loginResp.json()) as { key: UserKeyBundle };
-    expect(loginBody.key).toEqual(guestRegBody.key);
 
     const otherInfoResp = await otherDevice.fetch(`${address}/api/userinfo`);
     const otherInfo = (await otherInfoResp.json()) as UserInfo;

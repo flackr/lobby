@@ -25,6 +25,13 @@ export interface GeneratedKeyPair {
   privateKeyJwk: JsonWebKey;
 }
 
+export interface GeneratedSigningKeyPair {
+  algorithm: KeyAlgorithm;
+  publicKeyJwk: JsonWebKey;
+  publicKey: CryptoKey;
+  privateKey: CryptoKey;
+}
+
 export function bytesToBase64Url(bytes: Uint8Array): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) {
@@ -62,6 +69,27 @@ export function canonicalize(value: unknown): string {
     .filter((key) => record[key] !== undefined)
     .sort();
   return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalize(record[key])}`).join(',')}}`;
+}
+
+/**
+ * Generates an ECDSA P-256 Web Crypto signing key pair with a non-extractable
+ * private key by default, exporting only the sanitized public JWK.
+ */
+export async function generateSigningKeyPair(
+  subtle: SubtleCrypto = globalThis.crypto.subtle,
+  extractable: boolean = false
+): Promise<GeneratedSigningKeyPair> {
+  const keyPair = await subtle.generateKey(ECDSA_KEY_GEN_PARAMS, extractable, [
+    'sign',
+    'verify',
+  ]);
+  const publicKeyJwk = await subtle.exportKey('jwk', keyPair.publicKey);
+  return {
+    algorithm: DEFAULT_KEY_ALGORITHM,
+    publicKeyJwk: sanitizePublicJwk(publicKeyJwk),
+    publicKey: keyPair.publicKey,
+    privateKey: keyPair.privateKey,
+  };
 }
 
 /**
@@ -202,6 +230,41 @@ export async function verifyEnvelope<T>(
     publicKey,
     subtle
   );
+}
+
+/**
+ * Validates that a client-supplied value is a valid ECDSA P-256 public JWK
+ * (without private material `d`) that Web Crypto can import for verification.
+ */
+export async function validatePublicKeyJwk(
+  publicKeyJwk: unknown,
+  subtle: SubtleCrypto = globalThis.crypto.subtle
+): Promise<boolean> {
+  if (!publicKeyJwk || typeof publicKeyJwk !== 'object') {
+    return false;
+  }
+  const pub = publicKeyJwk as JsonWebKey;
+  if (pub.kty !== 'EC' || pub.crv !== 'P-256') {
+    return false;
+  }
+  // Public key must never carry private material `d`.
+  if (pub.d !== undefined) {
+    return false;
+  }
+  if (
+    typeof pub.x !== 'string' ||
+    typeof pub.y !== 'string' ||
+    pub.x.length === 0 ||
+    pub.y.length === 0
+  ) {
+    return false;
+  }
+  try {
+    await importPublicKey(pub, subtle);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

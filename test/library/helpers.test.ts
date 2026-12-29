@@ -3,7 +3,11 @@ import { beforeAll, describe, expect, test } from '@jest/globals';
 import { MockEnvironment } from '../mock/environment.ts';
 import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
-import { LobbyClient, type StorageLike } from '../../src/library/index.ts';
+import {
+  LobbyClient,
+  MemoryKeyStore,
+  type StorageLike,
+} from '../../src/library/index.ts';
 
 function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
@@ -590,6 +594,152 @@ describe('SDK convenience auth helpers & chat example schema', () => {
     expect((await wormyReloaded.restoreSession())?.baseUrl).toBe(
       'https://pages.example/wormy'
     );
+
+    await server.close();
+  });
+
+  test('Persists non-extractable keys in KeyStore, auto-upgrades legacy sessions, and cleans up on logout', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+    });
+    const address = await server.listen();
+
+    const uiClient = world.createClient({ ip: '10.88.0.1' });
+    const gameClient = world.createClient({ ip: '10.88.0.2' });
+    await registerUser(uiClient, address, 'helper-keystore-alice', 'Alice');
+
+    const baseUrl = 'https://keystore-test.example/game';
+    const sessionStorage = createMemoryStorage();
+    const pkceStorage = createMemoryStorage();
+    const keyStore = new MemoryKeyStore();
+
+    const sdk1 = new LobbyClient({
+      serverUrl: address,
+      baseUrl,
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+      persistSession: true,
+      sessionStorage,
+      keyStore,
+    });
+
+    let authUrl = '';
+    await sdk1.startRedirectAuth({
+      redirectUri: `${baseUrl}/`,
+      scopes: ['profile', 'rooms'],
+      storage: pkceStorage,
+      navigate: (url) => {
+        authUrl = url;
+      },
+    });
+    const params = new URL(
+      authUrl.replace('/#authorize?', '/authorize?')
+    ).searchParams;
+    const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        redirect_uri: params.get('redirect_uri'),
+        base_url: params.get('base_url'),
+        scope: params.get('scope'),
+        state: params.get('state'),
+        code_challenge: params.get('code_challenge'),
+        code_challenge_method: params.get('code_challenge_method'),
+      }),
+    });
+    const { code, state } = (await approveResp.json()) as {
+      code: string;
+      state: string;
+    };
+    const auth = await sdk1.handleRedirectCallback({
+      url: `${baseUrl}/?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+      storage: pkceStorage,
+    });
+    expect(auth?.key?.kid).toBeTruthy();
+
+    // 1. Private key stored in KeyStore is non-extractable and NEVER written to localStorage!
+    const storedPrivateKey = await keyStore.get(auth!.key!.kid);
+    expect(storedPrivateKey).not.toBeNull();
+    expect(storedPrivateKey!.extractable).toBe(false);
+    const rawSavedSession = sessionStorage.getItem(
+      `lobby:session:${address}:${baseUrl}`
+    )!;
+    expect(rawSavedSession).not.toContain('privateKeyJwk');
+    expect(rawSavedSession).not.toContain('"d":');
+
+    // 2. Reloading into a fresh LobbyClient restores the exact same kid from KeyStore without rotating.
+    const sdk2 = new LobbyClient({
+      serverUrl: address,
+      baseUrl,
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+      persistSession: true,
+      sessionStorage,
+      keyStore,
+    });
+    const restored = await sdk2.restoreSession();
+    expect(restored?.key?.kid).toBe(auth!.key!.kid);
+
+    // 3. Simulate a legacy pre-migration session in localStorage (with privateKeyJwk) and an empty KeyStore:
+    //    restoreSession() strips privateKeyJwk and seamlessly registers a fresh non-extractable key!
+    const legacyPair = await generateUserKeyPair();
+    sessionStorage.setItem(
+      `lobby:session:${address}:${baseUrl}`,
+      JSON.stringify({
+        ...auth,
+        key: {
+          ...auth!.key,
+          privateKeyJwk: legacyPair.privateKeyJwk,
+        },
+      })
+    );
+    const freshKeyStore = new MemoryKeyStore();
+    const sdk3 = new LobbyClient({
+      serverUrl: address,
+      baseUrl,
+      fetch: gameClient.fetch.bind(gameClient),
+      WebSocket: gameClient.WebSocket,
+      RTCPeerConnection: gameClient.RTCPeerConnection,
+      clock: world.clock.api(),
+      persistSession: true,
+      sessionStorage,
+      keyStore: freshKeyStore,
+    });
+    const upgraded = await sdk3.restoreSession();
+    expect(upgraded?.key?.kid).toBeTruthy();
+    expect(upgraded!.key!.kid).not.toBe(auth!.key!.kid);
+    expect(
+      sessionStorage.getItem(`lobby:session:${address}:${baseUrl}`)
+    ).not.toContain('privateKeyJwk');
+    const upgradedPrivKey = await freshKeyStore.get(upgraded!.key!.kid);
+    expect(upgradedPrivKey?.extractable).toBe(false);
+
+    // Can immediately create & join a room with the auto-registered non-extractable key.
+    const createdRoom = await sdk3.createRoom({
+      name: 'KeyStore Room',
+      visibility: 'public',
+    });
+    const joinedRoom = await sdk3.joinRoom({ roomId: createdRoom.id });
+    expect(joinedRoom.isBroadcaster).toBe(true);
+    await joinedRoom.leave();
+
+    // 4. Logout deletes the non-extractable key from KeyStore and retires it on the server.
+    const upgradedKid = upgraded!.key!.kid;
+    await sdk3.logout();
+    expect(await freshKeyStore.get(upgradedKid)).toBeNull();
+    const serverKeyRow = await lobbyDb.query<{
+      retired_at: Date | null;
+      session_id: number | null;
+    }>(`SELECT retired_at, session_id FROM user_keys WHERE kid = $1;`, [
+      upgradedKid,
+    ]);
+    expect(serverKeyRow.rows[0].retired_at).not.toBeNull();
+    expect(serverKeyRow.rows[0].session_id).toBeNull();
 
     await server.close();
   });

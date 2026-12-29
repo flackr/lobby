@@ -66,7 +66,6 @@ Prefer `git` commands over recursive directory scans so ignored/generated direct
 │   │   ├── policy.ts            # CLI helper for managing base_url approval policies (`npm run policy`)
 │   │   ├── server.ts            # Server class, HTTP/WS routing, CORS, static file serving, DI interfaces
 │   │   ├── user.ts              # AuthenticationHandler (registration, login, OAuth auth codes, scoped sessions, keys)
-│   │   ├── crypto.ts            # Server AES-256-GCM encryption/decryption for user private keys at rest
 │   │   ├── friends.ts           # FriendsHandler (unidirectional friends API)
 │   │   ├── rooms.ts             # RoomsHandler (base_url approval policies, room CRUD, visibility, join hydration)
 │   │   ├── signaling.ts         # SignalingHandler (versioned WS signaling, broadcaster epochs, event/snapshot commits, relay, live stats)

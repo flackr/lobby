@@ -6,7 +6,8 @@ import { MockEnvironment } from '../mock/environment.ts';
 import { MockTransport } from '../mock/transport.ts';
 import { initializeDatabase } from '../../src/server/db.ts';
 import { Server } from '../../src/server/server.ts';
-import { generateUserKeyPair } from '../../src/common/crypto.ts';
+import { generateSigningKeyPair, signEnvelope } from '../../src/common/crypto.ts';
+import type { AuthTokenResponse } from '../../src/common/types.ts';
 import type { DailyStatisticsRow } from '../../src/server/maintenance.ts';
 import { LobbyClient } from '../../src/library/index.ts';
 
@@ -19,7 +20,6 @@ async function registerPlayer(
   alias: string,
   email: string | null = null
 ) {
-  const keys = await generateUserKeyPair();
   const formData = new FormData();
   formData.set('username', username);
   formData.set('password', 'supersecret');
@@ -27,9 +27,6 @@ async function registerPlayer(
   if (email) {
     formData.set('email', email);
   }
-  formData.set('algorithm', keys.algorithm);
-  formData.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
-  formData.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
   const resp = await client.fetch(`${address}/api/register`, {
     method: 'POST',
     body: formData,
@@ -56,7 +53,6 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
       hostname: 'maint.example.com',
       port: 8000,
       emailFrom: 'no-reply@maint.example.com',
-      keyEncryptionSecret: 'maint-test-secret',
       safeNames: false,
       bcryptSaltRounds: 4,
       defaultBaseUrlApproval: 'persisted',
@@ -266,7 +262,6 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
       hostname: 'cron.example.com',
       port: 8000,
       emailFrom: 'no-reply@cron.example.com',
-      keyEncryptionSecret: 'cron-test-secret',
       db,
       clock: manualClock.api(),
       transport: new MockTransport(),
@@ -305,7 +300,6 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
       hostname: 'p2p-clean.example.com',
       port: 8000,
       emailFrom: 'no-reply@p2p-clean.example.com',
-      keyEncryptionSecret: 'p2p-clean-secret',
       bcryptSaltRounds: 4,
       defaultBaseUrlApproval: 'persisted',
       db,
@@ -493,7 +487,6 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
       hostname: 'delstats.example.com',
       port: 8000,
       emailFrom: 'no-reply@delstats.example.com',
-      keyEncryptionSecret: 'delstats-secret',
       bcryptSaltRounds: 4,
       defaultBaseUrlApproval: 'persisted',
       db,
@@ -722,7 +715,6 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
       hostname: 'activity-maint.test',
       port: 8000,
       emailFrom: 'no-reply@activity-maint.test',
-      keyEncryptionSecret: 'activity-maint-secret',
       safeNames: false,
       db,
       clock: testClock.api(),
@@ -874,6 +866,200 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
         headers: { Authorization: `Bearer ${tokenRes.token}` },
       });
       expect(expiredResp.status).toBe(401);
+    } finally {
+      await server.close();
+      await db.close();
+    }
+  }, 15_000);
+
+  test('Cleans up retired/revoked signing keys only once unreferenced by active sessions and room_events', async () => {
+    const testClock = new MockClock({ autoAdvance: true });
+    const db = new MockDB({
+      clock: testClock,
+      baseDate: new Date('2026-07-01T00:00:00.000Z'),
+      setup: async (pg) => {
+        await initializeDatabase(pg);
+      },
+    });
+    await db.initialized;
+
+    const world = new MockEnvironment(testClock);
+    const serverClient = world.createClient({ address: 'key-clean.test' });
+    const server = new Server({
+      hostname: 'key-clean.test',
+      port: 8000,
+      emailFrom: 'no-reply@key-clean.test',
+      safeNames: false,
+      db,
+      clock: testClock.api(),
+      transport: new MockTransport(),
+      createServer: serverClient.createServer,
+      WebSocketServer: serverClient.WebSocketServer,
+      bcryptSaltRounds: 4,
+      wsHeartbeatIntervalMs: 0,
+      defaultBaseUrlApproval: 'persisted',
+      cleanupDelays: {
+        unverifiedUserDays: 365,
+        inactiveSessionDays: 30,
+        inactiveUserDays: 365,
+        inactiveRoomDays: 10,
+        inactiveP2pRoomMinutes: 5,
+      },
+    });
+    const address = await server.listen();
+
+    try {
+      const uiClient = world.createClient();
+      const gameClient = world.createClient();
+      await registerPlayer(
+        uiClient,
+        address,
+        'keyclean-alice',
+        'Alice',
+        'keyclean-alice@example.com'
+      );
+      await db.query(
+        `UPDATE users SET email = verification_email, verification_email = NULL WHERE username = 'keyclean-alice';`
+      );
+      const userId = (
+        await db.query<{ id: number }>(
+          `SELECT id FROM users WHERE username = 'keyclean-alice';`
+        )
+      ).rows[0].id;
+
+      const baseUrl = 'https://keyclean-game.example';
+      const issueGameSession = async () => {
+        const authResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            redirect_uri: `${baseUrl}/cb`,
+            base_url: baseUrl,
+            scope: 'profile rooms',
+          }),
+        });
+        expect(authResp.status).toBe(200);
+        const { code } = (await authResp.json()) as { code: string };
+        const kp = await generateSigningKeyPair();
+        const tokResp = await gameClient.fetch(`${address}/api/auth/token`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            code,
+            redirect_uri: `${baseUrl}/cb`,
+            algorithm: kp.algorithm,
+            public_key_jwk: kp.publicKeyJwk,
+          }),
+        });
+        expect(tokResp.status).toBe(200);
+        return {
+          auth: (await tokResp.json()) as AuthTokenResponse,
+          kp,
+        };
+      };
+
+      // Session 1: stays active.
+      const activeSess = await issueGameSession();
+      // Session 2: signs a persisted room_event, then logs out.
+      const referencedSess = await issueGameSession();
+      // Session 3: never signs any room_events, then logs out.
+      const unusedSess = await issueGameSession();
+
+      // Create a persisted room and commit an event referencing referencedSess's kid.
+      const createRoomResp = await gameClient.fetch(`${address}/api/rooms`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${referencedSess.auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'Key Retention Room',
+          visibility: 'public',
+          persistence_mode: 'persisted',
+        }),
+      });
+      expect(createRoomResp.status).toBe(200);
+      const createdRoom = (await createRoomResp.json()) as {
+        room: { id: number };
+      };
+      const env = await signEnvelope(
+        userId,
+        referencedSess.auth.key!.kid,
+        { move: 'persisted' },
+        referencedSess.kp.privateKey
+      );
+      await db.query(
+        `INSERT INTO room_events (room_id, user_id, event_type, kid, event_data)
+         VALUES ($1, $2, 'action', $3, $4::jsonb);`,
+        [
+          createdRoom.room.id,
+          userId,
+          referencedSess.auth.key!.kid,
+          JSON.stringify({
+            seq: 1,
+            epoch: 1,
+            kid: env.kid,
+            payload: env.payload,
+            signature: env.signature,
+          }),
+        ]
+      );
+
+      // Log out sessions 2 and 3 (both keys become retired + detached).
+      for (const s of [referencedSess, unusedSess]) {
+        const out = await gameClient.fetch(`${address}/api/logout`, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${s.auth.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: '{}',
+        });
+        expect(out.status).toBe(200);
+      }
+
+      // Immediately (within 5-minute grace window): NO keys deleted yet.
+      const reportNow = await server.maintenance.runCleanup();
+      expect(reportNow.removedKeys).toBe(0);
+
+      // Advance 6 minutes (past grace window): unusedSess's key IS deleted,
+      // while activeSess's key and referencedSess's key are KEPT!
+      await testClock.advanceBy(6 * 60 * 1000);
+      const report6m = await server.maintenance.runCleanup();
+      expect(report6m.removedKeys).toBe(1);
+      const kids6m = (
+        await db.query<{ kid: string }>(`SELECT kid FROM user_keys ORDER BY kid;`)
+      ).rows.map((r) => r.kid);
+      expect(kids6m).toContain(activeSess.auth.key!.kid);
+      expect(kids6m).toContain(referencedSess.auth.key!.kid);
+      expect(kids6m).not.toContain(unusedSess.auth.key!.kid);
+
+      // Advance 11 days (> inactiveRoomDays=10, < inactiveSessionDays=30):
+      // Room is deleted (cascading room_events), so referencedSess's key is now unreferenced and deleted!
+      // activeSess's key is still attached to an active session and stays!
+      await testClock.advanceBy(11 * DAY_MS);
+      const report11d = await server.maintenance.runCleanup();
+      expect(report11d.removedRooms).toBe(1);
+      expect(report11d.removedKeys).toBe(1);
+      const kids11d = (
+        await db.query<{ kid: string }>(`SELECT kid FROM user_keys;`)
+      ).rows.map((r) => r.kid);
+      expect(kids11d).toEqual([activeSess.auth.key!.kid]);
+
+      // Advance 31 more days (> inactiveSessionDays=30):
+      // activeSess expires -> its key is retired on this run; 6 minutes later it's deleted!
+      await testClock.advanceBy(31 * DAY_MS);
+      const reportExpiredSess = await server.maintenance.runCleanup();
+      expect(reportExpiredSess.removedSessions).toBeGreaterThanOrEqual(1);
+      expect(reportExpiredSess.removedKeys).toBe(0);
+
+      await testClock.advanceBy(6 * 60 * 1000);
+      const reportFinal = await server.maintenance.runCleanup();
+      expect(reportFinal.removedKeys).toBe(1);
+      const kidsFinal = await db.query<{ kid: string }>(
+        `SELECT kid FROM user_keys;`
+      );
+      expect(kidsFinal.rows.length).toBe(0);
     } finally {
       await server.close();
       await db.close();
