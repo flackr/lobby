@@ -251,6 +251,12 @@ interface SnapshotResponseWire {
   snapshot: SerializedSharedState;
 }
 
+interface HandoffSnapshotWire {
+  kind: 'sync.handoff_snapshot';
+  epoch: number;
+  snapshot: SerializedSharedState;
+}
+
 type SyncWireMessage =
   | OrderedEventWire
   | OrderedProposeWire
@@ -260,7 +266,8 @@ type SyncWireMessage =
   | TransientOpWire
   | CrdtSyncWire
   | SnapshotRequestWire
-  | SnapshotResponseWire;
+  | SnapshotResponseWire
+  | HandoffSnapshotWire;
 
 interface PendingOrderedConfirmation {
   opId: string;
@@ -1075,6 +1082,26 @@ export class SharedState {
   #appliedOrderedOps: Set<string> = new Set();
   #committedOrderedEvents: Map<string, OrderedEventWire> = new Map();
   #unpersistedEvents: Map<number, OrderedEventWire> = new Map();
+  #recentOrderedSeqHistory: Map<number, { epoch: number; opId: string }> =
+    new Map();
+  #highestSeenEpoch: number = 0;
+  #transferTargetClientId: string | null = null;
+  #awaitingHandoffSeq: number | null = null;
+  #handoffWaitTimerId: number | null = null;
+  #deferredTransferProposals: Array<{
+    envelope: SignedEnvelope<StateOpPayload>;
+    proposerClientId: string;
+  }> = [];
+  #awaitingAuthoritativeSnapshot: boolean = false;
+  #authoritativeSnapshotSourceClientId: string | null = null;
+  #postSnapshotOrderedEvents: Array<{
+    event: OrderedEventWire;
+    fromClientId: string;
+  }> = [];
+  #futureEpochOrderedEvents: Array<{
+    event: OrderedEventWire;
+    fromClientId: string;
+  }> = [];
   #unpersistedOverflowed: boolean = false;
   #maxUnpersistedEvents: number = 500;
   #maxFutureEventualOps: number = MAX_FUTURE_EVENTUAL_OPS;
@@ -1123,6 +1150,7 @@ export class SharedState {
     defaults?: Record<string, unknown>
   ) {
     this.#host = host;
+    this.#highestSeenEpoch = Math.max(0, host.getEpoch());
     this.#maxUnpersistedEvents = Math.max(1, host.maxUnpersistedEvents ?? 500);
     this.#maxFutureEventualOps = Math.max(
       1,
@@ -2657,11 +2685,162 @@ export class SharedState {
     }
   }
 
+  /**
+   * Quiesces local broadcaster sequencing, waits for any in-flight local
+   * proposal to finish, and pushes a handoff snapshot to `targetClientId` so
+   * the incoming broadcaster catches up to `lastSeq` before minting the next
+   * epoch's first sequence number.
+   */
+  async prepareBroadcasterTransfer(targetClientId: string): Promise<number> {
+    if (this.#destroyed) return this.#lastSeq;
+    this.#transferTargetClientId = targetClientId;
+    await this.#outboundQueue.catch(() => {});
+    await this.#broadcasterProposalChain.catch(() => {});
+    if (this.#destroyed) return this.#lastSeq;
+    const msg: HandoffSnapshotWire = {
+      kind: 'sync.handoff_snapshot',
+      epoch: this.#host.getEpoch(),
+      snapshot: this.exportSnapshot(),
+    };
+    this.#host.mesh.sendTo(targetClientId, 'ordered', msg);
+    return this.#lastSeq;
+  }
+
+  #clearHandoffWait(): void {
+    if (this.#handoffWaitTimerId !== null) {
+      this.#host.clock.clearTimeout(this.#handoffWaitTimerId);
+      this.#handoffWaitTimerId = null;
+    }
+    this.#awaitingHandoffSeq = null;
+  }
+
+  #completeHandoffCatchup(): void {
+    this.#clearHandoffWait();
+    if (
+      this.#destroyed ||
+      this.#host.getBroadcasterClientId() !== this.#host.localClientId
+    ) {
+      return;
+    }
+    const deferred = this.#deferredTransferProposals;
+    this.#deferredTransferProposals = [];
+    for (const item of deferred) {
+      this.#enqueueBroadcasterProposal(item.envelope, item.proposerClientId);
+    }
+    if (!this.#reconnecting) {
+      for (const pending of this.#pendingConfirmations.values()) {
+        if (pending.appliedSeq === null) {
+          this.#enqueueBroadcasterProposal(
+            pending.envelope,
+            this.#host.localClientId
+          );
+        }
+      }
+    }
+    if (
+      this.#host.persistenceMode === 'persisted' &&
+      this.#lastSeq > this.#persistedSeq
+    ) {
+      this.#schedulePersistenceFlush();
+    }
+  }
+
+  /**
+   * Quiesces local broadcaster sequencing while a voluntary `broadcaster.transfer`
+   * request is in flight so no split-epoch events are emitted under the retiring
+   * epoch. Pass `null` if the transfer failed/was rejected to resume locally.
+   */
+  setBroadcasterTransferTarget(targetClientId: string | null): void {
+    if (this.#destroyed) return;
+    this.#transferTargetClientId = targetClientId;
+    if (targetClientId !== null) {
+      return;
+    }
+    const deferred = this.#deferredTransferProposals;
+    this.#deferredTransferProposals = [];
+    if (this.#host.getBroadcasterClientId() !== this.#host.localClientId) {
+      return;
+    }
+    for (const item of deferred) {
+      this.#enqueueBroadcasterProposal(item.envelope, item.proposerClientId);
+    }
+    if (!this.#reconnecting) {
+      for (const pending of this.#pendingConfirmations.values()) {
+        if (pending.appliedSeq === null) {
+          this.#enqueueBroadcasterProposal(
+            pending.envelope,
+            this.#host.localClientId
+          );
+        }
+      }
+    }
+  }
+
   onBroadcasterChanged(
     newBroadcasterClientId: string | null,
-    options: { resync?: boolean } = {}
+    options: { resync?: boolean; handoffLastSeq?: number } = {}
   ): void {
     if (this.#destroyed) return;
+
+    const currentEpoch = this.#host.getEpoch();
+    this.#highestSeenEpoch = Math.max(this.#highestSeenEpoch, currentEpoch);
+    this.#deferredTransferProposals = [];
+    this.#transferTargetClientId = null;
+    this.#clearHandoffWait();
+
+    if (newBroadcasterClientId === this.#host.localClientId) {
+      this.#awaitingAuthoritativeSnapshot = false;
+      this.#authoritativeSnapshotSourceClientId = null;
+      this.#postSnapshotOrderedEvents = [];
+      this.#futureEpochOrderedEvents = [];
+      if (
+        typeof options.handoffLastSeq === 'number' &&
+        options.handoffLastSeq > this.#lastSeq
+      ) {
+        this.#awaitingHandoffSeq = options.handoffLastSeq;
+        this.#handoffWaitTimerId = this.#host.clock.setTimeout(() => {
+          this.#handoffWaitTimerId = null;
+          this.#completeHandoffCatchup();
+        }, 500);
+      }
+    } else if (
+      newBroadcasterClientId &&
+      this.#futureEpochOrderedEvents.length > 0
+    ) {
+      // Drain any early ordered.events from the newly confirmed broadcaster
+      // that arrived over P2P before the epoch transition notice, and drop
+      // any spoofed/stale entries from non-authoritative senders.
+      const remaining: Array<{
+        event: OrderedEventWire;
+        fromClientId: string;
+      }> = [];
+      const ready: Array<{ event: OrderedEventWire; fromClientId: string }> =
+        [];
+      for (const item of this.#futureEpochOrderedEvents) {
+        if (item.event.epoch < currentEpoch) {
+          continue;
+        }
+        if (item.event.epoch === currentEpoch) {
+          if (item.fromClientId === newBroadcasterClientId) {
+            ready.push(item);
+          }
+          continue;
+        }
+        remaining.push(item);
+      }
+      this.#futureEpochOrderedEvents = remaining;
+      ready.sort((a, b) => a.event.seq - b.event.seq);
+      for (const item of ready) {
+        const task = this.#handleMeshMessage(
+          item.fromClientId,
+          'ordered',
+          item.event
+        ).finally(() => {
+          this.#pendingInbound.delete(task);
+        });
+        this.#pendingInbound.add(task);
+      }
+    }
 
     this.#syncSnapshotTimer();
 
@@ -2728,6 +2907,7 @@ export class SharedState {
 
   destroy(): void {
     if (this.#destroyed) return;
+    this.#clearHandoffWait();
     this.#destroyed = true;
     this.#stopSnapshotTimer();
     for (const unsub of this.#unsubMesh) {
@@ -4461,7 +4641,7 @@ export class SharedState {
           resolve,
           reject,
         });
-        if (this.#reconnecting) {
+        if (this.#reconnecting || this.#transferTargetClientId !== null) {
           return;
         }
         const broadcasterId = this.#host.getBroadcasterClientId();
@@ -4531,6 +4711,16 @@ export class SharedState {
   ): Promise<void> {
     if (this.#destroyed) return;
     if (this.#host.getBroadcasterClientId() !== this.#host.localClientId) {
+      return;
+    }
+    if (
+      this.#transferTargetClientId !== null ||
+      (this.#awaitingHandoffSeq !== null &&
+        this.#lastSeq < this.#awaitingHandoffSeq)
+    ) {
+      if (this.#deferredTransferProposals.length < 256) {
+        this.#deferredTransferProposals.push({ envelope, proposerClientId });
+      }
       return;
     }
 
@@ -4772,6 +4962,20 @@ export class SharedState {
     }
   }
 
+  #recordOrderedSeqHistory(event: OrderedEventWire): void {
+    const opId = event.envelope.payload.opId;
+    this.#recentOrderedSeqHistory.set(event.seq, {
+      epoch: event.epoch,
+      opId,
+    });
+    if (this.#recentOrderedSeqHistory.size > 128) {
+      const oldestSeq = this.#recentOrderedSeqHistory.keys().next().value;
+      if (oldestSeq !== undefined) {
+        this.#recentOrderedSeqHistory.delete(oldestSeq);
+      }
+    }
+  }
+
   #applyOrderedEvent(event: OrderedEventWire, meta: StateChangeMeta): void {
     const op = event.envelope.payload;
     if (this.#appliedOrderedOps.has(op.opId)) {
@@ -4783,6 +4987,7 @@ export class SharedState {
     }
     if (meta.source !== 'replay') {
       this.#recordUnpersistedEvent(event);
+      this.#recordOrderedSeqHistory(event);
     }
     this.#host.hlc.receive(event.hlc);
     const stamp: VersionStamp = { seq: event.seq, hlc: event.hlc };
@@ -4889,9 +5094,12 @@ export class SharedState {
 
   #applySnapshot(
     snapshot: SerializedSharedState,
-    source: 'snapshot' | 'remote'
+    source: 'snapshot' | 'remote',
+    forceReset: boolean = false
   ): void {
-    this.#lastSeq = Math.max(this.#lastSeq, snapshot.lastSeq);
+    this.#lastSeq = forceReset
+      ? snapshot.lastSeq
+      : Math.max(this.#lastSeq, snapshot.lastSeq);
     if (this.#host.persistenceMode === 'persisted') {
       this.#persistedSeq = Math.max(this.#persistedSeq, snapshot.lastSeq);
     }
@@ -5249,10 +5457,38 @@ export class SharedState {
         return;
       }
       case 'ordered.event': {
-        if (this.#host.getBroadcasterClientId() === this.#host.localClientId) {
+        const isLocalBroadcaster =
+          this.#host.getBroadcasterClientId() === this.#host.localClientId;
+        const catchingUpHandoff =
+          isLocalBroadcaster &&
+          this.#awaitingHandoffSeq !== null &&
+          msg.seq <= this.#awaitingHandoffSeq &&
+          msg.epoch < this.#host.getEpoch();
+        if (isLocalBroadcaster && !catchingUpHandoff) {
           // We are the active broadcaster; ignore stale ordered.event packets
           // from a superseded broadcaster epoch.
           return;
+        }
+        const knownEpoch = this.#host.getEpoch();
+        const effectiveEpoch = Math.max(knownEpoch, this.#highestSeenEpoch);
+        if (!catchingUpHandoff && msg.epoch < effectiveEpoch) {
+          return;
+        }
+        if (!catchingUpHandoff && msg.epoch > knownEpoch) {
+          // Buffer future-epoch ordered.events until the server (or retiring
+          // broadcaster) confirms the new broadcaster for `msg.epoch`, so a rogue
+          // peer cannot spoof a high epoch number while legitimate early P2P
+          // events are never dropped.
+          if (this.#futureEpochOrderedEvents.length < 256) {
+            this.#futureEpochOrderedEvents.push({ event: msg, fromClientId });
+          }
+          return;
+        }
+        if (!catchingUpHandoff && msg.epoch === knownEpoch) {
+          const knownBroadcaster = this.#host.getBroadcasterClientId();
+          if (knownBroadcaster && fromClientId !== knownBroadcaster) {
+            return;
+          }
         }
         if (this.#shouldSign('ordered')) {
           const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
@@ -5260,6 +5496,80 @@ export class SharedState {
         } else if (!msg.envelope || typeof msg.envelope.senderId !== 'number') {
           return;
         }
+        // Re-check epoch after async verification in case we moved to a newer epoch.
+        const stillLocalBroadcaster =
+          this.#host.getBroadcasterClientId() === this.#host.localClientId;
+        const stillCatchingUp =
+          stillLocalBroadcaster &&
+          this.#awaitingHandoffSeq !== null &&
+          msg.seq <= this.#awaitingHandoffSeq &&
+          msg.epoch < this.#host.getEpoch();
+        const postVerifyEpoch = Math.max(
+          this.#host.getEpoch(),
+          this.#highestSeenEpoch
+        );
+        if (
+          (stillLocalBroadcaster && !stillCatchingUp) ||
+          (!stillCatchingUp && msg.epoch < postVerifyEpoch)
+        ) {
+          return;
+        }
+
+        const existingSeqEntry =
+          this.#recentOrderedSeqHistory.get(msg.seq) ??
+          (() => {
+            const unpersisted = this.#unpersistedEvents.get(msg.seq);
+            return unpersisted
+              ? {
+                  epoch: unpersisted.epoch,
+                  opId: unpersisted.envelope.payload.opId,
+                }
+              : undefined;
+          })();
+        const hasSplitEpochCollision = Boolean(
+          existingSeqEntry &&
+            existingSeqEntry.epoch < msg.epoch &&
+            existingSeqEntry.opId !== msg.envelope.payload.opId
+        );
+        const hasSeqGap =
+          !stillCatchingUp && this.#isReady && msg.seq > this.#lastSeq + 1;
+
+        if (hasSplitEpochCollision || hasSeqGap) {
+          this.#awaitingAuthoritativeSnapshot = true;
+          this.#authoritativeSnapshotSourceClientId = fromClientId;
+          if (this.#postSnapshotOrderedEvents.length < 256) {
+            this.#postSnapshotOrderedEvents.push({ event: msg, fromClientId });
+          }
+          if (hasSplitEpochCollision) {
+            // Any locally pending ops that were only applied on the orphaned
+            // lower-epoch branch must be re-proposed to the authoritative broadcaster.
+            for (const pending of this.#pendingConfirmations.values()) {
+              if (
+                pending.appliedSeq !== null &&
+                pending.appliedSeq >= msg.seq
+              ) {
+                pending.appliedSeq = null;
+                pending.appliedResult = undefined;
+                const propMsg: OrderedProposeWire = {
+                  kind: 'ordered.propose',
+                  envelope: pending.envelope,
+                };
+                this.#host.mesh.sendTo(fromClientId, 'ordered', propMsg);
+              }
+            }
+          }
+          const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
+          this.#host.mesh.sendTo(fromClientId, 'ordered', req);
+          return;
+        }
+
+        if (this.#awaitingAuthoritativeSnapshot) {
+          if (this.#postSnapshotOrderedEvents.length < 256) {
+            this.#postSnapshotOrderedEvents.push({ event: msg, fromClientId });
+          }
+          return;
+        }
+
         const op = msg.envelope.payload;
         this.#applyOrderedEvent(msg, {
           op: op.op,
@@ -5277,6 +5587,12 @@ export class SharedState {
             ? { value: decodeWireValue(op.value) }
             : {}),
         });
+        if (
+          this.#awaitingHandoffSeq !== null &&
+          this.#lastSeq >= this.#awaitingHandoffSeq
+        ) {
+          this.#completeHandoffCatchup();
+        }
         return;
       }
       case 'ordered.persisted': {
@@ -5365,6 +5681,21 @@ export class SharedState {
         }
         return;
       }
+      case 'sync.handoff_snapshot': {
+        if (msg.snapshot.lastSeq > this.#lastSeq) {
+          this.#mergeSnapshot(msg.snapshot, 'snapshot');
+          if (!this.#isReady) {
+            this.#markReady();
+          }
+        }
+        if (
+          this.#awaitingHandoffSeq !== null &&
+          this.#lastSeq >= this.#awaitingHandoffSeq
+        ) {
+          this.#completeHandoffCatchup();
+        }
+        return;
+      }
       case 'sync.snapshot_request': {
         const resp: SnapshotResponseWire = {
           kind: 'sync.snapshot_response',
@@ -5374,6 +5705,76 @@ export class SharedState {
         return;
       }
       case 'sync.snapshot_response': {
+        if (this.#awaitingAuthoritativeSnapshot) {
+          const expectedSource =
+            this.#authoritativeSnapshotSourceClientId ??
+            this.#host.getBroadcasterClientId();
+          if (expectedSource && fromClientId !== expectedSource) {
+            return;
+          }
+          this.#awaitingAuthoritativeSnapshot = false;
+          this.#authoritativeSnapshotSourceClientId = null;
+          // Discard orphaned lower-epoch unpersisted events and seq history.
+          for (const [seq, ev] of Array.from(this.#unpersistedEvents.entries())) {
+            if (seq > this.#persistedSeq) {
+              this.#appliedOrderedOps.delete(ev.envelope.payload.opId);
+              this.#unpersistedEvents.delete(seq);
+            }
+          }
+          for (const [seq, entry] of Array.from(
+            this.#recentOrderedSeqHistory.entries()
+          )) {
+            if (entry.epoch < this.#highestSeenEpoch) {
+              this.#appliedOrderedOps.delete(entry.opId);
+              this.#recentOrderedSeqHistory.delete(seq);
+            }
+          }
+          this.#applySnapshot(msg.snapshot, 'snapshot', true);
+          if (!this.#isReady) {
+            this.#markReady();
+          }
+          const buffered = this.#postSnapshotOrderedEvents;
+          this.#postSnapshotOrderedEvents = [];
+          buffered.sort((a, b) => a.event.seq - b.event.seq);
+          for (const { event: ev, fromClientId: evFrom } of buffered) {
+            if (ev.epoch < this.#highestSeenEpoch) {
+              continue;
+            }
+            if (ev.seq <= this.#lastSeq) {
+              const pending = this.#pendingConfirmations.get(
+                ev.envelope.payload.opId
+              );
+              if (pending) {
+                pending.appliedSeq = ev.seq;
+                if (this.#host.persistenceMode === 'p2p_only') {
+                  this.#pendingConfirmations.delete(pending.opId);
+                  pending.resolve(pending.appliedResult);
+                } else {
+                  this.#resolvePersistedConfirmations();
+                }
+              }
+              continue;
+            }
+            const op = ev.envelope.payload;
+            this.#applyOrderedEvent(ev, {
+              op: op.op,
+              source:
+                ev.envelope.senderId === this.#host.localUserId
+                  ? 'local'
+                  : 'remote',
+              consistency: 'ordered',
+              seq: ev.seq,
+              fromUserId: ev.envelope.senderId,
+              fromClientId: evFrom,
+              ...(op.item !== undefined ? { item: cloneValue(op.item) } : {}),
+              ...(op.delta !== undefined ? { delta: op.delta } : {}),
+              ...(op.value !== undefined
+                ? { value: decodeWireValue(op.value) }
+                : {}),
+            });
+          }
+          return;
+        }
         if (this.#isReady) {
           this.#mergeSnapshot(msg.snapshot, 'snapshot');
         } else {

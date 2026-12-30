@@ -294,7 +294,7 @@ export class SignalingHandler {
     this.#broadcasterReconnectGraceMs =
       config.broadcasterReconnectGraceMs ?? 20_000;
     this.#appLivenessIdleMs = config.appLivenessIdleMs ?? 0;
-    this.#appLivenessProbeTimeoutMs = config.appLivenessProbeTimeoutMs ?? 5_000;
+    this.#appLivenessProbeTimeoutMs = config.appLivenessProbeTimeoutMs ?? 3_000;
     this.#appLivenessRecentThresholdMs =
       config.appLivenessRecentThresholdMs ?? 5_000;
     this.#emptyP2pRoomCleanupMs = config.emptyP2pRoomCleanupMs ?? 0;
@@ -2945,6 +2945,12 @@ export class SignalingHandler {
        WHERE id = $3;`,
       [roomState.epoch, roomState.broadcasterClientId, roomState.roomId]
     );
+    const handoffLastSeq =
+      typeof payload.lastSeq === 'number' &&
+      Number.isInteger(payload.lastSeq) &&
+      payload.lastSeq >= 0
+        ? payload.lastSeq
+        : undefined;
     if (msg.id) {
       this.#send<BroadcasterAssignedPayload>(client.socket, {
         v: PROTOCOL_VERSION,
@@ -2954,17 +2960,22 @@ export class SignalingHandler {
         payload: {
           broadcasterClientId: roomState.broadcasterClientId,
           epoch: roomState.epoch,
+          ...(handoffLastSeq !== undefined ? { handoffLastSeq } : {}),
         },
       });
     }
-    this.#broadcastBroadcasterAssigned(roomState);
+    this.#broadcastBroadcasterAssigned(roomState, handoffLastSeq);
   }
 
-  #broadcastBroadcasterAssigned(roomState: RoomRuntimeState): void {
+  #broadcastBroadcasterAssigned(
+    roomState: RoomRuntimeState,
+    handoffLastSeq?: number
+  ): void {
     const payload: BroadcasterAssignedPayload = {
       broadcasterClientId: roomState.broadcasterClientId,
       epoch: roomState.epoch,
       roomTime: this.#getRoomPlayTime(roomState),
+      ...(handoffLastSeq !== undefined ? { handoffLastSeq } : {}),
     };
     for (const peer of roomState.peers.values()) {
       this.#send<BroadcasterAssignedPayload>(peer.socket, {

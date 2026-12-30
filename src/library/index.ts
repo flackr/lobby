@@ -1048,6 +1048,35 @@ export class LobbyRoom {
         return;
       }
       if (
+        '__lobbyBroadcaster' in data &&
+        (data as { __lobbyBroadcaster?: string }).__lobbyBroadcaster ===
+          'handoff'
+      ) {
+        const notice = data as {
+          broadcasterClientId?: unknown;
+          epoch?: unknown;
+          handoffLastSeq?: unknown;
+        };
+        if (
+          fromClientId === this.#broadcasterClientId &&
+          typeof notice.broadcasterClientId === 'string' &&
+          notice.broadcasterClientId &&
+          notice.broadcasterClientId !== fromClientId &&
+          typeof notice.epoch === 'number' &&
+          Number.isInteger(notice.epoch) &&
+          notice.epoch > this.#epoch
+        ) {
+          this.#applyBroadcasterAssignment({
+            broadcasterClientId: notice.broadcasterClientId,
+            epoch: notice.epoch,
+            ...(typeof notice.handoffLastSeq === 'number'
+              ? { handoffLastSeq: notice.handoffLastSeq }
+              : {}),
+          });
+        }
+        return;
+      }
+      if (
         '__lobbyStats' in data &&
         (data as { __lobbyStats?: string }).__lobbyStats === 'p2p'
       ) {
@@ -2029,16 +2058,25 @@ export class LobbyRoom {
     if (!targetClientId || targetClientId === this.#clientId) {
       throw new Error('Invalid broadcaster transfer target');
     }
-    await this.#sendWsRequest<BroadcasterTransferPayload>({
-      v: PROTOCOL_VERSION,
-      type: 'broadcaster.transfer',
-      roomId: this.#room.id,
-      payload: {
-        targetClientId,
-        epoch: this.#epoch,
-        reason,
-      },
-    });
+    const lastSeq = this.#state
+      ? await this.#state.prepareBroadcasterTransfer(targetClientId)
+      : undefined;
+    try {
+      await this.#sendWsRequest<BroadcasterTransferPayload>({
+        v: PROTOCOL_VERSION,
+        type: 'broadcaster.transfer',
+        roomId: this.#room.id,
+        payload: {
+          targetClientId,
+          epoch: this.#epoch,
+          reason,
+          ...(lastSeq !== undefined ? { lastSeq } : {}),
+        },
+      });
+    } catch (err) {
+      this.#state?.setBroadcasterTransferTarget(null);
+      throw err;
+    }
   }
 
   #buildConnectivityGraph(): PeerConnectivityGraph {
@@ -4137,63 +4175,113 @@ export class LobbyRoom {
       case 'broadcaster.assigned': {
         const assigned = msg.payload as BroadcasterAssignedPayload;
         this.#logger.info('ws broadcaster.assigned', assigned);
-        const prevBroadcaster = this.#broadcasterClientId;
-        const prevEpoch = this.#epoch;
-        this.#broadcasterClientId = assigned.broadcasterClientId;
-        this.#epoch = assigned.epoch;
-        if (
-          typeof assigned.roomTime === 'number' &&
-          assigned.roomTime > this.now()
-        ) {
-          this.#timeSync.reset();
-          this.#timeSync.seed(assigned.roomTime);
-        }
-        if (
-          prevBroadcaster !== this.#broadcasterClientId ||
-          prevEpoch !== this.#epoch
-        ) {
-          this.#lastBroadcasterChangeAtMs = this.#clock.performance.now();
-          this.#broadcasterCandidateStreak = null;
-        }
-        if (!assigned.broadcasterClientId) {
-          void this.#recoverBroadcasterConnection('broadcaster-changed');
-          return;
-        }
+        this.#applyBroadcasterAssignment(assigned, true);
+        return;
+      }
+    }
+  }
+
+  #applyBroadcasterAssignment(
+    assigned: BroadcasterAssignedPayload,
+    fromServerWs: boolean = false
+  ): void {
+    const prevBroadcaster = this.#broadcasterClientId;
+    const prevEpoch = this.#epoch;
+
+    if (
+      typeof assigned.roomTime === 'number' &&
+      assigned.roomTime > this.now()
+    ) {
+      this.#timeSync.reset();
+      this.#timeSync.seed(assigned.roomTime);
+    }
+
+    // Ignore stale or already-applied assignments (e.g. WS broadcaster.assigned
+    // arriving after the retiring broadcaster's faster P2P handoff notice).
+    if (assigned.broadcasterClientId) {
+      if (assigned.epoch < prevEpoch) {
+        return;
+      }
+      if (
+        assigned.epoch === prevEpoch &&
+        assigned.broadcasterClientId === prevBroadcaster
+      ) {
         if (this.#broadcasterAssignWaiter) {
           const resolveWaiter = this.#broadcasterAssignWaiter;
           this.#broadcasterAssignWaiter = null;
           resolveWaiter(assigned.broadcasterClientId);
-          return;
-        }
-        if (this.#state && !this.#reconnecting) {
-          this.#state.onBroadcasterChanged(this.#broadcasterClientId);
-          this.#onDescriptionBroadcasterSync();
-        }
-        if (
-          prevBroadcaster !== this.#broadcasterClientId ||
-          prevEpoch !== this.#epoch
-        ) {
-          for (const listener of this.#broadcasterListeners) {
-            listener(this.#broadcasterClientId, this.#epoch);
-          }
-        }
-        if (
-          !this.#reconnecting &&
-          this.#connectionStatus !== 'connected' &&
-          (this.isBroadcaster ||
-            this.#mesh.isPeerReady(this.#broadcasterClientId))
-        ) {
-          this.#setConnectionStatus('connected', undefined, 0);
-        }
-        if (this.isBroadcaster) {
-          this.#clearBroadcasterConnectWatchdog();
-          this.#scheduleBackgroundHandoffIfHidden();
-        } else {
-          this.#clearBackgroundHandoffTimer();
-          this.#startBroadcasterConnectWatchdog();
         }
         return;
       }
+    }
+
+    this.#broadcasterClientId = assigned.broadcasterClientId;
+    this.#epoch = assigned.epoch;
+
+    // When the retiring broadcaster receives server confirmation of a handoff,
+    // immediately notify all mesh peers over P2P so detached `broadcasterOnlyWs`
+    // peers (and slow-WS peers) learn the new broadcaster without waiting on WS.
+    if (
+      fromServerWs &&
+      prevBroadcaster === this.#clientId &&
+      assigned.broadcasterClientId &&
+      assigned.broadcasterClientId !== this.#clientId
+    ) {
+      this.#mesh.broadcast('ordered', {
+        __lobbyBroadcaster: 'handoff',
+        broadcasterClientId: assigned.broadcasterClientId,
+        epoch: assigned.epoch,
+        ...(assigned.handoffLastSeq !== undefined
+          ? { handoffLastSeq: assigned.handoffLastSeq }
+          : {}),
+      });
+    }
+
+    if (
+      prevBroadcaster !== this.#broadcasterClientId ||
+      prevEpoch !== this.#epoch
+    ) {
+      this.#lastBroadcasterChangeAtMs = this.#clock.performance.now();
+      this.#broadcasterCandidateStreak = null;
+    }
+    if (!assigned.broadcasterClientId) {
+      void this.#recoverBroadcasterConnection('broadcaster-changed');
+      return;
+    }
+    if (this.#broadcasterAssignWaiter) {
+      const resolveWaiter = this.#broadcasterAssignWaiter;
+      this.#broadcasterAssignWaiter = null;
+      resolveWaiter(assigned.broadcasterClientId);
+      return;
+    }
+    if (this.#state && !this.#reconnecting) {
+      this.#state.onBroadcasterChanged(this.#broadcasterClientId, {
+        handoffLastSeq: assigned.handoffLastSeq,
+      });
+      this.#onDescriptionBroadcasterSync();
+    }
+    if (
+      prevBroadcaster !== this.#broadcasterClientId ||
+      prevEpoch !== this.#epoch
+    ) {
+      for (const listener of this.#broadcasterListeners) {
+        listener(this.#broadcasterClientId, this.#epoch);
+      }
+    }
+    if (
+      !this.#reconnecting &&
+      this.#connectionStatus !== 'connected' &&
+      (this.isBroadcaster ||
+        this.#mesh.isPeerReady(this.#broadcasterClientId))
+    ) {
+      this.#setConnectionStatus('connected', undefined, 0);
+    }
+    if (this.isBroadcaster) {
+      this.#clearBroadcasterConnectWatchdog();
+      this.#scheduleBackgroundHandoffIfHidden();
+    } else {
+      this.#clearBackgroundHandoffTimer();
+      this.#startBroadcasterConnectWatchdog();
     }
   }
 }
@@ -4335,7 +4423,7 @@ export class LobbyClient {
     this.#backgroundHandoffDelayMs =
       config.backgroundHandoffDelayMs ??
       (typeof document !== 'undefined' || config.onVisibilityChange
-        ? 5_000
+        ? 2_000
         : 0);
     this.#isDocumentHidden = config.isDocumentHidden;
     this.#onVisibilityChange = config.onVisibilityChange;

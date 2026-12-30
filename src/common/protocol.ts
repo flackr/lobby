@@ -130,12 +130,16 @@ export interface BroadcasterAssignedPayload {
   epoch: number;
   /** Authoritative room play-time (ms) at assignment time. */
   roomTime?: number;
+  /** Highest ordered sequence number emitted by the retiring broadcaster on voluntary handoff. */
+  handoffLastSeq?: number;
 }
 
 export interface BroadcasterTransferPayload {
   targetClientId: string;
   epoch: number;
   reason?: 'better-connectivity' | 'manual' | 'backgrounded';
+  /** Highest ordered sequence number emitted by the retiring broadcaster before quiescing. */
+  lastSeq?: number;
 }
 
 export interface BroadcasterUnresponsivePayload {

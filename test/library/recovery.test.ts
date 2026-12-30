@@ -2962,4 +2962,564 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
     await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
     await server.close();
   });
+
+  test('voluntary broadcaster handoff with asymmetric WS latency keeps concurrent ordered writes lossless and identical across peers', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://handoff-overlap.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'overlap-alice',
+      'alice',
+      { latency: 10 }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'overlap-bob',
+      'bob',
+      { latency: 10 }
+    );
+    // Give Cathy much higher latency so Bob receives `broadcaster.assigned`
+    // and starts sequencing epoch-2 moves while Cathy still thinks Alice is broadcaster!
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'overlap-cathy',
+      'cathy',
+      { latency: 180 }
+    );
+
+    for (const persistenceMode of ['p2p_only', 'persisted'] as const) {
+      const created = await alice.sdk.createRoom({
+        name: `Overlap Handoff (${persistenceMode})`,
+        visibility: 'public',
+        persistenceMode,
+      });
+
+      const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+      const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+      const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+
+      const defaults = { log: [] as string[] };
+      const aliceState = aliceRoom.defineState(defaults);
+      const bobState = bobRoom.defineState(defaults);
+      const cathyState = cathyRoom.defineState(defaults);
+
+      await Promise.all([aliceState.ready, bobState.ready, cathyState.ready]);
+      await Promise.all([
+        aliceRoom.waitForMesh([
+          aliceRoom.clientId,
+          bobRoom.clientId,
+          cathyRoom.clientId,
+        ]),
+        bobRoom.waitForMesh([
+          aliceRoom.clientId,
+          bobRoom.clientId,
+          cathyRoom.clientId,
+        ]),
+        cathyRoom.waitForMesh([
+          aliceRoom.clientId,
+          bobRoom.clientId,
+          cathyRoom.clientId,
+        ]),
+      ]);
+
+      await aliceState.ordered.log.push('init');
+      await clock.advanceUntilIdle();
+
+      // Start voluntary handoff Alice -> Bob, and IMMEDIATELY hammer ordered writes
+      // from all 3 peers across the exact overlap window before Cathy learns of Bob!
+      const transferPromise = aliceRoom.transferBroadcaster(
+        bobRoom.clientId,
+        'manual'
+      );
+      const opPromises = [
+        aliceState.ordered.log.push('alice-during-handoff-1'),
+        cathyState.ordered.log.push('cathy-to-old-bc-1'),
+        bobState.ordered.log.push('bob-during-handoff-1'),
+        cathyState.ordered.log.push('cathy-to-old-bc-2'),
+        aliceState.ordered.log.push('alice-during-handoff-2'),
+        bobState.ordered.log.push('bob-during-handoff-2'),
+      ];
+
+      await transferPromise;
+      await Promise.all(opPromises);
+      await clock.advanceUntilIdle();
+      await Promise.all([
+        aliceState.flush(),
+        bobState.flush(),
+        cathyState.flush(),
+      ]);
+
+      expect(bobRoom.isBroadcaster).toBe(true);
+      expect(aliceRoom.isBroadcaster).toBe(false);
+      expect(cathyRoom.broadcasterClientId).toBe(bobRoom.clientId);
+
+      const expectedItems = [
+        'init',
+        'alice-during-handoff-1',
+        'alice-during-handoff-2',
+        'bob-during-handoff-1',
+        'bob-during-handoff-2',
+        'cathy-to-old-bc-1',
+        'cathy-to-old-bc-2',
+      ];
+      const aliceLog = aliceState.log.get();
+      const bobLog = bobState.log.get();
+      const cathyLog = cathyState.log.get();
+
+      // Every peer has ALL 7 entries in the exact same strict order (zero divergence, zero loss)!
+      expect(aliceLog).toEqual(bobLog);
+      expect(cathyLog).toEqual(bobLog);
+      expect([...bobLog].sort()).toEqual([...expectedItems].sort());
+
+      await Promise.all([
+        aliceRoom.leave(),
+        bobRoom.leave(),
+        cathyRoom.leave(),
+      ]);
+    }
+
+    await server.close();
+  });
+
+  test('rejected voluntary broadcaster transfer resumes cleanly without losing deferred proposals', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      broadcasterSwitchCooldownMs: 60_000,
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://handoff-reject.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'reject-alice',
+      'alice',
+      { latency: 20 }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'reject-bob',
+      'bob',
+      { latency: 20 }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Rejected Transfer Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const aliceState = aliceRoom.defineState({ log: [] as string[] });
+    const bobState = bobRoom.defineState({ log: [] as string[] });
+    await Promise.all([aliceState.ready, bobState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+      bobRoom.waitForMesh([aliceRoom.clientId, bobRoom.clientId]),
+    ]);
+
+    // Trigger a 'better-connectivity' transfer immediately while the 60s server cooldown
+    // is active -> server rejects with 429! While in flight, both peers queue ordered writes.
+    const rejectedTransfer = aliceRoom.transferBroadcaster(
+      bobRoom.clientId,
+      'better-connectivity'
+    );
+    const pAlice = aliceState.ordered.log.push('alice-while-quiesced');
+    const pBob = bobState.ordered.log.push('bob-while-quiesced');
+
+    await expect(rejectedTransfer).rejects.toThrow(/cooldown/i);
+    await Promise.all([pAlice, pBob]);
+    await clock.advanceUntilIdle();
+
+    // Alice stayed broadcaster and sequenced both deferred writes cleanly!
+    expect(aliceRoom.isBroadcaster).toBe(true);
+    expect(aliceState.log.get()).toEqual(bobState.log.get());
+    expect([...aliceState.log.get()].sort()).toEqual([
+      'alice-while-quiesced',
+      'bob-while-quiesced',
+    ]);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
+    await server.close();
+  });
+
+  test('non-broadcaster drops stale lower-epoch ordered.events and recovers cleanly from split-epoch seq collision', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://split-epoch-collision.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'splitcol-alice',
+      'alice',
+      { latency: 10 }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'splitcol-bob',
+      'bob',
+      { latency: 10 }
+    );
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'splitcol-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Split-Epoch Collision Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+      signingMode: 'none',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+
+    const defaults = { log: [] as string[], score: 0 };
+    const aliceState = aliceRoom.defineState(defaults);
+    const bobState = bobRoom.defineState(defaults);
+    const cathyState = cathyRoom.defineState(defaults);
+
+    await Promise.all([aliceState.ready, bobState.ready, cathyState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+      bobRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+      cathyRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+    ]);
+
+    // 1. All 3 peers apply seq=1 cleanly under epoch=1 (Alice).
+    await aliceState.ordered.log.push('shared-seq-1');
+    await clock.advanceUntilIdle();
+    expect(bobState.log.get()).toEqual(['shared-seq-1']);
+    expect(cathyState.log.get()).toEqual(['shared-seq-1']);
+
+    // 2. Simulate an abrupt crash failover where Alice delivered an orphaned epoch=1, seq=2
+    //    ordered.event ONLY to Cathy (never reaching Bob) right before Alice went away!
+    aliceRoom.mesh.sendTo(cathyRoom.clientId, 'ordered', {
+      kind: 'ordered.event',
+      epoch: 1,
+      seq: 2,
+      hlc: { physical: Math.round(clock.now()) + 1, logical: 0, nodeId: aliceRoom.clientId },
+      envelope: {
+        senderId: aliceRoom.userId,
+        payload: {
+          op: 'push',
+          opId: 'orphaned-epoch1-seq2',
+          path: ['log'],
+          item: 'ORPHANED_EPOCH1_EVENT',
+          baseSeq: 1,
+          hlc: { physical: Math.round(clock.now()), logical: 0, nodeId: aliceRoom.clientId },
+        },
+      },
+    });
+    await clock.advanceUntilIdle();
+    // Cathy temporarily applied the orphaned epoch-1 event at seq=2, while Bob only has seq=1.
+    expect(cathyState.log.get()).toEqual([
+      'shared-seq-1',
+      'ORPHANED_EPOCH1_EVENT',
+    ]);
+    expect(bobState.log.get()).toEqual(['shared-seq-1']);
+
+    // 3. Hand off to Bob (epoch 2). Bob sequences authoritative seq=2 and seq=3.
+    await aliceRoom.transferBroadcaster(bobRoom.clientId, 'manual');
+    await clock.advanceUntilIdle();
+    expect(bobRoom.isBroadcaster).toBe(true);
+    expect(bobRoom.epoch).toBe(2);
+
+    await bobState.ordered.log.push('authoritative-epoch2-seq2');
+    await bobState.ordered.log.push('authoritative-epoch2-seq3');
+    await clock.advanceUntilIdle();
+    await Promise.all([bobState.flush(), cathyState.flush()]);
+
+    // Cathy detected the epoch-1 vs epoch-2 seq=2 collision, pulled Bob's authoritative
+    // snapshot, discarded the orphaned epoch-1 event, and converged 100% with Bob!
+    expect(bobState.log.get()).toEqual([
+      'shared-seq-1',
+      'authoritative-epoch2-seq2',
+      'authoritative-epoch2-seq3',
+    ]);
+    expect(cathyState.log.get()).toEqual(bobState.log.get());
+
+    // 4. Any late/stale epoch-1 ordered.event arriving at Cathy now is strictly dropped!
+    aliceRoom.mesh.sendTo(cathyRoom.clientId, 'ordered', {
+      kind: 'ordered.event',
+      epoch: 1,
+      seq: 4,
+      hlc: { physical: Math.round(clock.now()) + 10, logical: 0, nodeId: aliceRoom.clientId },
+      envelope: {
+        senderId: aliceRoom.userId,
+        payload: {
+          op: 'push',
+          opId: 'stale-late-epoch1-seq4',
+          path: ['log'],
+          item: 'STALE_EPOCH1_SHOULD_BE_DROPPED',
+          baseSeq: 3,
+          hlc: { physical: Math.round(clock.now()) + 9, logical: 0, nodeId: aliceRoom.clientId },
+        },
+      },
+    });
+    await clock.advanceUntilIdle();
+    expect(cathyState.log.get()).toEqual(bobState.log.get());
+
+    await Promise.all([
+      aliceRoom.leave(),
+      bobRoom.leave(),
+      cathyRoom.leave(),
+    ]);
+    await server.close();
+  });
+
+  test('detached broadcasterOnlyWs peer learns of voluntary handoff via P2P notice without double-applying add(1)', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://detached-handoff.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'detho-alice',
+      'alice',
+      { latency: 10 }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'detho-bob',
+      'bob',
+      { latency: 10 }
+    );
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'detho-cathy',
+      'cathy',
+      { latency: 10, broadcasterOnlyWs: true }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Detached Handoff Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+
+    const defaults = { score: 0, log: [] as string[] };
+    const aliceState = aliceRoom.defineState(defaults);
+    const bobState = bobRoom.defineState(defaults);
+    const cathyState = cathyRoom.defineState(defaults);
+
+    await Promise.all([aliceState.ready, bobState.ready, cathyState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+      bobRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+      cathyRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+    ]);
+
+    // Cathy has detached her WebSocket (broadcasterOnlyWs: true).
+    expect(cathyRoom.isServerWsConnected).toBe(false);
+
+    // Start voluntary handoff Alice -> Bob while detached Cathy sends ordered add(1)!
+    const transferPromise = aliceRoom.transferBroadcaster(
+      bobRoom.clientId,
+      'manual'
+    );
+    const cathyAdd = cathyState.ordered.score.add(1);
+    const bobAdd = bobState.ordered.score.add(10);
+
+    await transferPromise;
+    await Promise.all([cathyAdd, bobAdd]);
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceState.flush(),
+      bobState.flush(),
+      cathyState.flush(),
+    ]);
+
+    // Cathy learned of Bob via Alice's P2P handoff notice while remaining detached,
+    // resent her pending add(1) once, and all 3 peers converged to exact score 11!
+    expect(cathyRoom.isServerWsConnected).toBe(false);
+    expect(cathyRoom.broadcasterClientId).toBe(bobRoom.clientId);
+    expect(cathyRoom.epoch).toBe(2);
+    expect(aliceState.score.get()).toBe(11);
+    expect(bobState.score.get()).toBe(11);
+    expect(cathyState.score.get()).toBe(11);
+
+    await Promise.all([
+      aliceRoom.leave(),
+      bobRoom.leave(),
+      cathyRoom.leave(),
+    ]);
+    await server.close();
+  });
+
+  test('ignores spoofed P2P handoff notices and future-epoch ordered.events from non-broadcaster peers', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://spoof-epoch.example';
+
+    const alice = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'spoof-alice',
+      'alice',
+      { latency: 10 }
+    );
+    const bob = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'spoof-bob',
+      'bob',
+      { latency: 10 }
+    );
+    const cathy = await createPlayer(
+      world,
+      address,
+      baseUrl,
+      'spoof-cathy',
+      'cathy',
+      { latency: 10 }
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Spoof Guard Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+      signingMode: 'none',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const cathyRoom = await cathy.sdk.joinRoom({ roomId: created.id });
+
+    const aliceState = aliceRoom.defineState({ log: [] as string[] });
+    const bobState = bobRoom.defineState({ log: [] as string[] });
+    const cathyState = cathyRoom.defineState({ log: [] as string[] });
+    await Promise.all([aliceState.ready, bobState.ready, cathyState.ready]);
+    await Promise.all([
+      aliceRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+      bobRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+      cathyRoom.waitForMesh([
+        aliceRoom.clientId,
+        bobRoom.clientId,
+        cathyRoom.clientId,
+      ]),
+    ]);
+
+    // Rogue non-broadcaster Bob sends both a fake P2P handoff notice and a fake epoch=999 event.
+    bobRoom.mesh.sendTo(cathyRoom.clientId, 'ordered', {
+      __lobbyBroadcaster: 'handoff',
+      broadcasterClientId: bobRoom.clientId,
+      epoch: 999,
+    });
+    bobRoom.mesh.sendTo(cathyRoom.clientId, 'ordered', {
+      kind: 'ordered.event',
+      epoch: 999,
+      seq: 1,
+      hlc: { physical: Math.round(clock.now()) + 1, logical: 0, nodeId: bobRoom.clientId },
+      envelope: {
+        senderId: bobRoom.userId,
+        payload: {
+          op: 'push',
+          opId: 'spoofed-epoch-999',
+          path: ['log'],
+          item: 'SPOOFED_ITEM',
+          baseSeq: 0,
+          hlc: { physical: Math.round(clock.now()), logical: 0, nodeId: bobRoom.clientId },
+        },
+      },
+    });
+    await clock.advanceUntilIdle();
+
+    // Cathy completely ignored Bob's spoofed handoff & epoch-999 event!
+    expect(cathyRoom.broadcasterClientId).toBe(aliceRoom.clientId);
+    expect(cathyRoom.epoch).toBe(1);
+    expect(cathyState.log.get()).toEqual([]);
+
+    // Real epoch-1 ordered events from Alice continue working normally!
+    await aliceState.ordered.log.push('legit-epoch-1');
+    await clock.advanceUntilIdle();
+    expect(cathyState.log.get()).toEqual(['legit-epoch-1']);
+
+    await Promise.all([
+      aliceRoom.leave(),
+      bobRoom.leave(),
+      cathyRoom.leave(),
+    ]);
+    await server.close();
+  });
 });
