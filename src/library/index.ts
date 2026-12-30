@@ -74,13 +74,19 @@ import type {
   AuthScope,
   AuthTokenResponse,
   FriendEntry,
+  KeyAlgorithm,
   PersistenceMode,
   RoomMember,
   RoomSummary,
   RoomVisibility,
+  SigningMode,
   TurnPolicy,
   UserKeyBundle,
   UserPublicKey,
+} from '../common/types.ts';
+import {
+  VALID_KEY_ALGORITHMS,
+  VALID_SIGNING_MODES,
 } from '../common/types.ts';
 import { computePartialMeshNeighbors, PeerMesh } from './mesh.ts';
 import { extractTurnUrls } from './rtc_stats.ts';
@@ -136,6 +142,8 @@ import {
 
 export {
   DEFAULT_ICE_SERVERS,
+  VALID_KEY_ALGORITHMS,
+  VALID_SIGNING_MODES,
   canonicalize,
   generateSigningKeyPair,
   importPublicKey,
@@ -177,10 +185,12 @@ export type {
   SerializedSharedState,
   AuthTokenResponse,
   FriendEntry,
+  KeyAlgorithm,
   LiveStatsSnapshot,
   RoomSummary,
   RoomVisibility,
   PersistenceMode,
+  SigningMode,
   PeerDirectoryEntry,
   VoiceTransmissionMode,
   VadMode,
@@ -397,6 +407,8 @@ export interface LobbyClientConfig {
   sessionStorage?: StorageLike;
   /** Custom async CryptoKey store for non-extractable signing keys (defaults to IndexedDB in browsers). */
   keyStore?: KeyStoreLike;
+  /** Preferred signing key algorithm (`'auto'` uses Ed25519 when supported and falls back to ECDSA-P256). */
+  keyAlgorithm?: KeyAlgorithm | 'auto';
   getUserMedia?: (constraints: {
     audio?: boolean | MediaTrackConstraints;
     video?: boolean | MediaTrackConstraints;
@@ -425,6 +437,8 @@ export interface CreateRoomOptions {
   description?: string;
   visibility?: RoomVisibility;
   persistenceMode?: PersistenceMode;
+  /** Per-message signing mode for this room (`'all' | 'ordered' | 'none'`, default `'all'`). */
+  signingMode?: SigningMode;
   url?: string;
   code?: string;
 }
@@ -1198,6 +1212,7 @@ export class LobbyRoom {
       {
         roomId: this.#room.id,
         persistenceMode: this.#room.persistence_mode,
+        signingMode: this.#room.signing_mode ?? 'all',
         localClientId: this.#clientId,
         localUserId: this.#userId,
         localKid: this.#kid,
@@ -1620,6 +1635,10 @@ export class LobbyRoom {
 
   get room(): RoomSummary {
     return this.#room;
+  }
+
+  get signingMode(): SigningMode {
+    return this.#room.signing_mode ?? 'all';
   }
 
   get clientId(): string {
@@ -4253,6 +4272,7 @@ export class LobbyClient {
   #persistSession: boolean;
   #sessionStorage?: StorageLike;
   #keyStore?: KeyStoreLike;
+  #keyAlgorithm: KeyAlgorithm | 'auto';
   #fallbackKeyStore: KeyStoreLike | null = null;
   #getUserMedia?: (constraints: {
     audio?: boolean | MediaTrackConstraints;
@@ -4355,6 +4375,7 @@ export class LobbyClient {
     this.#persistSession = config.persistSession ?? false;
     this.#sessionStorage = config.sessionStorage;
     this.#keyStore = config.keyStore;
+    this.#keyAlgorithm = config.keyAlgorithm ?? 'auto';
     this.#getUserMedia = config.getUserMedia;
     this.#getDisplayMedia = config.getDisplayMedia;
     this.#createAudioContext = config.createAudioContext;
@@ -4691,7 +4712,9 @@ export class LobbyClient {
       throw new Error('LobbyClient is not authenticated');
     }
     const previousKid = this.#session.key?.kid ?? null;
-    const keyPair = await generateSigningKeyPair(this.#crypto.subtle);
+    const keyPair = await generateSigningKeyPair(this.#crypto.subtle, {
+      algorithm: this.#keyAlgorithm,
+    });
     const response = await this.#fetch(`${this.#serverUrl}/api/keys/register`, {
       method: 'POST',
       headers: {
@@ -4886,7 +4909,9 @@ export class LobbyClient {
     codeVerifier?: string;
     keyStore?: KeyStoreLike;
   }): Promise<AuthTokenResponse> {
-    const keyPair = await generateSigningKeyPair(this.#crypto.subtle);
+    const keyPair = await generateSigningKeyPair(this.#crypto.subtle, {
+      algorithm: this.#keyAlgorithm,
+    });
     const response = await this.#fetch(`${this.#serverUrl}/api/auth/token`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -5012,6 +5037,7 @@ export class LobbyClient {
         description: options.description,
         visibility: options.visibility,
         persistence_mode: options.persistenceMode,
+        ...(options.signingMode ? { signing_mode: options.signingMode } : {}),
         url: options.url,
         code: options.code,
       }),

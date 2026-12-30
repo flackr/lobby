@@ -374,6 +374,19 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 14,
+    description:
+      'Add signing_mode column on rooms for configurable per-message signing (all, ordered, none)',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `CREATE TYPE SIGNING_MODE AS ENUM('all', 'ordered', 'none');`
+      );
+      await client.query(
+        `ALTER TABLE rooms ADD COLUMN signing_mode SIGNING_MODE NOT NULL DEFAULT 'all';`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {
@@ -398,6 +411,7 @@ export async function cleanupDatabase(client: PGInterface) {
     'APPROVAL_LEVEL',
     'PERSISTENCE_MODE',
     'USER_ACCESS_LEVEL',
+    'SIGNING_MODE',
   ];
   const sqlCommands = [
     ...sqlTables.map(

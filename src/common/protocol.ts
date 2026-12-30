@@ -154,10 +154,10 @@ export interface HealthPongPayload {
 export interface CommittedEventItem {
   seq: number;
   senderId: number;
-  kid: string;
+  kid?: string | null;
   eventType?: RoomEventType;
   payload: unknown;
-  signature: string;
+  signature?: string | null;
   eventTimestamp?: number;
 }
 

@@ -203,7 +203,7 @@
     const jsonStr = JSON.stringify(payload);
     const rows = [];
     let step = 0;
-    const totalSteps = 6;
+    const totalSteps = 7;
     const advance = async (msg) => {
       step += 1;
       setProgress(progressBase + (step / totalSteps) * progressSpan, `${label}: ${msg}`);
@@ -212,10 +212,13 @@
 
     // 1. Lobby production ECDSA P-256 envelope (canonicalize + signEnvelope / verifyEnvelope)
     await advance('ECDSA P-256 (Lobby envelope)...');
-    const lobbyKeyPair = await lobby.generateSigningKeyPair(subtle);
+    const lobbyKeyPair = await lobby.generateSigningKeyPair(subtle, {
+      algorithm: 'ECDSA-P256',
+    });
     const lobbyPub = await lobby.importPublicKey(
       lobbyKeyPair.publicKeyJwk,
-      subtle
+      subtle,
+      'ECDSA-P256'
     );
     const sampleEnvelope = await lobby.signEnvelope(
       42,
@@ -302,10 +305,67 @@
       batchVerify9: ecdsaRawBatchVerify,
     });
 
-    // 3. Ed25519 (Web Crypto, if supported)
-    await advance('Ed25519 (Web Crypto)...');
+    // 3. Ed25519 (Lobby envelope + raw Web Crypto, if supported)
+    await advance('Ed25519 (Lobby envelope)...');
     const edKeyPair = await detectEd25519(subtle);
     if (edKeyPair) {
+      const lobbyEdPair = await lobby.generateSigningKeyPair(subtle, {
+        algorithm: 'Ed25519',
+      });
+      const lobbyEdPub = await lobby.importPublicKey(
+        lobbyEdPair.publicKeyJwk,
+        subtle,
+        'Ed25519'
+      );
+      const sampleEdEnvelope = await lobby.signEnvelope(
+        42,
+        'bench-ed-kid-1',
+        payload,
+        lobbyEdPair.privateKey,
+        subtle
+      );
+      if (
+        !(await lobby.verifyEnvelope(sampleEdEnvelope, lobbyEdPub, 42, subtle))
+      ) {
+        throw new Error('Lobby Ed25519 envelope self-check failed');
+      }
+      const edEnvSign = await measureAsync(
+        () =>
+          lobby.signEnvelope(
+            42,
+            'bench-ed-kid-1',
+            payload,
+            lobbyEdPair.privateKey,
+            subtle
+          ),
+        preset.warmup,
+        preset.iterations
+      );
+      const edEnvVerify = await measureAsync(
+        () => lobby.verifyEnvelope(sampleEdEnvelope, lobbyEdPub, 42, subtle),
+        preset.warmup,
+        preset.iterations
+      );
+      const edEnvBatchVerify = await measureAsync(
+        () =>
+          Promise.all(
+            Array.from({ length: BATCH_VERIFY_SIZE }, () =>
+              lobby.verifyEnvelope(sampleEdEnvelope, lobbyEdPub, 42, subtle)
+            )
+          ),
+        Math.max(10, Math.floor(preset.warmup / 3)),
+        preset.batchIterations
+      );
+      rows.push({
+        id: 'ed25519-lobby',
+        name: 'Ed25519 (Lobby envelope)',
+        supported: true,
+        sign: edEnvSign,
+        verify: edEnvVerify,
+        batchVerify9: edEnvBatchVerify,
+      });
+
+      await advance('Ed25519 (raw Web Crypto)...');
       const edSig = await subtle.sign(
         { name: 'Ed25519' },
         edKeyPair.privateKey,
@@ -344,16 +404,22 @@
       );
       rows.push({
         id: 'ed25519',
-        name: 'Ed25519 (Web Crypto)',
+        name: 'Ed25519 (raw Web Crypto)',
         supported: true,
         sign: edSign,
         verify: edVerify,
         batchVerify9: edBatchVerify,
       });
     } else {
+      await advance('Ed25519 (not supported)...');
+      rows.push({
+        id: 'ed25519-lobby',
+        name: 'Ed25519 (Lobby envelope)',
+        supported: false,
+      });
       rows.push({
         id: 'ed25519',
-        name: 'Ed25519 (Web Crypto)',
+        name: 'Ed25519 (raw Web Crypto)',
         supported: false,
       });
     }

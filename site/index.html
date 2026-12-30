@@ -417,9 +417,10 @@ state.transient.cursors.at(room.clientId).set({ x, y }); <span class="cmt">// un
           <div class="card">
             <h3>Zero Server Private-Key Custody</h3>
             <p>
-              Clients generate non-extractable ECDSA P-256 keys in IndexedDB per
-              session and per game <code>base_url</code>. Lobby never receives
-              or stores user private keys, isolating every game origin.
+              Clients generate non-extractable Ed25519 (or ECDSA P-256 fallback)
+              keys in IndexedDB per session and per game <code>base_url</code>.
+              Lobby never receives or stores user private keys, isolating every
+              game origin.
             </p>
           </div>
           <div class="card">
@@ -498,6 +499,20 @@ state.transient.cursors.at(room.clientId).set({ x, y }); <span class="cmt">// un
               href="https://github.com/flackr/lobby/blob/main/docs/SERVER_SETUP.md"
             >
               Read Setup Guide &rarr;
+            </a>
+          </div>
+          <div class="card">
+            <h3>Crypto &amp; 60 Hz Benchmarks</h3>
+            <p>
+              Measured ECDSA P-256, Ed25519, HMAC-SHA256, and unsigned JSON
+              overhead across Quest 3, Pixel 9, and desktop, plus guidance on
+              choosing <code>signingMode</code>.
+            </p>
+            <a
+              class="card-link"
+              href="https://github.com/flackr/lobby/blob/main/docs/BENCHMARKS.md"
+            >
+              View Benchmarks &rarr;
             </a>
           </div>
         </div>

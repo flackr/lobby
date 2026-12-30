@@ -1,4 +1,17 @@
-export type KeyAlgorithm = 'ECDSA-P256';
+export type KeyAlgorithm = 'ECDSA-P256' | 'Ed25519';
+
+export const VALID_KEY_ALGORITHMS: readonly KeyAlgorithm[] = [
+  'ECDSA-P256',
+  'Ed25519',
+];
+
+export type SigningMode = 'all' | 'ordered' | 'none';
+
+export const VALID_SIGNING_MODES: readonly SigningMode[] = [
+  'all',
+  'ordered',
+  'none',
+];
 
 export type AuthScope =
   | 'profile'
@@ -122,9 +135,9 @@ export interface AuthTokenResponse {
 
 export interface SignedEnvelope<T = unknown> {
   senderId: number;
-  kid: string;
+  kid?: string;
   payload: T;
-  signature: string;
+  signature?: string;
 }
 
 export interface FriendEntry {
@@ -144,6 +157,7 @@ export interface RoomSummary {
   description: string | null;
   visibility: RoomVisibility;
   persistence_mode: PersistenceMode;
+  signing_mode?: SigningMode;
   broadcaster_epoch: number;
   play_time_ms?: number;
   stored_events?: number;

@@ -9,6 +9,7 @@ import type {
   RoomSummary,
   RoomVisibility,
   Session,
+  SigningMode,
   TurnPolicy,
 } from '../common/types.ts';
 import {
@@ -16,6 +17,7 @@ import {
   VALID_APPROVAL_LEVELS,
   VALID_PERSISTENCE_MODES,
   VALID_ROOM_VISIBILITIES,
+  VALID_SIGNING_MODES,
 } from '../common/types.ts';
 import {
   recordDeletedRoomStatistics,
@@ -36,6 +38,7 @@ export interface CreateRoomInput {
   description?: string | null;
   visibility?: RoomVisibility;
   persistenceMode?: PersistenceMode;
+  signingMode?: SigningMode;
   url?: string | null;
   baseUrl?: string | null;
   code?: string | null;
@@ -438,6 +441,14 @@ export class RoomsHandler {
       };
     }
 
+    const signingMode: SigningMode = input.signingMode || 'all';
+    if (!VALID_SIGNING_MODES.includes(signingMode)) {
+      return {
+        resultCode: 400,
+        message: 'Invalid signing mode',
+      };
+    }
+
     // Resolve and validate base_url scope.
     let baseUrl: string | null = null;
     if (session.url) {
@@ -516,10 +527,10 @@ export class RoomsHandler {
       }
       try {
         const insertResult = await this.#config.db.query<RoomSummary>(
-          `INSERT INTO rooms (code, creator_user_id, url, base_url, name, description, visibility, persistence_mode)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          `INSERT INTO rooms (code, creator_user_id, url, base_url, name, description, visibility, persistence_mode, signing_mode)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
            RETURNING id, code, creator_user_id, url, base_url, name, description,
-                     visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
+                     visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
           [
             code,
             session.user_id,
@@ -529,6 +540,7 @@ export class RoomsHandler {
             input.description ?? null,
             visibility,
             persistenceMode,
+            signingMode,
           ]
         );
         room = normalizeRoomRow(insertResult.rows[0]);
@@ -570,7 +582,7 @@ export class RoomsHandler {
   async listRooms(session: Session): Promise<RoomSummary[]> {
     const result = await this.#config.db.query<RoomSummary>(
       `SELECT r.id, r.code, r.creator_user_id, r.url, r.base_url, r.name,
-              r.description, r.visibility, r.persistence_mode,
+              r.description, r.visibility, r.persistence_mode, r.signing_mode,
               r.broadcaster_epoch, r.play_time_ms, r.created_at, r.updated_at, r.closed_at
        FROM rooms r
        WHERE ($2::text IS NULL OR r.base_url = $2)
@@ -611,7 +623,7 @@ export class RoomsHandler {
     if (target.roomId !== undefined && Number.isInteger(target.roomId)) {
       const res = await this.#config.db.query<RoomSummary>(
         `SELECT id, code, creator_user_id, url, base_url, name, description,
-                visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
+                visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
          FROM rooms
          WHERE id = $1;`,
         [target.roomId]
@@ -621,7 +633,7 @@ export class RoomsHandler {
       if (session.url) {
         const res = await this.#config.db.query<RoomSummary>(
           `SELECT id, code, creator_user_id, url, base_url, name, description,
-                  visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
+                  visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
            FROM rooms
            WHERE base_url = $1 AND UPPER(code) = $2;`,
           [session.url, suppliedCode]
@@ -630,7 +642,7 @@ export class RoomsHandler {
       } else {
         const res = await this.#config.db.query<RoomSummary>(
           `SELECT id, code, creator_user_id, url, base_url, name, description,
-                  visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
+                  visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
            FROM rooms
            WHERE UPPER(code) = $1
            ORDER BY updated_at DESC
@@ -819,7 +831,7 @@ export class RoomsHandler {
   ): Promise<RoomActionResult<RoomSummary>> {
     const roomRes = await this.#config.db.query<RoomSummary>(
       `SELECT id, code, creator_user_id, url, base_url, name, description,
-              visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
+              visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
        FROM rooms
        WHERE id = $1;`,
       [roomId]
@@ -869,7 +881,7 @@ export class RoomsHandler {
        SET name = $1, description = $2, visibility = $3, updated_at = now()
        WHERE id = $4
        RETURNING id, code, creator_user_id, url, base_url, name, description,
-                 visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
+                 visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
       [nextName, nextDescription, nextVisibility, roomId]
     );
 
@@ -886,7 +898,7 @@ export class RoomsHandler {
   ): Promise<RoomActionResult<RoomSummary>> {
     const roomRes = await this.#config.db.query<RoomSummary>(
       `SELECT id, code, creator_user_id, url, base_url, name, description,
-              visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
+              visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at
        FROM rooms
        WHERE id = $1;`,
       [roomId]
@@ -910,7 +922,7 @@ export class RoomsHandler {
        SET closed_at = COALESCE(closed_at, now()), updated_at = now()
        WHERE id = $1
        RETURNING id, code, creator_user_id, url, base_url, name, description,
-                 visibility, persistence_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
+                 visibility, persistence_mode, signing_mode, broadcaster_epoch, play_time_ms, created_at, updated_at, closed_at;`,
       [roomId]
     );
     await this.#config.db.query(

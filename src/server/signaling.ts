@@ -49,10 +49,12 @@ import {
 } from '../common/protocol.ts';
 import type {
   AdminOnlineRoomEntry,
+  KeyAlgorithm,
   PersistenceMode,
   RoomEventType,
   RoomSummary,
   Session,
+  SigningMode,
   UserPublicKey,
 } from '../common/types.ts';
 import { importPublicKey, verifyEnvelope } from '../common/crypto.ts';
@@ -169,6 +171,7 @@ interface RoomRuntimeState {
   roomId: number;
   baseUrl: string;
   persistenceMode: PersistenceMode;
+  signingMode: SigningMode;
   persistenceAllowed: boolean;
   relayAllowed: boolean;
   peers: Map<string, ConnectedClient>;
@@ -2467,6 +2470,7 @@ export class SignalingHandler {
         roomId: room.id,
         baseUrl: room.base_url || '(direct)',
         persistenceMode: room.persistence_mode,
+        signingMode: room.signing_mode ?? 'all',
         persistenceAllowed,
         relayAllowed,
         peers: new Map(),
@@ -2990,9 +2994,10 @@ export class SignalingHandler {
     const keyRes =
       scopedBaseUrl !== null
         ? await this.#config.db.query<{
+            algorithm: KeyAlgorithm;
             public_key_jwk: JsonWebKey;
           }>(
-            `SELECT public_key_jwk
+            `SELECT algorithm, public_key_jwk
              FROM user_keys
              WHERE kid = $1
                AND user_id = $2
@@ -3002,9 +3007,10 @@ export class SignalingHandler {
             [item.kid, item.senderId, scopedBaseUrl]
           )
         : await this.#config.db.query<{
+            algorithm: KeyAlgorithm;
             public_key_jwk: JsonWebKey;
           }>(
-            `SELECT public_key_jwk
+            `SELECT algorithm, public_key_jwk
              FROM user_keys
              WHERE kid = $1
                AND user_id = $2
@@ -3019,7 +3025,8 @@ export class SignalingHandler {
     try {
       const publicKey = await importPublicKey(
         keyRes.rows[0].public_key_jwk,
-        this.#config.crypto.subtle
+        this.#config.crypto.subtle,
+        keyRes.rows[0].algorithm
       );
       return await verifyEnvelope(
         {
@@ -3118,19 +3125,33 @@ export class SignalingHandler {
         );
         return;
       }
-      const validSig = await this.#verifyEventOriginator(
-        item,
-        roomState.baseUrl
-      );
-      if (!validSig) {
-        this.#sendError(
-          client.socket,
-          403,
-          `Invalid or revoked signature for event seq ${item.seq}`,
-          msg.id,
-          msg.roomId
+      const hasSignature = Boolean(item.kid || item.signature);
+      if (roomState.signingMode === 'none' && !hasSignature) {
+        if (!Number.isInteger(item.senderId)) {
+          this.#sendError(
+            client.socket,
+            400,
+            `Invalid senderId for event seq ${item.seq}`,
+            msg.id,
+            msg.roomId
+          );
+          return;
+        }
+      } else {
+        const validSig = await this.#verifyEventOriginator(
+          item,
+          roomState.baseUrl
         );
-        return;
+        if (!validSig) {
+          this.#sendError(
+            client.socket,
+            403,
+            `Invalid or revoked signature for event seq ${item.seq}`,
+            msg.id,
+            msg.roomId
+          );
+          return;
+        }
       }
       expectedSeq++;
     }
@@ -3154,13 +3175,17 @@ export class SignalingHandler {
     let addedBytes = 0;
     for (const item of payload.events) {
       const eventType: RoomEventType = item.eventType || 'action';
-      const eventData = {
+      const eventData: Record<string, unknown> = {
         seq: item.seq,
         epoch: payload.epoch,
-        kid: item.kid,
         payload: item.payload,
-        signature: item.signature,
       };
+      if (item.kid) {
+        eventData.kid = item.kid;
+      }
+      if (item.signature) {
+        eventData.signature = item.signature;
+      }
       const inserted = await this.#config.db.query<{
         id: string | number;
         bytes: string | number;
@@ -3172,7 +3197,7 @@ export class SignalingHandler {
           roomState.roomId,
           item.senderId,
           eventType,
-          item.kid,
+          item.kid ?? null,
           JSON.stringify(eventData),
         ]
       );

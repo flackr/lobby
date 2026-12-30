@@ -17,6 +17,7 @@ import type {
   PersistenceMode,
   RoomEventRecord,
   SignedEnvelope,
+  SigningMode,
   UserPublicKey,
 } from '../common/types.ts';
 import type { MeshChannelName, PeerMesh } from './mesh.ts';
@@ -273,6 +274,8 @@ interface PendingOrderedConfirmation {
 export interface SharedStateHost {
   roomId: number;
   persistenceMode: PersistenceMode;
+  /** Per-message signing policy enforced for this room (`'all' | 'ordered' | 'none'`, default `'all'`). */
+  signingMode?: SigningMode;
   localClientId: string;
   localUserId: number;
   localKid: string;
@@ -1566,13 +1569,20 @@ export class SharedState {
 
     const sendTask = this.#outboundQueue.then(async () => {
       if (this.#destroyed) return;
-      const envelope = await signEnvelope(
-        this.#host.localUserId,
-        this.#host.localKid,
-        stateOp,
-        this.#host.localPrivateKey,
-        this.#host.crypto.subtle
-      );
+      const envelope: SignedEnvelope<StateOpPayload> = this.#shouldSign(
+        'eventual'
+      )
+        ? await signEnvelope(
+            this.#host.localUserId,
+            this.#host.localKid,
+            stateOp,
+            this.#host.localPrivateKey,
+            this.#host.crypto.subtle
+          )
+        : {
+            senderId: this.#host.localUserId,
+            payload: stateOp,
+          };
       if (this.#destroyed) return;
       const wire: EventualOpWire = { kind: 'eventual.op', envelope };
       if (this.#reconnecting) {
@@ -4407,6 +4417,17 @@ export class SharedState {
 
   // --- Ordered Submission & Broadcaster Flow ---
 
+  #signingMode(): SigningMode {
+    return this.#host.signingMode ?? 'all';
+  }
+
+  #shouldSign(consistency: 'ordered' | 'eventual'): boolean {
+    const mode = this.#signingMode();
+    if (mode === 'none') return false;
+    if (mode === 'ordered') return consistency === 'ordered';
+    return true;
+  }
+
   #submitOrderedOp(op: StateOpPayload): Promise<unknown> {
     return new Promise<unknown>((resolve, reject) => {
       const sendTask = this.#outboundQueue.then(async () => {
@@ -4414,13 +4435,20 @@ export class SharedState {
           reject(new Error('SharedState destroyed'));
           return;
         }
-        const envelope = await signEnvelope(
-          this.#host.localUserId,
-          this.#host.localKid,
-          op,
-          this.#host.localPrivateKey,
-          this.#host.crypto.subtle
-        );
+        const envelope: SignedEnvelope<StateOpPayload> = this.#shouldSign(
+          'ordered'
+        )
+          ? await signEnvelope(
+              this.#host.localUserId,
+              this.#host.localKid,
+              op,
+              this.#host.localPrivateKey,
+              this.#host.crypto.subtle
+            )
+          : {
+              senderId: this.#host.localUserId,
+              payload: op,
+            };
         if (this.#destroyed) {
           reject(new Error('SharedState destroyed'));
           return;
@@ -4506,9 +4534,22 @@ export class SharedState {
       return;
     }
 
-    const valid = await this.#verifyOriginatorEnvelope(envelope);
-    if (!valid || this.#destroyed) {
-      return;
+    if (this.#shouldSign('ordered')) {
+      const valid = await this.#verifyOriginatorEnvelope(envelope);
+      if (!valid || this.#destroyed) {
+        return;
+      }
+    } else {
+      if (!envelope || typeof envelope.senderId !== 'number') {
+        return;
+      }
+      const expectedUserId =
+        proposerClientId === this.#host.localClientId
+          ? this.#host.localUserId
+          : this.#host.mesh.getPeerEntry(proposerClientId)?.userId;
+      if (expectedUserId === undefined || envelope.senderId !== expectedUserId) {
+        return;
+      }
     }
 
     if (this.#appliedOrderedOps.has(envelope.payload.opId)) {
@@ -4645,10 +4686,10 @@ export class SharedState {
           batch.push({
             seq: ev.seq,
             senderId: ev.envelope.senderId,
-            kid: ev.envelope.kid,
+            ...(ev.envelope.kid ? { kid: ev.envelope.kid } : {}),
             eventType: 'action',
             payload: ev.envelope.payload,
-            signature: ev.envelope.signature,
+            ...(ev.envelope.signature ? { signature: ev.envelope.signature } : {}),
           });
         }
       }
@@ -4807,20 +4848,14 @@ export class SharedState {
         payload?: StateOpPayload;
         signature?: string;
       } | null;
-      if (
-        !data ||
-        !data.payload ||
-        typeof data.seq !== 'number' ||
-        !data.kid ||
-        !data.signature
-      ) {
+      if (!data || !data.payload || typeof data.seq !== 'number') {
         continue;
       }
       const envelope: SignedEnvelope<StateOpPayload> = {
         senderId: ev.user_id,
-        kid: data.kid,
+        ...(data.kid ? { kid: data.kid } : {}),
         payload: data.payload,
-        signature: data.signature,
+        ...(data.signature ? { signature: data.signature } : {}),
       };
       this.#applyOrderedEvent(
         {
@@ -5219,8 +5254,12 @@ export class SharedState {
           // from a superseded broadcaster epoch.
           return;
         }
-        const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
-        if (!valid || this.#destroyed) return;
+        if (this.#shouldSign('ordered')) {
+          const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
+          if (!valid || this.#destroyed) return;
+        } else if (!msg.envelope || typeof msg.envelope.senderId !== 'number') {
+          return;
+        }
         const op = msg.envelope.payload;
         this.#applyOrderedEvent(msg, {
           op: op.op,
@@ -5256,8 +5295,18 @@ export class SharedState {
         return;
       }
       case 'eventual.op': {
-        const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
-        if (!valid || this.#destroyed) return;
+        if (this.#shouldSign('eventual')) {
+          const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
+          if (!valid || this.#destroyed) return;
+        } else {
+          if (!msg.envelope || typeof msg.envelope.senderId !== 'number') {
+            return;
+          }
+          const senderPeer = this.#host.mesh.getPeerEntry(fromClientId);
+          if (!senderPeer || senderPeer.userId !== msg.envelope.senderId) {
+            return;
+          }
+        }
         const op = msg.envelope.payload;
         const meta: StateChangeMeta = {
           op: op.op,
@@ -5390,7 +5439,8 @@ export class SharedState {
       }
       publicKey = await importPublicKey(
         keyRecord.public_key_jwk,
-        this.#host.crypto.subtle
+        this.#host.crypto.subtle,
+        keyRecord.algorithm
       );
       this.#publicKeyCache.set(cacheKey, publicKey);
     }

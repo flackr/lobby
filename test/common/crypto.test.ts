@@ -94,19 +94,32 @@ describe('web crypto identity helpers', () => {
     expect(await validateKeyPairMatch(pairA.publicKeyJwk, null)).toBe(false);
   });
 
-  test('Generates non-extractable signing key pairs and validates public JWKs', async () => {
+  test('Generates non-extractable signing key pairs (Ed25519 default with ECDSA-P256 fallback) and validates public JWKs', async () => {
     const signingPair = await generateSigningKeyPair();
+    expect(signingPair.algorithm).toBe('Ed25519');
     expect(signingPair.privateKey.extractable).toBe(false);
     expect(signingPair.publicKey.extractable).toBe(true);
     expect(signingPair.publicKeyJwk.d).toBeUndefined();
-    expect(await validatePublicKeyJwk(signingPair.publicKeyJwk)).toBe(true);
+    expect(signingPair.publicKeyJwk.kty).toBe('OKP');
+    expect(signingPair.publicKeyJwk.crv).toBe('Ed25519');
+    expect(
+      await validatePublicKeyJwk(signingPair.publicKeyJwk, undefined, 'Ed25519')
+    ).toBe(true);
+    // Algorithm/JWK mismatch is rejected.
+    expect(
+      await validatePublicKeyJwk(
+        signingPair.publicKeyJwk,
+        undefined,
+        'ECDSA-P256'
+      )
+    ).toBe(false);
 
     // Private key cannot be exported.
     await expect(
       globalThis.crypto.subtle.exportKey('jwk', signingPair.privateKey)
     ).rejects.toThrow();
 
-    // Can sign and verify envelopes using the non-extractable private key.
+    // Can sign and verify envelopes using the non-extractable Ed25519 private key.
     const pub = await importPublicKey(signingPair.publicKeyJwk);
     const envelope = await signEnvelope(
       7,
@@ -116,6 +129,34 @@ describe('web crypto identity helpers', () => {
     );
     expect(await verifyEnvelope(envelope, pub, 7)).toBe(true);
 
+    // Explicit ECDSA-P256 generation works and validates cleanly.
+    const ecdsaPair = await generateSigningKeyPair(globalThis.crypto.subtle, {
+      algorithm: 'ECDSA-P256',
+    });
+    expect(ecdsaPair.algorithm).toBe('ECDSA-P256');
+    expect(ecdsaPair.privateKey.extractable).toBe(false);
+    expect(
+      await validatePublicKeyJwk(ecdsaPair.publicKeyJwk, undefined, 'ECDSA-P256')
+    ).toBe(true);
+    expect(
+      await validatePublicKeyJwk(ecdsaPair.publicKeyJwk, undefined, 'Ed25519')
+    ).toBe(false);
+
+    // When Ed25519 is unavailable on the runtime, 'auto' falls back cleanly to ECDSA-P256.
+    const ecdsaOnlySubtle = {
+      generateKey: (alg: AlgorithmIdentifier, extractable: boolean, usages: readonly KeyUsage[]) => {
+        const name = typeof alg === 'string' ? alg : alg.name;
+        if (name === 'Ed25519') {
+          return Promise.reject(new DOMException('Ed25519 unsupported', 'NotSupportedError'));
+        }
+        return globalThis.crypto.subtle.generateKey(alg, extractable, usages);
+      },
+      exportKey: globalThis.crypto.subtle.exportKey.bind(globalThis.crypto.subtle),
+    } as unknown as SubtleCrypto;
+    const fallbackPair = await generateSigningKeyPair(ecdsaOnlySubtle);
+    expect(fallbackPair.algorithm).toBe('ECDSA-P256');
+    expect(fallbackPair.privateKey.extractable).toBe(false);
+
     // validatePublicKeyJwk rejects private material `d`, bad curves, and malformed values.
     const exportablePair = await generateUserKeyPair();
     expect(await validatePublicKeyJwk(exportablePair.privateKeyJwk)).toBe(
@@ -123,7 +164,7 @@ describe('web crypto identity helpers', () => {
     );
     expect(
       await validatePublicKeyJwk({
-        ...signingPair.publicKeyJwk,
+        ...ecdsaPair.publicKeyJwk,
         crv: 'P-384',
       })
     ).toBe(false);

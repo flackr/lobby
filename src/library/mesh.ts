@@ -1690,7 +1690,8 @@ export class PeerMesh {
       try {
         const publicKey = await importPublicKey(
           matchingKey.public_key_jwk,
-          this.#config.crypto.subtle
+          this.#config.crypto.subtle,
+          matchingKey.algorithm
         );
         const valid = await verifyEnvelope(
           env,

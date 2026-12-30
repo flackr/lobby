@@ -88,10 +88,13 @@ async function setupPlayer(
   baseUrl: string,
   username: string,
   alias: string,
-  options: { latency?: number; scope?: string } = {}
+  options: { latency?: number; scope?: string; ip?: string } = {}
 ) {
-  const uiClient = world.createClient();
-  const gameClient = world.createClient({ latency: options.latency ?? 0 });
+  const uiClient = world.createClient({ ip: options.ip });
+  const gameClient = world.createClient({
+    latency: options.latency ?? 0,
+    ip: options.ip,
+  });
   const formData = new FormData();
   formData.set('username', username);
   formData.set('password', 'supersecret');
@@ -1279,6 +1282,159 @@ describe('WebSocket signaling, wire protocol & broadcaster coordination', () => 
       (m) => m.type === 'error' && m.id === 'mk-expired-kid1'
     );
     expect(staleKid1Err.payload!.code).toBe(403);
+
+    await server.close();
+  });
+
+  test('Enforces room signing_mode on persisted events.commit (allows unsigned only when signing_mode=none)', async () => {
+    await lobbyDb.initialized;
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+    });
+    const address = await server.listen();
+    const wsBase = address.replace('http://', 'ws://');
+    const baseUrl = 'https://signing-mode-commit.example';
+
+    const alice = await setupPlayer(
+      world,
+      address,
+      baseUrl,
+      'sigmode-alice',
+      'Alice',
+      { ip: '10.66.0.1' }
+    );
+
+    // 1. Create a persisted room with default signing_mode='all' -> unsigned commit MUST fail with 403.
+    const signedRoomResp = await alice.gameClient.fetch(`${address}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${alice.auth.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Strict Signed Persisted Room',
+        visibility: 'public',
+        persistence_mode: 'persisted',
+      }),
+    });
+    expect(signedRoomResp.status).toBe(200);
+    const signedRoom = ((await signedRoomResp.json()) as { room: RoomSummary })
+      .room;
+    expect(signedRoom.signing_mode).toBe('all');
+
+    // 2. Create a persisted room with signing_mode='none' -> unsigned commit SUCCEEDS.
+    const unsignedRoomResp = await alice.gameClient.fetch(
+      `${address}/api/rooms`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${alice.auth.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'Unsigned Fast Persisted Room',
+          visibility: 'public',
+          persistence_mode: 'persisted',
+          signing_mode: 'none',
+        }),
+      }
+    );
+    expect(unsignedRoomResp.status).toBe(200);
+    const unsignedRoom = (
+      (await unsignedRoomResp.json()) as { room: RoomSummary }
+    ).room;
+    expect(unsignedRoom.signing_mode).toBe('none');
+
+    // Invalid signing_mode is rejected with 400.
+    const badModeResp = await alice.gameClient.fetch(`${address}/api/rooms`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${alice.auth.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        name: 'Invalid Mode Room',
+        signing_mode: 'bogus',
+      }),
+    });
+    expect(badModeResp.status).toBe(400);
+
+    const wsClient = new TestWsClient(
+      new alice.gameClient.WebSocket(
+        `${wsBase}/ws?v=${PROTOCOL_VERSION}&token=${alice.auth.token}`
+      )
+    );
+    await wsClient.nextMessage<WelcomePayload>((m) => m.type === 'welcome');
+
+    // Join signed room and attempt unsigned commit -> 403.
+    wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'room.join',
+      roomId: signedRoom.id,
+    });
+    await wsClient.nextMessage<RoomJoinedPayload>(
+      (m) => m.type === 'room.joined' && m.roomId === signedRoom.id
+    );
+    wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'events.commit',
+      id: 'unsigned-in-signed-room',
+      roomId: signedRoom.id,
+      payload: {
+        epoch: 1,
+        events: [
+          {
+            seq: 1,
+            senderId: alice.userInfo.user.id,
+            payload: { move: 'should-fail' },
+          },
+        ],
+      },
+    });
+    const downgradeErr = await wsClient.nextMessage<ErrorPayload>(
+      (m) => m.type === 'error' && m.id === 'unsigned-in-signed-room'
+    );
+    expect(downgradeErr.payload!.code).toBe(403);
+
+    // Join unsigned room and commit unsigned event -> succeeds and persists with kid = NULL.
+    wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'room.join',
+      roomId: unsignedRoom.id,
+    });
+    const joinedUnsigned = await wsClient.nextMessage<RoomJoinedPayload>(
+      (m) => m.type === 'room.joined' && m.roomId === unsignedRoom.id
+    );
+    expect(joinedUnsigned.payload!.room.signing_mode).toBe('none');
+
+    wsClient.send({
+      v: PROTOCOL_VERSION,
+      type: 'events.commit',
+      id: 'unsigned-ok',
+      roomId: unsignedRoom.id,
+      payload: {
+        epoch: 1,
+        events: [
+          {
+            seq: 1,
+            senderId: alice.userInfo.user.id,
+            payload: { move: 'fast-persisted' },
+          },
+        ],
+      },
+    });
+    const committed = await wsClient.nextMessage<EventsCommittedPayload>(
+      (m) => m.type === 'events.committed' && m.id === 'unsigned-ok'
+    );
+    expect(committed.payload!.lastSeq).toBe(1);
+
+    const row = await lobbyDb.query<{ kid: string | null }>(
+      `SELECT kid FROM room_events WHERE room_id = $1;`,
+      [unsignedRoom.id]
+    );
+    expect(row.rows.length).toBe(1);
+    expect(row.rows[0].kid).toBeNull();
 
     await server.close();
   });

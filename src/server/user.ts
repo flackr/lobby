@@ -24,6 +24,7 @@ import type {
 } from '../common/types.ts';
 import {
   VALID_AUTH_SCOPES,
+  VALID_KEY_ALGORITHMS,
   VALID_USER_ACCESS_LEVELS,
 } from '../common/types.ts';
 import type { VerificationEmail } from './db.ts';
@@ -34,6 +35,7 @@ import {
 import {
   bytesToBase64Url,
   DEFAULT_KEY_ALGORITHM,
+  inferKeyAlgorithmFromJwk,
   sanitizePublicJwk,
   validatePublicKeyJwk,
 } from '../common/crypto.ts';
@@ -938,8 +940,12 @@ Enjoy!`;
     session: Session,
     data: RegisterKeyData
   ): Promise<RegisterKeyResult> {
-    const algorithm = data.algorithm ?? DEFAULT_KEY_ALGORITHM;
-    if (algorithm !== DEFAULT_KEY_ALGORITHM) {
+    const inferred =
+      data.publicKeyJwk && typeof data.publicKeyJwk === 'object'
+        ? inferKeyAlgorithmFromJwk(data.publicKeyJwk)
+        : null;
+    const algorithm = data.algorithm ?? inferred ?? DEFAULT_KEY_ALGORITHM;
+    if (!VALID_KEY_ALGORITHMS.includes(algorithm)) {
       return {
         resultCode: 400,
         message: 'Unsupported key algorithm',
@@ -948,7 +954,8 @@ Enjoy!`;
     if (
       !(await validatePublicKeyJwk(
         data.publicKeyJwk,
-        this.#config.crypto.subtle
+        this.#config.crypto.subtle,
+        algorithm
       ))
     ) {
       return {
@@ -1186,10 +1193,14 @@ Enjoy!`;
     }
 
     // Validate optional client-generated public key before consuming the auth code.
-    const algorithm = data.algorithm ?? DEFAULT_KEY_ALGORITHM;
+    const inferredAlg =
+      data.publicKeyJwk && typeof data.publicKeyJwk === 'object'
+        ? inferKeyAlgorithmFromJwk(data.publicKeyJwk)
+        : null;
+    const algorithm = data.algorithm ?? inferredAlg ?? DEFAULT_KEY_ALGORITHM;
     let sanitizedPublicKey: JsonWebKey | null = null;
     if (data.publicKeyJwk !== undefined && data.publicKeyJwk !== null) {
-      if (algorithm !== DEFAULT_KEY_ALGORITHM) {
+      if (!VALID_KEY_ALGORITHMS.includes(algorithm)) {
         return {
           resultCode: 400,
           message: 'Unsupported key algorithm',
@@ -1198,7 +1209,8 @@ Enjoy!`;
       if (
         !(await validatePublicKeyJwk(
           data.publicKeyJwk,
-          this.#config.crypto.subtle
+          this.#config.crypto.subtle,
+          algorithm
         ))
       ) {
         return {
@@ -1207,7 +1219,7 @@ Enjoy!`;
         };
       }
       sanitizedPublicKey = sanitizePublicJwk(data.publicKeyJwk);
-    } else if (data.algorithm && data.algorithm !== DEFAULT_KEY_ALGORITHM) {
+    } else if (data.algorithm && !VALID_KEY_ALGORITHMS.includes(data.algorithm)) {
       return {
         resultCode: 400,
         message: 'Unsupported key algorithm',

@@ -82,6 +82,7 @@ const created = await client.createRoom({
   name: 'Friday Night Match',
   visibility: 'public',         // 'public' | 'friends' | 'private'
   persistenceMode: 'p2p_only',  // 'p2p_only' | 'persisted'
+  signingMode: 'all',           // 'all' | 'ordered' | 'none' (default: 'all')
 });
 
 // List visible rooms for this game
@@ -114,6 +115,14 @@ The Lobby server operator sets a default and per-`base_url` approval policy (`de
 - **`p2p_only` (direct P2P only):** Zero events saved on the server and no WebSocket message relay fallback (`signal.relay` disabled). Empty `p2p_only` rooms are automatically cleaned up shortly after all peers leave (default 5 minutes).
 - **`relayed` (ephemeral + WS relay fallback, default):** Zero events saved on the server, with automatic WebSocket relay fallback if direct WebRTC between two peers fails.
 - **`persisted` (async-capable):** The nominated broadcaster commits ordered events and periodic snapshots to PostgreSQL so players can close their tabs and resume days later.
+
+### Per-Message Signing Modes & Performance Trade-offs
+Every WebRTC peer link is always authenticated once at handshake time using a client-generated, non-extractable Web Crypto key (`Ed25519` when supported by the browser, with automatic fallback to `ECDSA-P256`). When creating a room, you can choose how per-message signing is applied to `SharedState` mutations via `signingMode` (works with both `p2p_only` and `persisted` rooms):
+- **`'all'` *(default, recommended for persisted/competitive rooms)*:** Signs and verifies both `ordered` and `eventual` mutations (`transient` and raw `room.mesh` messages are always unsigned).
+- **`'ordered'`:** Signs and verifies `ordered` mutations only; `eventual` mutations skip per-message signing and rely on the authenticated DTLS peer link.
+- **`'none'`:** Handshake-only peer authentication with zero per-message signing on `ordered`, `eventual`, and `transient` — ideal for 60–90 Hz action or VR games with many peers where frame budget is tighter than broadcaster non-repudiation.
+
+See [docs/BENCHMARKS.md](./BENCHMARKS.md) for measured Quest 3, Pixel 9, and desktop signing/verification latencies and 60 Hz frame-budget breakdowns.
 
 ---
 

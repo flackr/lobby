@@ -1,6 +1,7 @@
 import type { KeyAlgorithm, SignedEnvelope } from './types.ts';
 
 export const DEFAULT_KEY_ALGORITHM: KeyAlgorithm = 'ECDSA-P256';
+export const PREFERRED_KEY_ALGORITHM: KeyAlgorithm = 'Ed25519';
 
 const ECDSA_KEY_GEN_PARAMS: EcKeyGenParams = {
   name: 'ECDSA',
@@ -16,6 +17,17 @@ const ECDSA_SIGN_PARAMS: EcdsaParams = {
   name: 'ECDSA',
   hash: 'SHA-256',
 };
+
+const ED25519_PARAMS: AlgorithmIdentifier = {
+  name: 'Ed25519',
+};
+
+export interface GenerateSigningKeyOptions {
+  /** Whether the private key may be exported (defaults to `false`). */
+  extractable?: boolean;
+  /** Preferred signing algorithm (`'auto'` tries `Ed25519` and falls back to `ECDSA-P256`). */
+  algorithm?: KeyAlgorithm | 'auto';
+}
 
 const textEncoder = new TextEncoder();
 
@@ -72,20 +84,73 @@ export function canonicalize(value: unknown): string {
 }
 
 /**
- * Generates an ECDSA P-256 Web Crypto signing key pair with a non-extractable
- * private key by default, exporting only the sanitized public JWK.
+ * Infers the Lobby `KeyAlgorithm` from a JWK's `kty` and `crv` fields.
+ */
+export function inferKeyAlgorithmFromJwk(jwk: JsonWebKey): KeyAlgorithm | null {
+  if (jwk.kty === 'OKP' && jwk.crv === 'Ed25519') {
+    return 'Ed25519';
+  }
+  if (jwk.kty === 'EC' && jwk.crv === 'P-256') {
+    return 'ECDSA-P256';
+  }
+  return null;
+}
+
+function signParamsForKey(key: CryptoKey): AlgorithmIdentifier | EcdsaParams {
+  if (key.algorithm.name === 'Ed25519') {
+    return ED25519_PARAMS;
+  }
+  return ECDSA_SIGN_PARAMS;
+}
+
+/**
+ * Generates a Web Crypto signing key pair with a non-extractable private key
+ * by default, exporting only the sanitized public JWK.
+ *
+ * When `algorithm` is `'auto'` (the default), tries `Ed25519` first (~2x faster
+ * than ECDSA P-256 on modern browsers/Node) and automatically falls back to
+ * `ECDSA-P256` if the runtime does not support Web Crypto Ed25519.
  */
 export async function generateSigningKeyPair(
   subtle: SubtleCrypto = globalThis.crypto.subtle,
-  extractable: boolean = false
+  extractableOrOptions: boolean | GenerateSigningKeyOptions = false
 ): Promise<GeneratedSigningKeyPair> {
+  const options: GenerateSigningKeyOptions =
+    typeof extractableOrOptions === 'boolean'
+      ? { extractable: extractableOrOptions, algorithm: 'auto' }
+      : extractableOrOptions;
+  const extractable = options.extractable ?? false;
+  const preferred = options.algorithm ?? 'auto';
+
+  if (preferred === 'Ed25519' || preferred === 'auto') {
+    try {
+      const keyPair = (await subtle.generateKey(
+        ED25519_PARAMS,
+        extractable,
+        ['sign', 'verify']
+      )) as CryptoKeyPair;
+      const publicKeyJwk = await subtle.exportKey('jwk', keyPair.publicKey);
+      return {
+        algorithm: 'Ed25519',
+        publicKeyJwk: sanitizePublicJwk(publicKeyJwk),
+        publicKey: keyPair.publicKey,
+        privateKey: keyPair.privateKey,
+      };
+    } catch (err) {
+      if (preferred === 'Ed25519') {
+        throw err;
+      }
+      // Runtime lacks Web Crypto Ed25519 support; fall back cleanly to ECDSA P-256.
+    }
+  }
+
   const keyPair = await subtle.generateKey(ECDSA_KEY_GEN_PARAMS, extractable, [
     'sign',
     'verify',
   ]);
   const publicKeyJwk = await subtle.exportKey('jwk', keyPair.publicKey);
   return {
-    algorithm: DEFAULT_KEY_ALGORITHM,
+    algorithm: 'ECDSA-P256',
     publicKeyJwk: sanitizePublicJwk(publicKeyJwk),
     publicKey: keyPair.publicKey,
     privateKey: keyPair.privateKey,
@@ -114,9 +179,19 @@ export async function generateUserKeyPair(
 }
 
 /**
- * Strips private key components and retains only the public ECDSA P-256 JWK fields.
+ * Strips private key components and retains only public JWK fields
+ * (supports both ECDSA P-256 and Ed25519).
  */
 export function sanitizePublicJwk(jwk: JsonWebKey): JsonWebKey {
+  if (jwk.kty === 'OKP' && jwk.crv === 'Ed25519') {
+    return {
+      kty: 'OKP',
+      crv: 'Ed25519',
+      x: jwk.x,
+      ext: true,
+      key_ops: ['verify'],
+    };
+  }
   return {
     kty: jwk.kty,
     crv: jwk.crv,
@@ -129,12 +204,16 @@ export function sanitizePublicJwk(jwk: JsonWebKey): JsonWebKey {
 
 export async function importPublicKey(
   publicKeyJwk: JsonWebKey,
-  subtle: SubtleCrypto = globalThis.crypto.subtle
+  subtle: SubtleCrypto = globalThis.crypto.subtle,
+  algorithm?: KeyAlgorithm
 ): Promise<CryptoKey> {
+  const resolved = algorithm ?? inferKeyAlgorithmFromJwk(publicKeyJwk) ?? 'ECDSA-P256';
+  const importParams =
+    resolved === 'Ed25519' ? ED25519_PARAMS : ECDSA_IMPORT_PARAMS;
   return subtle.importKey(
     'jwk',
     sanitizePublicJwk(publicKeyJwk),
-    ECDSA_IMPORT_PARAMS,
+    importParams,
     false,
     ['verify']
   );
@@ -142,8 +221,26 @@ export async function importPublicKey(
 
 export async function importPrivateKey(
   privateKeyJwk: JsonWebKey,
-  subtle: SubtleCrypto = globalThis.crypto.subtle
+  subtle: SubtleCrypto = globalThis.crypto.subtle,
+  algorithm?: KeyAlgorithm
 ): Promise<CryptoKey> {
+  const resolved = algorithm ?? inferKeyAlgorithmFromJwk(privateKeyJwk) ?? 'ECDSA-P256';
+  if (resolved === 'Ed25519') {
+    return subtle.importKey(
+      'jwk',
+      {
+        kty: 'OKP',
+        crv: 'Ed25519',
+        x: privateKeyJwk.x,
+        d: privateKeyJwk.d,
+        ext: false,
+        key_ops: ['sign'],
+      },
+      ED25519_PARAMS,
+      false,
+      ['sign']
+    );
+  }
   return subtle.importKey(
     'jwk',
     {
@@ -168,7 +265,7 @@ export async function signPayload(
 ): Promise<string> {
   const encoded = textEncoder.encode(canonicalize(payload));
   const signatureBuffer = await subtle.sign(
-    ECDSA_SIGN_PARAMS,
+    signParamsForKey(privateKey),
     privateKey,
     encoded
   );
@@ -187,7 +284,12 @@ export async function verifyPayload(
   try {
     const encoded = textEncoder.encode(canonicalize(payload));
     const sigBytes = base64UrlToBytes(signature);
-    return await subtle.verify(ECDSA_SIGN_PARAMS, publicKey, sigBytes, encoded);
+    return await subtle.verify(
+      signParamsForKey(publicKey),
+      publicKey,
+      sigBytes,
+      encoded
+    );
   } catch {
     return false;
   }
@@ -220,6 +322,9 @@ export async function verifyEnvelope<T>(
   ) {
     return false;
   }
+  if (!envelope.kid || !envelope.signature) {
+    return false;
+  }
   return verifyPayload(
     {
       senderId: envelope.senderId,
@@ -233,34 +338,46 @@ export async function verifyEnvelope<T>(
 }
 
 /**
- * Validates that a client-supplied value is a valid ECDSA P-256 public JWK
- * (without private material `d`) that Web Crypto can import for verification.
+ * Validates that a client-supplied value is a valid ECDSA P-256 or Ed25519
+ * public JWK (without private material `d`) that Web Crypto can import for
+ * verification. When `expectedAlgorithm` is supplied, the JWK must match it.
  */
 export async function validatePublicKeyJwk(
   publicKeyJwk: unknown,
-  subtle: SubtleCrypto = globalThis.crypto.subtle
+  subtle: SubtleCrypto = globalThis.crypto.subtle,
+  expectedAlgorithm?: KeyAlgorithm
 ): Promise<boolean> {
   if (!publicKeyJwk || typeof publicKeyJwk !== 'object') {
     return false;
   }
   const pub = publicKeyJwk as JsonWebKey;
-  if (pub.kty !== 'EC' || pub.crv !== 'P-256') {
-    return false;
-  }
   // Public key must never carry private material `d`.
   if (pub.d !== undefined) {
     return false;
   }
-  if (
-    typeof pub.x !== 'string' ||
-    typeof pub.y !== 'string' ||
-    pub.x.length === 0 ||
-    pub.y.length === 0
-  ) {
+  const inferred = inferKeyAlgorithmFromJwk(pub);
+  if (!inferred) {
     return false;
   }
+  if (expectedAlgorithm && inferred !== expectedAlgorithm) {
+    return false;
+  }
+  if (inferred === 'Ed25519') {
+    if (typeof pub.x !== 'string' || pub.x.length === 0) {
+      return false;
+    }
+  } else {
+    if (
+      typeof pub.x !== 'string' ||
+      typeof pub.y !== 'string' ||
+      pub.x.length === 0 ||
+      pub.y.length === 0
+    ) {
+      return false;
+    }
+  }
   try {
-    await importPublicKey(pub, subtle);
+    await importPublicKey(pub, subtle, inferred);
     return true;
   } catch {
     return false;

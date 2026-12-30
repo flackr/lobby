@@ -5,7 +5,7 @@ import { clock, lobbyDb, createLobbyServer } from '../mock/lobby.ts';
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
 import type { ClockAPI } from '../../src/common/interfaces.ts';
 import type { WireMessage } from '../../src/common/protocol.ts';
-import { LobbyClient } from '../../src/library/index.ts';
+import { LobbyClient, type KeyAlgorithm } from '../../src/library/index.ts';
 import type { PeerPingUpdateEvent } from '../../src/library/index.ts';
 import { MockClock } from '../mock/clock.ts';
 
@@ -38,19 +38,21 @@ async function createAuthenticatedSdkPlayer(
     clockSkewMs?: number;
     snapshotIntervalMs?: number;
     snapshotEventThreshold?: number;
+    keyAlgorithm?: KeyAlgorithm | 'auto';
+    crypto?: Crypto;
+    ip?: string;
   } = {}
 ) {
-  const uiClient = world.createClient();
-  const netClient = world.createClient({ latency: options.latency ?? 0 });
+  const uiClient = world.createClient({ ip: options.ip });
+  const netClient = world.createClient({
+    latency: options.latency ?? 0,
+    ip: options.ip,
+  });
 
-  const keys = await generateUserKeyPair();
   const formData = new FormData();
   formData.set('username', username);
   formData.set('password', 'supersecret');
   formData.set('alias', alias);
-  formData.set('algorithm', keys.algorithm);
-  formData.set('publicKeyJwk', JSON.stringify(keys.publicKeyJwk));
-  formData.set('privateKeyJwk', JSON.stringify(keys.privateKeyJwk));
   const regResp = await uiClient.fetch(`${address}/api/register`, {
     method: 'POST',
     body: formData,
@@ -65,6 +67,8 @@ async function createAuthenticatedSdkPlayer(
     clock: options.clockSkewMs
       ? skewedClockApi(options.clockSkewMs)
       : world.clock.api(),
+    crypto: options.crypto,
+    keyAlgorithm: options.keyAlgorithm,
     snapshotIntervalMs: options.snapshotIntervalMs ?? 30_000,
     snapshotEventThreshold: options.snapshotEventThreshold ?? 25,
   });
@@ -1138,6 +1142,185 @@ describe('Lobby Client SDK — Peer Mesh, Consistency Engine & Shared State', ()
     expect(bobAfterRejoin!.leftAt).toBeNull();
 
     await Promise.all([aliceRoom.leave(), bobRejoined.leave()]);
+    await server.close();
+  });
+
+  test('Supports mixed Ed25519 + ECDSA-P256 peers and configurable signingMode (ordered & none, including persisted rooms)', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'persisted',
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://fast-signing-sdk.example';
+
+    // Wrap globalThis.crypto to count exact subtle.sign / subtle.verify calls!
+    const createCountingCrypto = () => {
+      const counts = { sign: 0, verify: 0 };
+      const realSubtle = globalThis.crypto.subtle;
+      const subtle = new Proxy(realSubtle, {
+        get(target, prop) {
+          if (prop === 'sign') {
+            return (...args: Parameters<SubtleCrypto['sign']>) => {
+              counts.sign += 1;
+              return target.sign(...args);
+            };
+          }
+          if (prop === 'verify') {
+            return (...args: Parameters<SubtleCrypto['verify']>) => {
+              counts.verify += 1;
+              return target.verify(...args);
+            };
+          }
+          const val = Reflect.get(target, prop);
+          return typeof val === 'function' ? val.bind(target) : val;
+        },
+      });
+      const wrappedCrypto = {
+        subtle,
+        getRandomValues: globalThis.crypto.getRandomValues.bind(
+          globalThis.crypto
+        ),
+        randomUUID: globalThis.crypto.randomUUID.bind(globalThis.crypto),
+      } as unknown as Crypto;
+      return { crypto: wrappedCrypto, counts };
+    };
+
+    const aliceCrypto = createCountingCrypto();
+    const bobCrypto = createCountingCrypto();
+    const cathyCrypto = createCountingCrypto();
+
+    // Alice uses Ed25519 (default), Bob explicitly uses ECDSA-P256, Cathy uses Ed25519!
+    const alice = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'fast-ed-alice',
+      'Alice',
+      { latency: 10, keyAlgorithm: 'Ed25519', crypto: aliceCrypto.crypto, ip: '10.77.0.1' }
+    );
+    const bob = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'fast-ecdsa-bob',
+      'Bob',
+      { latency: 10, keyAlgorithm: 'ECDSA-P256', crypto: bobCrypto.crypto, ip: '10.77.0.2' }
+    );
+    const cathy = await createAuthenticatedSdkPlayer(
+      world,
+      address,
+      baseUrl,
+      'fast-late-cathy',
+      'Cathy',
+      { latency: 10, keyAlgorithm: 'auto', crypto: cathyCrypto.crypto, ip: '10.77.0.3' }
+    );
+
+    expect(alice.sdk.session?.key?.algorithm).toBe('Ed25519');
+    expect(bob.sdk.session?.key?.algorithm).toBe('ECDSA-P256');
+    expect(cathy.sdk.session?.key?.algorithm).toBe('Ed25519');
+
+    // 1. signingMode: 'ordered' -> mixed Ed25519 + ECDSA-P256 peers sign ordered ops,
+    //    while eventual ops skip per-message crypto completely!
+    const orderedOnlyRoomInfo = await alice.sdk.createRoom({
+      name: 'Ordered-Signed Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+      signingMode: 'ordered',
+    });
+    expect(orderedOnlyRoomInfo.signing_mode).toBe('ordered');
+
+    const aOrderedRoom = await alice.sdk.joinRoom({ roomId: orderedOnlyRoomInfo.id });
+    const bOrderedRoom = await bob.sdk.joinRoom({ roomId: orderedOnlyRoomInfo.id });
+    expect(aOrderedRoom.signingMode).toBe('ordered');
+    expect(bOrderedRoom.signingMode).toBe('ordered');
+
+    const aOrderedState = aOrderedRoom.defineState(gameDefaults);
+    const bOrderedState = bOrderedRoom.defineState(gameDefaults);
+    await Promise.all([aOrderedState.ready, bOrderedState.ready]);
+    await Promise.all([
+      aOrderedRoom.waitForMesh([aOrderedRoom.clientId, bOrderedRoom.clientId]),
+      bOrderedRoom.waitForMesh([aOrderedRoom.clientId, bOrderedRoom.clientId]),
+    ]);
+
+    // Reset counters after handshake.
+    aliceCrypto.counts.sign = 0;
+    aliceCrypto.counts.verify = 0;
+    bobCrypto.counts.sign = 0;
+    bobCrypto.counts.verify = 0;
+
+    // Eventual writes: ZERO sign/verify calls on both peers!
+    await aOrderedState.motd.set('fast-eventual-from-alice');
+    await bOrderedState.votes.at('rink_1').add(3);
+    await clock.advanceUntilIdle();
+    expect(bOrderedState.motd.get()).toBe('fast-eventual-from-alice');
+    expect(aOrderedState.votes.get()).toEqual({ rink_1: 3 });
+    expect(aliceCrypto.counts).toEqual({ sign: 0, verify: 0 });
+    expect(bobCrypto.counts).toEqual({ sign: 0, verify: 0 });
+
+    // Ordered writes: signed & verified across Ed25519 (Alice) and ECDSA-P256 (Bob)!
+    await bOrderedState.ordered.phase.set('playing');
+    await clock.advanceUntilIdle();
+    expect(aOrderedState.phase.get()).toBe('playing');
+    expect(bobCrypto.counts.sign).toBeGreaterThanOrEqual(1);
+    expect(aliceCrypto.counts.verify).toBeGreaterThanOrEqual(1);
+
+    await Promise.all([aOrderedRoom.leave(), bOrderedRoom.leave()]);
+
+    // 2. signingMode: 'none' in a PERSISTED room -> handshake still authenticates peers,
+    //    then ZERO sign/verify calls for both ordered & eventual writes, AND late joiner hydrates!
+    const unsignedPersistedInfo = await alice.sdk.createRoom({
+      name: 'Unsigned Persisted Room',
+      visibility: 'public',
+      persistenceMode: 'persisted',
+      signingMode: 'none',
+    });
+    expect(unsignedPersistedInfo.signing_mode).toBe('none');
+
+    const aFastRoom = await alice.sdk.joinRoom({ roomId: unsignedPersistedInfo.id });
+    const bFastRoom = await bob.sdk.joinRoom({ roomId: unsignedPersistedInfo.id });
+    expect(aFastRoom.signingMode).toBe('none');
+    expect(bFastRoom.signingMode).toBe('none');
+
+    const aFastState = aFastRoom.defineState(gameDefaults);
+    const bFastState = bFastRoom.defineState(gameDefaults);
+    await Promise.all([aFastState.ready, bFastState.ready]);
+    await Promise.all([
+      aFastRoom.waitForMesh([aFastRoom.clientId, bFastRoom.clientId]),
+      bFastRoom.waitForMesh([aFastRoom.clientId, bFastRoom.clientId]),
+    ]);
+
+    // Reset counters after handshake.
+    aliceCrypto.counts.sign = 0;
+    aliceCrypto.counts.verify = 0;
+    bobCrypto.counts.sign = 0;
+    bobCrypto.counts.verify = 0;
+
+    await aFastState.ordered.phase.set('overtime');
+    await bFastState.ordered.board.set(['GOAL_1', 'GOAL_2']);
+    await aFastState.motd.set('zero-crypto-tick');
+    await clock.advanceUntilIdle();
+
+    expect(aFastState.board.get()).toEqual(['GOAL_1', 'GOAL_2']);
+    expect(bFastState.phase.get()).toBe('overtime');
+    expect(bFastState.motd.get()).toBe('zero-crypto-tick');
+    // ZERO per-message crypto calls across both ordered AND eventual mutations!
+    expect(aliceCrypto.counts).toEqual({ sign: 0, verify: 0 });
+    expect(bobCrypto.counts).toEqual({ sign: 0, verify: 0 });
+
+    // Late joiner Cathy hydrates the unsigned persisted events cleanly from PostgreSQL!
+    const cathyFastRoom = await cathy.sdk.joinRoom({
+      roomId: unsignedPersistedInfo.id,
+    });
+    const cathyFastState = cathyFastRoom.defineState(gameDefaults);
+    await cathyFastState.ready;
+    expect(cathyFastState.phase.get()).toBe('overtime');
+    expect(cathyFastState.board.get()).toEqual(['GOAL_1', 'GOAL_2']);
+
+    await Promise.all([
+      aFastRoom.leave(),
+      bFastRoom.leave(),
+      cathyFastRoom.leave(),
+    ]);
     await server.close();
   });
 });

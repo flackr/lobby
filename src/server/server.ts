@@ -32,6 +32,7 @@ import {
   type PersistenceMode,
   type RoomVisibility,
   type Session,
+  type SigningMode,
   type TurnPolicy,
   type UserAccessLevel,
 } from '../common/types.ts';
@@ -1388,6 +1389,9 @@ export class Server {
           visibility: (body.visibility as RoomVisibility) || undefined,
           persistenceMode:
             ((body.persistence_mode || body.persistenceMode) as PersistenceMode) ||
+            undefined,
+          signingMode:
+            ((body.signing_mode || body.signingMode) as SigningMode) ||
             undefined,
           url: body.url || null,
           baseUrl: body.base_url || body.baseUrl || null,
