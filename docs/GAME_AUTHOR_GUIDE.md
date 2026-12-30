@@ -104,6 +104,8 @@ await room.leave();
 ```
 
 ### Visibility Rules
+Room listings and room-code joins (`joinRoom({ code })`) are **strictly isolated per game `base_url`** — a room code created in one game (or path) can never join or collide with a room belonging to another game.
+
 | Visibility | Listed in `listRooms()`? | Who Can Join? |
 | :--- | :--- | :--- |
 | **`public`** | Anyone authorized for your game | Anyone authorized for your game |

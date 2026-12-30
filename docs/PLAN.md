@@ -186,3 +186,20 @@ Complete production readiness and long-term scaling enhancements.
 - Advance `MockClock` by days/months to verify cleanup removes expired unverified users, sessions, rooms, and auth codes while preserving active data, and populates `daily_statistics`.
 - Broadcaster-only WS mode: non-broadcaster peers disconnect WS, continue playing over WebRTC, detect broadcaster drop, reconnect to server, elect a new broadcaster, and resume without data loss.
 - Partial mesh test (e.g., 8–10 `MockClient`s with `k = 3`): signed actions propagate across hops, peers verify originator signatures, and state converges identically.
+
+---
+
+## Future Considerations (Under Exploration)
+
+### Federation (Cross-Server Accounts)
+Cross-server federation is under consideration so players with an account on one Lobby server can join games hosted on another Lobby server without creating duplicate accounts:
+
+- **Game chooses the room's Lobby server:** Each game continues to select which Lobby server hosts its rooms, and clients connect directly to that game's Lobby server for low-latency signaling, room discovery, and WebRTC coordination (avoiding server-to-server proxy hops in the real-time path).
+- **Two-step federated login:** For registered users, the Lobby login screen becomes a two-step flow:
+  1. Enter a domain-qualified username (e.g., `alice@lobby.example.com`; bare usernames default to the current Lobby server).
+  2. If the domain matches the current Lobby server, proceed with normal local login; if the domain points to another Lobby server, redirect to the user's home Lobby server to complete authentication and return a signed identity assertion (OIDC / OAuth 2.0) to the game's Lobby server.
+- **Friends & Visibility (Open Design Area):** When a game requests `friends` / `friends:read` scopes, the federated login flow authorizes sharing the user's friend relationships with the game's Lobby server so `friends`-only room visibility and friend lists can be evaluated locally. Exact cross-server friend handle resolution, caching, and privacy rules remain to be designed.
+
+### External Identity Providers (OIDC) & Lighter Guest Onboarding
+- **Pluggable OIDC Login:** Allow self-hosted Lobby servers to optionally configure external OIDC providers (e.g., Google, GitHub, Discord, or custom OIDC issuers) alongside native Lobby accounts and guest sessions.
+- **Lower-Friction Guest Flow:** Explore direct/one-click guest session creation for games that want instant jump-in play without a redirect/popup round-trip, while preserving the option to upgrade to a full account later.

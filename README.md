@@ -10,46 +10,38 @@ It provides the foundation for features like user management, room creation, use
 ## Projects Using Lobby
 
   * **[Voice](https://voice.serializer.ca/)** ([source](https://github.com/flackr/voice)) — Installable peer-to-peer voice, video, screen share, and text chat PWA with friends and room invites.
-  * **[Wormy](https://flackr.github.io/wormy/)** ([source](https://github.com/flackr/wormy)) — Multiplayer snake game using Lobby rooms, automatic broadcaster-hosted simulation, and synchronized room time.
-  * **[P2P Chat Example](examples/chat/index.html)** — Runnable reference app included in this repository demonstrating auth, shared state, and spatial voice chat.
+  * **[PuttPutt](https://puttputt.serializer.ca/)** ([source](https://github.com/flackr/puttputt)) — 3D & WebXR mini-golf game using Lobby rooms, shared state, and 3D spatial voice chat.
+  * **[Wormy](https://wormy.serializer.ca/)** ([source](https://github.com/flackr/wormy)) — Multiplayer snake game using Lobby rooms, automatic broadcaster-hosted simulation, and synchronized room time.
+  * **[P2P Chat Example](https://flackr.github.io/lobby/examples/chat/)** ([source](examples/chat/index.html)) — Live reference app demonstrating OAuth PKCE auth, shared state, and spatial voice chat.
+  * **[Crypto & 60 Hz Signing Benchmark](https://flackr.github.io/lobby/examples/benchmark/)** ([results](docs/BENCHMARKS.md)) — Interactive browser benchmark measuring Ed25519, ECDSA P-256, HMAC-SHA256, and unsigned JSON overhead across devices.
 
 ## Key Features
 
-  * **User Management:**
-      * User registration and authentication (basic user table structure included).
-  * **Room Management:**
-      * Create and manage game rooms with various visibility settings (public, friends-only, private with room codes).
-      * Room descriptions and customizable names.
-      * Unique room URLs for direct session access.
-  * **User Room Membership:**
-      * Users can join and leave rooms.
-      * Track users currently in a room.
-  * **Event Handling:**
-      * Flexible event system for capturing and processing game actions within rooms.
-      * Event persistence in a PostgreSQL database for asynchronous gameplay and history.
-      * **Three Event Types:**
-          * **Ordered Events (Critical):** For core game state changes requiring strict global ordering and consistency, processed through a central broadcaster.
-          * **Eventually Consistent Events (Non-Critical):** For updates where minor inconsistencies are acceptable, distributed directly peer-to-peer with timestamp-based ordering.
-          * **Transient Events (Ephemeral):** For real-time, UI-focused updates like mouse positions that are not persisted and only relevant to active players.
-  * **Game State Management:**
-      * Stores and updates room game state as JSON blobs in the database.
-      * Tracks the timestamp of the last processed event to ensure correct state replay and asynchronous consistency.
-  * **Experience Definition:**
-      * `experiences` table to define different game types with URLs, names, descriptions, and other details.
-      * Mapping from URLs to specific game experiences.
-  * **TypeScript Ready:**  Codebase designed with TypeScript types for improved maintainability and type safety.
+  * **Delegated Auth & Zero-Custody Web Crypto Identity:**
+      * First-party accounts, one-step guest accounts (upgradeable in place), and OAuth 2.0 Authorization Code + PKCE flows scoped per game `base_url`.
+      * Clients generate **non-extractable Ed25519** signing keys (with automatic **ECDSA P-256** fallback) stored in IndexedDB per session and per `base_url`. The server never receives or stores private keys, and unreferenced retired keys are automatically cleaned up.
+      * **Federation (Under Consideration):** Support for cross-server accounts (`user@domain`) where games run on their chosen Lobby server and users sign in via their home Lobby server is planned in [`docs/PLAN.md`](docs/PLAN.md).
+  * **Room Management & Strict `base_url` Isolation:**
+      * Create, list, update, and close rooms with `public`, `friends`, or `private` visibility and shareable room codes.
+      * Both room listings and room-code joins (`joinRoom({ code })`) are **strictly scoped to the game's `base_url`** — room codes from one game or path can never collide with or leak into another game.
+      * Per-origin approval policies (`denied`, `p2p_only`, `relayed`, `persisted`) and split TURN policies (`data`, `audio`, `video`).
+  * **Hybrid WebRTC Mesh, NAT Traversal & Failover:**
+      * Full and partial WebRTC data-channel meshes with automatic broadcaster election, quiesced zero-loss broadcaster handoff, optional eager WebSocket relay while P2P connects, peer-forwarded signaling, and split low-bandwidth/video TURN support.
+  * **Shared State & Configurable Signing Modes:**
+      * Proxy-based shared dictionary (`room.state`) with **three consistency tiers**:
+          * **`ordered`:** Strict global ordering via the room broadcaster with optional PostgreSQL persistence and snapshots.
+          * **`eventual`:** Direct peer-to-peer broadcast with Hybrid Logical Clock (HLC) causal ordering, LWW registers, commutative counters, and CRDT lists/sets.
+          * **`transient`:** Unreliable, unordered WebRTC updates (cursors, transforms) with zero persistence and zero per-message signing overhead.
+      * Configurable per-room `signingMode` (`'all'`, `'ordered'`, or `'none'`) for both `p2p_only` and `persisted` rooms so high-frequency 60–90 Hz action and VR games can tune authenticity vs. frame budget (see [`docs/BENCHMARKS.md`](docs/BENCHMARKS.md)).
+  * **Built-In Voice & Video Chat:**
+      * Opt-in WebRTC voice (`VoiceChat`) with adaptive auto-VAD, push-to-talk, and Web Audio 2D/3D spatial panning, plus multi-track camera and screen-share video (`VideoChat`).
+  * **Deterministic In-Process Test Suite:**
+      * All server, database (`PGlite`), networking, WebRTC, and timing behaviors are tested deterministically in-process via `MockClock`, `MockDB`, and `MockEnvironment`.
 
 ## Technologies Used
 
-  * **Backend:**
-      * **Node.js:**  Runtime environment for the server-side logic.
-      * **PostgreSQL:** Relational database for persistent storage of users, rooms, events, and game state.
-      * **`pg` library:** PostgreSQL client for Node.js.
-      * **`ws` (To be implemented):** For initial signaling and potential server-assisted communication (though the core game is P2P).
-      * **`http` module:** Node.js core HTTP module (used in mock fetch).
-  * **Frontend (Conceptual/Library Focus):**
-      * **WebRTC:**  For peer-to-peer data channel communication within game rooms.
-      * **JavaScript/TypeScript:**  For frontend and library code.
+  * **Backend:** Node.js (>= 22), TypeScript, PostgreSQL (`pg`), WebSockets (`ws`), `nodemailer`.
+  * **Client SDK (`dist/lobby.min.js`):** Zero-dependency TypeScript/IIFE browser bundle using WebRTC DataChannels/MediaStreams, Web Crypto (`SubtleCrypto` + IndexedDB), Web Audio, and Screen Wake Lock.
 
 ## Self-Hosting Setup Instructions *(Optional)*
 
@@ -88,7 +80,7 @@ You only need these steps if you want to run your own Lobby server instead of us
 
 6.  **Run Database Initialization:**
 
-    * Execute the database schema creation scripts. This will create the necessary tables (`users`, `rooms`, `room_users`, `room_events`, `room_states`, `experiences`).
+    * Execute the idempotent schema migration runner (`users`, `sessions`, `auth_codes`, `user_keys`, `user_friends`, `base_url_policies`, `rooms`, `room_users`, `room_events`, `daily_statistics`, `database_migrations`):
     ```bash
     npm run initialize
     ```
@@ -232,26 +224,28 @@ stopMessages();
 
 ## Architecture Overview
 
-For the full system design and phased roadmap, see:
-  * **[Architecture Design (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Delegated auth codes, Web Crypto peer identity, versioned WebSocket signaling, mesh topology, broadcaster ordering, server-anchored time sync, shared-state SDK, and unidirectional friends/room access control.
-  * **[Shared Data Structures (`docs/DATA_STRUCTURES.md`)](docs/DATA_STRUCTURES.md)** — Supported shared data structures (`room.state`), modification commands, conflict-resolution rules, and proposed concurrent-safe list/set/transaction extensions.
-  * **[Implementation Plan (`docs/PLAN.md`)](docs/PLAN.md)** — Phased milestones and deterministic testing targets.
+For the full system design, benchmarks, and roadmap, see:
+  * **[Game Author Guide (`docs/GAME_AUTHOR_GUIDE.md`)](docs/GAME_AUTHOR_GUIDE.md)** — End-to-end guide for integrating auth, rooms, shared state, voice/video, and reconnect handling.
+  * **[Architecture Design (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md)** — Delegated auth codes, zero-custody Web Crypto identity, versioned WebSocket signaling, mesh topology, broadcaster ordering, server-anchored time sync, shared-state SDK, and unidirectional friends/room access control.
+  * **[Shared Data Structures (`docs/DATA_STRUCTURES.md`)](docs/DATA_STRUCTURES.md)** — Supported shared data structures (`room.state`), modification commands, conflict-resolution rules, and CRDT lists/sets/transactions.
+  * **[Crypto & 60 Hz Benchmarks (`docs/BENCHMARKS.md`)](docs/BENCHMARKS.md)** — Real-device latency and 60 Hz / 90 Hz VR frame-budget measurements (Quest 3, Pixel 9, desktop) and `signingMode` guidance.
+  * **[Server Setup Guide (`docs/SERVER_SETUP.md`)](docs/SERVER_SETUP.md)** — Self-hosting with PostgreSQL, coturn TURN, TLS, systemd, and admin telemetry.
+  * **[Implementation Plan (`docs/PLAN.md`)](docs/PLAN.md)** — Phased milestones, future federation design, and deterministic testing targets.
 
 This lobby system employs a hybrid client-server and peer-to-peer architecture:
 
-  * **Database (PostgreSQL):** Serves as the persistent data store for users, rooms, event history, and game states.
-  * **Node.js Backend (Optional/Signaling - To be implemented):**
-      * Used for initial user authentication and room listing/discovery.
-      * WebRTC signaling (exchange of SDP and ICE candidates between peers).
-  * **WebRTC Data Channels (Peer-to-Peer):**  The primary communication channel for real-time game events between players within a room, enabling low-latency interaction.
+  * **Database (PostgreSQL):** Serves as the persistent data store for users, scoped sessions, public signing keys, rooms, `base_url` policies, and (for `persisted` rooms) event history and snapshots.
+  * **Node.js Backend (Auth, Discovery & Signaling):**
+      * Handles authentication, scoped OAuth PKCE sessions, room discovery, per-origin approval/TURN policies, and WebSocket signaling (SDP/ICE exchange, broadcaster epoch coordination, and optional WS relay fallback).
+  * **WebRTC Data Channels & Media (Peer-to-Peer):** The primary communication channel for real-time game events, voice, and video between players within a room.
   * **Event Handling Flow:**
-      * **Ordered Events:** Generated peer -\> Broadcaster -\> All Peers (in order) -\> Database (persistence).
-      * **Eventually Consistent Events:** Generated peer -\> Directly broadcast to all peers -\> Optionally database (persistence).
-      * **Transient Events:** Generated peer -\> Directly broadcast to all *active* peers (no persistence).
+      * **Ordered Events:** Peer → Broadcaster → All Peers (in strict sequence order) → Database (in `persisted` rooms).
+      * **Eventually Consistent Events:** Directly broadcast peer-to-peer with causal `(baseSeq, HLC)` ordering (included in snapshots).
+      * **Transient Events:** Directly broadcast over an unreliable WebRTC channel to active peers (no persistence, zero per-message signing).
 
 ## Contribution Guidelines
 
-Contributions are welcome\! To contribute to this repository:
+Contributions are welcome! To contribute to this repository:
 
 1.  Fork the repository.
 2.  Create a new branch for your feature or bug fix: `git checkout -b feature/your-feature-name` or `git checkout -b fix/bug-fix-name`.
@@ -267,7 +261,7 @@ This project is licensed under the Apache 2.0 License - see the [LICENSE.md](LIC
 
 -----
 
-**Project Status: Under Development**
+**Project Status: Active Beta (Live in Production)**
 
-This project is currently under active development and is not yet feature-complete. Expect changes and updates as development progresses.
+Lobby is running in production at [`https://lobby.serializer.ca/`](https://lobby.serializer.ca/) and powers live apps including Voice, PuttPutt, and Wormy. Core auth, rooms, WebRTC mesh, shared state, voice/video, and deterministic test coverage are implemented; cross-server federation and external identity providers are under consideration for future milestones (see [`docs/PLAN.md`](docs/PLAN.md)).
 
