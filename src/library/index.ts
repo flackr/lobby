@@ -943,6 +943,7 @@ export class LobbyRoom {
     }) => Promise<MediaStreamLike>;
     createAudioContext?: () => AudioContextLike;
     leaveRoomHttp?: () => Promise<void>;
+    onLeave?: () => void;
     earlyMessages?: string[];
     detachEarlyBuffer?: () => void;
   }) {
@@ -1002,6 +1003,9 @@ export class LobbyRoom {
         ? (navigator.wakeLock as unknown as WakeLockLike)
         : null);
     this.#leaveRoomHttp = params.leaveRoomHttp ?? null;
+    if (params.onLeave) {
+      this.#leaveListeners.add(params.onLeave);
+    }
     this.#peerPingIntervalMs = params.peerPingIntervalMs;
     this.#maxPeerPingBytes = params.maxPeerPingBytes;
     this.#autoBroadcasterElection = params.autoBroadcasterElection;
@@ -1163,6 +1167,23 @@ export class LobbyRoom {
       }
       if ('__lobbyRoomMeta' in data) {
         this.#handleRoomMetaMessage(fromClientId, data);
+        return;
+      }
+      if (
+        '__lobbyPeerProfile' in data &&
+        (data as { __lobbyPeerProfile?: string }).__lobbyPeerProfile ===
+          'updated'
+      ) {
+        const sender = this.#mesh.getPeerEntry(fromClientId);
+        if (!sender) {
+          return;
+        }
+        const sanitized = this.#sanitizeProfileUpdate(
+          data as { preferredColor?: unknown; avatar?: unknown }
+        );
+        if (sanitized) {
+          this.#applyPeerProfileUpdate(sender.userId, sanitized);
+        }
         return;
       }
       if (
@@ -2051,6 +2072,76 @@ export class LobbyRoom {
     if (emit) {
       this.#emitMembersChange();
     }
+  }
+
+  /**
+   * Updates this client's local member entry and broadcasts the validated
+   * appearance update (`preferredColor`, `avatar`) directly to connected peers
+   * over the P2P mesh. Called automatically by `LobbyClient.refreshProfile()`.
+   */
+  notifyProfileUpdated(profile: {
+    preferredColor?: string | null;
+    avatar?: AvatarConfig | null;
+  }): void {
+    if (this.#left) return;
+    const sanitized = this.#sanitizeProfileUpdate(profile);
+    if (!sanitized) return;
+    this.#applyPeerProfileUpdate(this.#userId, sanitized);
+    this.#mesh.broadcast('eventual', {
+      __lobbyPeerProfile: 'updated',
+      ...sanitized,
+    });
+  }
+
+  #sanitizeProfileUpdate(raw: {
+    preferredColor?: unknown;
+    avatar?: unknown;
+  }): { preferredColor?: string | null; avatar?: AvatarConfig | null } | null {
+    const out: { preferredColor?: string | null; avatar?: AvatarConfig | null } =
+      {};
+    let hasField = false;
+    if ('preferredColor' in raw && raw.preferredColor !== undefined) {
+      if (raw.preferredColor === null) {
+        out.preferredColor = null;
+        hasField = true;
+      } else if (typeof raw.preferredColor === 'string') {
+        const normalized = normalizeHexColor(raw.preferredColor);
+        if (!normalized) return null;
+        out.preferredColor = normalized;
+        hasField = true;
+      } else {
+        return null;
+      }
+    }
+    if ('avatar' in raw && raw.avatar !== undefined) {
+      if (raw.avatar === null) {
+        out.avatar = null;
+        hasField = true;
+      } else {
+        const validated = validateAvatarConfig(raw.avatar);
+        if (!validated.ok) return null;
+        out.avatar = validated.value;
+        hasField = true;
+      }
+    }
+    return hasField ? out : null;
+  }
+
+  #applyPeerProfileUpdate(
+    userId: number,
+    profile: { preferredColor?: string | null; avatar?: AvatarConfig | null }
+  ): void {
+    this.#mesh.updatePeerProfile(userId, profile);
+    const existing = this.#members.get(userId);
+    if (existing) {
+      if (profile.preferredColor !== undefined) {
+        existing.preferredColor = profile.preferredColor;
+      }
+      if (profile.avatar !== undefined) {
+        existing.avatar = profile.avatar;
+      }
+    }
+    this.#emitMembersChange();
   }
 
   #emitMembersChange(): void {
@@ -4599,6 +4690,7 @@ export class LobbyClient {
 
   #session: AuthTokenResponse | null = null;
   #privateKey: CryptoKey | null = null;
+  #activeRooms: Set<LobbyRoom> = new Set();
 
   constructor(config: LobbyClientConfig) {
     this.#serverUrl = config.serverUrl.replace(/\/$/, '');
@@ -5207,6 +5299,78 @@ export class LobbyClient {
   }
 
   /**
+   * Refreshes the signed-in user's profile (`alias`, `preferred_color`, `avatar`)
+   * from `/api/userinfo`, updates the cached session, and notifies peers in any
+   * currently joined rooms over P2P data channels when appearance changed.
+   */
+  async refreshProfile(
+    options: {
+      storage?: StorageLike;
+      keyStore?: KeyStoreLike;
+      /** Set `false` to skip broadcasting to active rooms over P2P (default `true`). */
+      broadcast?: boolean;
+    } = {}
+  ): Promise<AuthTokenResponse['user'] | null> {
+    const current = this.#session;
+    if (!current) return null;
+    const resp = await this.#fetch(`${this.#serverUrl}/api/userinfo`, {
+      headers: { Authorization: `Bearer ${current.token}` },
+    });
+    if (!resp.ok) {
+      return null;
+    }
+    const userInfo = (await resp.json().catch(() => null)) as {
+      id?: number;
+      username?: string;
+      alias?: string;
+      preferred_color?: string | null;
+      avatar?: AvatarConfig | null;
+      user?: {
+        id?: number;
+        username?: string;
+        alias?: string;
+        preferred_color?: string | null;
+        avatar?: AvatarConfig | null;
+      };
+    } | null;
+    const infoUser = userInfo?.user ?? userInfo;
+    if (!infoUser || typeof infoUser.id !== 'number') {
+      return null;
+    }
+    const nextUser: AuthTokenResponse['user'] = {
+      id: infoUser.id,
+      username: infoUser.username ?? current.user.username,
+      alias: infoUser.alias ?? current.user.alias,
+      preferred_color:
+        infoUser.preferred_color !== undefined
+          ? (infoUser.preferred_color ?? null)
+          : (current.user.preferred_color ?? null),
+      avatar:
+        infoUser.avatar !== undefined
+          ? (infoUser.avatar ?? null)
+          : (current.user.avatar ?? null),
+    };
+    const appearanceChanged =
+      (current.user.preferred_color ?? null) !==
+        (nextUser.preferred_color ?? null) ||
+      JSON.stringify(current.user.avatar ?? null) !==
+        JSON.stringify(nextUser.avatar ?? null);
+    this.#session = { ...current, user: nextUser };
+    if (this.#persistSession) {
+      this.saveSession(options.storage, options.keyStore);
+    }
+    if (options.broadcast !== false && appearanceChanged) {
+      for (const room of this.#activeRooms) {
+        room.notifyProfileUpdated({
+          preferredColor: nextUser.preferred_color ?? null,
+          avatar: nextUser.avatar ?? null,
+        });
+      }
+    }
+    return nextUser;
+  }
+
+  /**
    * Logs out the current session: clears local credentials, deletes the stored
    * non-extractable key, and revokes the delegated bearer token on the Lobby
    * server (unless `revokeRemote: false`).
@@ -5590,7 +5754,7 @@ export class LobbyClient {
     }
     const clientTurnScope = options.turnScope ?? this.#turnScope;
 
-    return new LobbyRoom({
+    const room = new LobbyRoom({
       ws,
       wsBaseUrl: this.#serverUrl.replace(/^http/, 'ws'),
       token: session.token,
@@ -5650,10 +5814,15 @@ export class LobbyClient {
       getDisplayMedia: this.#getDisplayMedia,
       createAudioContext: this.#createAudioContext,
       leaveRoomHttp: () => this.leaveRoom(joined.room.id),
+      onLeave: () => {
+        this.#activeRooms.delete(room);
+      },
       earlyMessages,
       detachEarlyBuffer: () => {
         ws.removeEventListener('message', bufferEarlyMessage);
       },
     });
+    this.#activeRooms.add(room);
+    return room;
   }
 }

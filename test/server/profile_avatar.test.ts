@@ -313,4 +313,159 @@ describe('profile preferred colour, parametric avatar, and sessions management',
       await server.close();
     }
   });
+
+  test('client.refreshProfile() broadcasts validated avatar and preferredColor changes over P2P to all room peers (including broadcasterOnlyWs)', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world);
+    const address = await server.listen();
+
+    try {
+      const aliceBrowser = world.createClient({ ip: '10.88.3.1' });
+      const bobBrowser = world.createClient({ ip: '10.88.3.2' });
+      const cathyBrowser = world.createClient({ ip: '10.88.3.3' });
+
+      await registerUser(aliceBrowser, address, 'live-av-alice', 'Alice');
+      await registerUser(bobBrowser, address, 'live-av-bob', 'Bob');
+      await registerUser(cathyBrowser, address, 'live-av-cathy', 'Cathy');
+
+      const redirectUri = 'https://voice.example.test/callback';
+      const makeGameClient = (browser: MockClient) =>
+        new LobbyClient({
+          serverUrl: address,
+          baseUrl: 'https://voice.example.test',
+          clock: clock.api(),
+          fetch: browser.fetch.bind(browser),
+          WebSocket: browser.WebSocket,
+          RTCPeerConnection: browser.RTCPeerConnection,
+          persistSession: false,
+          broadcasterOnlyWs: true,
+        });
+
+      const aliceGame = makeGameClient(aliceBrowser);
+      const bobGame = makeGameClient(bobBrowser);
+      const cathyGame = makeGameClient(cathyBrowser);
+
+      await authorizeGameClient(aliceBrowser, address, aliceGame, redirectUri);
+      await authorizeGameClient(bobBrowser, address, bobGame, redirectUri);
+      await authorizeGameClient(cathyBrowser, address, cathyGame, redirectUri);
+
+      const created = await aliceGame.createRoom({
+        name: 'Voice Hangout',
+        visibility: 'public',
+      });
+
+      const aliceRoom = await aliceGame.joinRoom({ roomId: created.id });
+      const bobRoom = await bobGame.joinRoom({ roomId: created.id });
+      const cathyRoom = await cathyGame.joinRoom({ roomId: created.id });
+      await Promise.all([
+        aliceRoom.mesh.waitForPeers([bobRoom.clientId, cathyRoom.clientId]),
+        bobRoom.mesh.waitForPeers([aliceRoom.clientId, cathyRoom.clientId]),
+        cathyRoom.mesh.waitForPeers([aliceRoom.clientId, bobRoom.clientId]),
+      ]);
+      await clock.advanceUntilIdle();
+
+      expect(aliceRoom.isBroadcaster).toBe(true);
+      expect(bobRoom.isBroadcaster).toBe(false);
+      expect(cathyRoom.isBroadcaster).toBe(false);
+
+      let aliceMemberUpdates = 0;
+      let bobMemberUpdates = 0;
+      let cathyMemberUpdates = 0;
+      aliceRoom.onMembersChange(() => aliceMemberUpdates++);
+      bobRoom.onMembersChange(() => bobMemberUpdates++);
+      cathyRoom.onMembersChange(() => cathyMemberUpdates++);
+
+      const updatedBobAvatar: ParametricAvatarConfig = {
+        ...createDefaultAvatar(),
+        hair: 'curly',
+        hairColor: '#1e293b',
+        glasses: 'square',
+        hat: 'crown',
+      };
+
+      // Bob edits his avatar on Lobby in another tab while in the room
+      const patchResp = await bobBrowser.fetch(`${address}/api/user/profile`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferredColor: '#14b8a6',
+          avatar: updatedBobAvatar,
+        }),
+      });
+      expect(patchResp.status).toBe(200);
+
+      // Returning to the Voice tab calls bobGame.refreshProfile(), which updates
+      // Bob's local session/room and broadcasts his new appearance over P2P
+      const refreshedBob = await bobGame.refreshProfile();
+      expect(refreshedBob?.preferred_color).toBe('#14b8a6');
+      expect(refreshedBob?.avatar?.hat).toBe('crown');
+      await clock.advanceBy(200);
+      await clock.advanceUntilIdle();
+
+      const bobUserId = bobGame.session!.user.id;
+      const aliceUserId = aliceGame.session!.user.id;
+
+      // Bob's local room member & session reflect the update immediately
+      expect(bobMemberUpdates).toBeGreaterThan(0);
+      expect(bobRoom.getMember(bobUserId)?.preferredColor).toBe('#14b8a6');
+      expect(bobRoom.getMember(bobUserId)?.avatar?.hat).toBe('crown');
+
+      // Alice (broadcaster) and Cathy (detached broadcasterOnlyWs peer) both received it over P2P
+      expect(aliceMemberUpdates).toBeGreaterThan(0);
+      expect(aliceRoom.getMember(bobUserId)?.preferredColor).toBe('#14b8a6');
+      expect(aliceRoom.getMember(bobUserId)?.avatar?.hat).toBe('crown');
+      expect(
+        aliceRoom.getPeers().find((p) => p.userId === bobUserId)?.avatar?.glasses
+      ).toBe('square');
+
+      expect(cathyMemberUpdates).toBeGreaterThan(0);
+      expect(cathyRoom.getMember(bobUserId)?.preferredColor).toBe('#14b8a6');
+      expect(cathyRoom.getMember(bobUserId)?.avatar?.hat).toBe('crown');
+      expect(
+        cathyRoom.getPeers().find((p) => p.userId === bobUserId)?.avatar?.hair
+      ).toBe('curly');
+
+      // A malicious peer cannot spoof another user's avatar or send invalid avatar data over P2P
+      bobRoom.mesh.broadcast('eventual', {
+        __lobbyPeerProfile: 'updated',
+        userId: aliceUserId,
+        preferredColor: 'not-a-hex-color',
+        avatar: { headShape: 'triangle' },
+      });
+      await clock.advanceBy(100);
+      await clock.advanceUntilIdle();
+      expect(cathyRoom.getMember(aliceUserId)?.preferredColor).toBeNull();
+      expect(cathyRoom.getMember(bobUserId)?.preferredColor).toBe('#14b8a6');
+      expect(cathyRoom.getMember(bobUserId)?.avatar?.hat).toBe('crown');
+
+      await aliceRoom.leave();
+      await bobRoom.leave();
+      await cathyRoom.leave();
+
+      // Outside a room, refreshProfile() still refreshes local session cleanly
+      const nextAliceAvatar: ParametricAvatarConfig = {
+        ...createDefaultAvatar(),
+        hat: 'halo',
+      };
+      const alicePatch = await aliceBrowser.fetch(
+        `${address}/api/user/profile`,
+        {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            preferredColor: '#eab308',
+            avatar: nextAliceAvatar,
+          }),
+        }
+      );
+      expect(alicePatch.status).toBe(200);
+
+      const refreshed = await aliceGame.refreshProfile();
+      expect(refreshed?.preferred_color).toBe('#eab308');
+      expect(refreshed?.avatar?.hat).toBe('halo');
+      expect(aliceGame.session?.user.avatar?.hat).toBe('halo');
+    } finally {
+      await server.close();
+    }
+  });
 });

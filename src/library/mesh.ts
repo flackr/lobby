@@ -506,6 +506,31 @@ export class PeerMesh {
     return Array.from(this.#directory.values());
   }
 
+  updatePeerProfile(
+    userId: number,
+    profile: {
+      alias?: string;
+      preferredColor?: string | null;
+      avatar?: PeerDirectoryEntry['avatar'];
+    }
+  ): boolean {
+    let updated = false;
+    for (const entry of this.#directory.values()) {
+      if (entry.userId !== userId) continue;
+      if (profile.alias !== undefined) {
+        entry.alias = profile.alias;
+      }
+      if (profile.preferredColor !== undefined) {
+        entry.preferredColor = profile.preferredColor;
+      }
+      if (profile.avatar !== undefined) {
+        entry.avatar = profile.avatar;
+      }
+      updated = true;
+    }
+    return updated;
+  }
+
   getDirectPeerIds(): string[] {
     return Array.from(this.#peers.keys());
   }
