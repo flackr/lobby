@@ -1,3 +1,11 @@
+import {
+  createCurlyHairMesh,
+  createLongHairShellMesh,
+  getCachedPrimitiveMesh,
+  mergeHairWithBangs,
+  type MeshGeometryData,
+} from './avatar_geometry.ts';
+
 export const DEFAULT_PREFERRED_COLOR = '#5b8def';
 export const MOUTH_BLACK_COLOR = '#141820';
 export const PUPIL_BLACK_COLOR = '#111418';
@@ -93,15 +101,22 @@ export type AvatarEyebrowStyle =
 export type AvatarHairStyle =
   | 'none'
   | 'short'
+  | 'messy'
+  | 'swept'
   | 'tuft'
+  | 'straight'
+  | 'wavy'
   | 'curly'
-  | 'long_curly'
-  | 'bob'
-  | 'long'
   | 'ponytail'
   | 'mohawk'
   | 'bun'
   | 'spiky';
+export type AvatarBangsStyle =
+  | 'none'
+  | 'straight'
+  | 'side'
+  | 'curtain'
+  | 'wispy';
 export type AvatarGlassesStyle = 'none' | 'round' | 'square' | 'sunglasses';
 export type AvatarHatStyle =
   | 'none'
@@ -159,15 +174,29 @@ export const VALID_AVATAR_EYEBROW_STYLES: readonly AvatarEyebrowStyle[] = [
 export const VALID_AVATAR_HAIR_STYLES: readonly AvatarHairStyle[] = [
   'none',
   'short',
+  'messy',
+  'swept',
   'tuft',
+  'straight',
+  'wavy',
   'curly',
-  'long_curly',
-  'bob',
-  'long',
   'ponytail',
   'mohawk',
   'bun',
   'spiky',
+];
+export const VALID_AVATAR_BANGS_STYLES: readonly AvatarBangsStyle[] = [
+  'none',
+  'straight',
+  'side',
+  'curtain',
+  'wispy',
+];
+export const HAIR_STYLES_WITH_LENGTH: readonly AvatarHairStyle[] = [
+  'straight',
+  'wavy',
+  'curly',
+  'ponytail',
 ];
 export const VALID_AVATAR_GLASSES_STYLES: readonly AvatarGlassesStyle[] = [
   'none',
@@ -230,6 +259,10 @@ export interface ParametricAvatarConfig {
   beard: AvatarBeardStyle;
   facialHairColor: string | null;
   hair: AvatarHairStyle;
+  /** Hair length in `[0, 1]` (`0` = short/bob, `0.5` = medium/shoulder, `1` = long flowing) for variable-length styles. */
+  hairLength: number;
+  /** Forehead fringe/bangs style (applies whenever `hair !== 'none'`). */
+  bangs: AvatarBangsStyle;
   hairColor: string | null;
   glasses: AvatarGlassesStyle;
   glassesColor: string | null;
@@ -267,6 +300,8 @@ export interface ResolvedParametricAvatar {
   beard: AvatarBeardStyle;
   facialHairColor: string;
   hair: AvatarHairStyle;
+  hairLength: number;
+  bangs: AvatarBangsStyle;
   hairColor: string;
   glasses: AvatarGlassesStyle;
   glassesColor: string;
@@ -299,8 +334,21 @@ export type AvatarPrimitiveShape =
   | 'arch'
   | 'ring'
   | 'bust'
+  | 'head_square'
+  | 'head_capsule'
   | 'haircap'
-  | 'beard';
+  | 'hair_messy'
+  | 'hair_swept'
+  | 'hair_spiky'
+  | 'hair_curly'
+  | 'beard'
+  | 'ponytail'
+  | 'hair_drape_straight'
+  | 'hair_drape_wavy'
+  | 'bangs_straight'
+  | 'bangs_side'
+  | 'bangs_curtain'
+  | 'bangs_wispy';
 
 export type AvatarPartGroup = 'body' | 'head' | 'face';
 
@@ -311,6 +359,8 @@ export interface AvatarMeshPart {
   rotation: [number, number, number];
   scale: [number, number, number];
   color: string;
+  /** Optional custom procedural mesh overriding the default unit `shape` template. */
+  geometry?: MeshGeometryData;
   /** Logical rig group (`'body'`, `'head'`, or `'face'` for expression-animated features). */
   group?: AvatarPartGroup;
   roughness?: number;
@@ -400,6 +450,8 @@ export function createDefaultAvatar(): ParametricAvatarConfig {
     beard: 'none',
     facialHairColor: null,
     hair: 'none',
+    hairLength: 0.5,
+    bangs: 'none',
     hairColor: null,
     glasses: 'none',
     glassesColor: null,
@@ -597,13 +649,43 @@ export function validateAvatarConfig(
     return { ok: false, message: facialHairColor.message };
   }
 
+  // Accept legacy long/bob/long_curly values transparently and map to variable-length canonical styles
+  let resolvedHairRaw = raw.hair;
+  let legacyHairLengthDefault = defaults.hairLength;
+  if (raw.hair === 'bob') {
+    resolvedHairRaw = 'straight';
+    legacyHairLengthDefault = 0.2;
+  } else if (raw.hair === 'long') {
+    resolvedHairRaw = 'straight';
+    legacyHairLengthDefault = 0.6;
+  } else if (raw.hair === 'long_curly') {
+    resolvedHairRaw = 'curly';
+    legacyHairLengthDefault = 0.7;
+  }
   const hair = validateEnum(
-    raw.hair,
+    resolvedHairRaw,
     VALID_AVATAR_HAIR_STYLES,
     defaults.hair,
     'hair'
   );
   if (!hair.ok) return { ok: false, message: hair.message };
+
+  const hairLength = validateRange(
+    raw.hairLength,
+    0,
+    1,
+    legacyHairLengthDefault,
+    'hairLength'
+  );
+  if (!hairLength.ok) return { ok: false, message: hairLength.message };
+
+  const bangs = validateEnum(
+    raw.bangs,
+    VALID_AVATAR_BANGS_STYLES,
+    defaults.bangs,
+    'bangs'
+  );
+  if (!bangs.ok) return { ok: false, message: bangs.message };
 
   const hairColor = validateOptionalColor(raw.hairColor, 'hairColor');
   if (!hairColor.ok) return { ok: false, message: hairColor.message };
@@ -661,6 +743,8 @@ export function validateAvatarConfig(
       beard: beard.value,
       facialHairColor: facialHairColor.value,
       hair: hair.value,
+      hairLength: hairLength.value,
+      bangs: bangs.value,
       hairColor: hairColor.value,
       glasses: glasses.value,
       glassesColor: glassesColor.value,
@@ -711,6 +795,8 @@ export function resolveAvatar(
     beard: cfg.beard,
     facialHairColor: cfg.facialHairColor ?? cfg.hairColor ?? autoHair,
     hair: cfg.hair,
+    hairLength: cfg.hairLength,
+    bangs: cfg.bangs,
     hairColor: cfg.hairColor ?? autoHair,
     glasses: cfg.glasses,
     glassesColor: cfg.glassesColor ?? '#1f2937',
@@ -798,8 +884,25 @@ function headFrontZ(
   const nx = Math.min(0.95, Math.abs(x) / Math.max(0.01, rx));
   const ny = Math.min(0.95, Math.abs(y) / Math.max(0.01, ry));
   if (shape === 'square') {
-    const k = Math.max(0, 1 - 0.16 * nx * nx - 0.16 * ny * ny);
-    return rz * Math.sqrt(k);
+    const tJaw = Math.min(1, Math.max(0, (0.32 - y / Math.max(0.01, ry)) / 0.5));
+    const jawWeight = tJaw * tJaw * (3 - 2 * tJaw);
+    const p = 2.0 + 1.15 * jawWeight;
+    const radY = Math.sqrt(Math.max(0.05, 1 - ny * ny));
+    const jawFull = 1 + 0.075 * jawWeight * Math.pow(radY, 1.2) - 0.015 * (1 - jawWeight);
+    const effR = radY * jawFull;
+    const nxScaled = Math.min(0.95, nx / Math.max(0.05, effR));
+    const nz = Math.pow(Math.max(0.05, 1 - Math.pow(nxScaled, p)), 1 / p);
+    return rz * effR * nz;
+  }
+  if (shape === 'capsule') {
+    const yNorm = y / Math.max(0.01, ry);
+    const tMid = Math.min(1, Math.max(0, (0.28 - yNorm) / 0.42));
+    const lowerWeight = tMid * tMid * (3 - 2 * tMid);
+    const sphereR = Math.sqrt(Math.max(0.05, 1 - ny * ny));
+    const pillR = Math.pow(Math.max(0.05, 1 - Math.pow(ny, 2.55)), 1 / 2.55);
+    const rHoriz = (sphereR * (1 - lowerWeight) + pillR * lowerWeight) * (1 - 0.015 * (1 - lowerWeight));
+    const nz = Math.sqrt(Math.max(0.05, rHoriz * rHoriz - nx * nx));
+    return rz * nz;
   }
   const rad = Math.max(0.05, 1 - nx * nx - ny * ny);
   return rz * Math.sqrt(rad);
@@ -829,26 +932,17 @@ export function buildAvatarParts(
   if (r.headShape === 'square') {
     parts.push({
       id: 'head-main',
-      shape: 'box',
+      shape: 'head_square',
       position: [0, centerY, 0],
       rotation: [0, 0, 0],
-      scale: [rx * 1.82, ry * 1.82, rz * 1.82],
-      color: r.headColor,
-      roughness: 0.62,
-    });
-    parts.push({
-      id: 'head-crown',
-      shape: 'sphere',
-      position: [0, centerY + ry * 0.22, 0],
-      rotation: [0, 0, 0],
-      scale: [rx * 0.95, ry * 0.78, rz * 0.93],
+      scale: [rx, ry, rz],
       color: r.headColor,
       roughness: 0.62,
     });
   } else if (r.headShape === 'capsule') {
     parts.push({
       id: 'head-main',
-      shape: 'capsule',
+      shape: 'head_capsule',
       position: [0, centerY, 0],
       rotation: [0, 0, 0],
       scale: [rx, ry, rz],
@@ -859,9 +953,9 @@ export function buildAvatarParts(
     parts.push({
       id: 'head-upper',
       shape: 'sphere',
-      position: [0, centerY + ry * 0.14, 0],
+      position: [0, centerY + ry * 0.12, 0],
       rotation: [0, 0, 0],
-      scale: [rx * 0.86, ry * 0.86, rz * 0.88],
+      scale: [rx * 0.9, ry * 0.88, rz * 0.9],
       color: r.headColor,
       roughness: 0.6,
     });
@@ -1227,6 +1321,8 @@ export function buildAvatarParts(
 
     if (r.beard !== 'none') {
       const stubbleColor = mixHexColors(r.headColor, fhColor, 0.38);
+      const jawFit =
+        r.headShape === 'square' ? 1.075 : r.headShape === 'capsule' ? 1.03 : 1.0;
       if (r.beard === 'stubble') {
         // Front-only sculpted stubble shell hugging cheeks, jawline & chin (back of head stays clear!)
         parts.push({
@@ -1234,7 +1330,7 @@ export function buildAvatarParts(
           shape: 'beard',
           position: [0, centerY, 0],
           rotation: [0, 0, 0],
-          scale: [rx * 1.008, ry * 1.008, rz * 1.012],
+          scale: [rx * 1.008 * jawFit, ry * 1.008, rz * 1.012 * jawFit],
           color: stubbleColor,
           roughness: 0.92,
         });
@@ -1266,7 +1362,7 @@ export function buildAvatarParts(
           shape: 'beard',
           position: [0, centerY, 0],
           rotation: [0, 0, 0],
-          scale: [rx * 1.032, ry * 1.035, rz * 1.045],
+          scale: [rx * 1.032 * jawFit, ry * 1.035, rz * 1.045 * jawFit],
           color: fhColor,
           roughness: 0.86,
         });
@@ -1277,7 +1373,7 @@ export function buildAvatarParts(
           shape: 'beard',
           position: [0, centerY - 0.01, 0.01],
           rotation: [0, 0, 0],
-          scale: [rx * 1.035, ry * 1.045, rz * 1.05],
+          scale: [rx * 1.035 * jawFit, ry * 1.045, rz * 1.05 * jawFit],
           color: fhColor,
           roughness: 0.88,
         });
@@ -1503,78 +1599,61 @@ export function buildAvatarParts(
     }
   }
 
-  // 6. Hair (seamless sculpted haircap shell + lush curly & long_curly + sleek bob/long/ponytail/spiky!)
+  // 6. Hair (seamless sculpted haircap + variable-length straight/wavy/curly/ponytail + short styled cuts + configurable bangs!)
   if (r.hair !== 'none') {
-    const topY = centerY + ry;
+    const isPear = r.headShape === 'pear';
+    const crownY = isPear ? centerY + ry * 0.1 : centerY;
+    const crownRx = isPear ? rx * 0.93 : rx;
+    const crownRy = isPear ? ry * 0.9 : ry;
+    const crownRz = isPear ? rz * 0.93 : rz;
+    const topY = crownY + crownRy;
+    const len = clampNumber(r.hairLength, 0, 1);
+    let mainHairPart: AvatarMeshPart | null = null;
     const addHairCap = (id: string, scaleMul = 1.055) => {
-      parts.push({
+      const part: AvatarMeshPart = {
         id,
         shape: 'haircap',
-        position: [0, centerY, 0],
+        position: [0, crownY, 0],
         rotation: [0, 0, 0],
-        scale: [rx * scaleMul, ry * scaleMul, rz * scaleMul],
+        scale: [crownRx * scaleMul, crownRy * scaleMul, crownRz * scaleMul],
         color: r.hairColor,
         roughness: 0.78,
-      });
-    };
-
-    const addCurlyCrown = (prefix: string) => {
-      // Strictly inner anti-gap core smaller than the curls so it NEVER protrudes outside!
-      parts.push({
-        id: `${prefix}-core`,
-        shape: 'sphere',
-        position: [0, centerY + ry * 0.12, -rz * 0.12],
-        rotation: [0, 0, 0],
-        scale: [rx * 0.94, ry * 0.9, rz * 0.94],
-        color: r.hairColor,
-        roughness: 0.86,
-      });
-      // Overlapping curls wrapping crown, forehead hairline (above brows), sides, and nape
-      const puffs: [number, number, number, number][] = [
-        // Crown & forehead rim
-        [0, topY + 0.02, 0.0, 0.23],
-        [-0.22, topY - 0.02, 0.08, 0.21],
-        [0.22, topY - 0.02, 0.08, 0.21],
-        [0, topY - 0.04, 0.25, 0.19],
-        [-0.22, topY - 0.1, 0.26, 0.18],
-        [0.22, topY - 0.1, 0.26, 0.18],
-        // Upper temples & sides
-        [-rx * 0.76, centerY + ry * 0.56, 0.04, 0.21],
-        [rx * 0.76, centerY + ry * 0.56, 0.04, 0.21],
-        [-rx * 0.9, centerY + ry * 0.22, -0.06, 0.21],
-        [rx * 0.9, centerY + ry * 0.22, -0.06, 0.21],
-        [-rx * 0.84, centerY - ry * 0.14, -0.18, 0.2],
-        [rx * 0.84, centerY - ry * 0.14, -0.18, 0.2],
-        // Back crown, mid-back & lower nape (covering every inch of the back!)
-        [0, topY - 0.06, -rz * 0.42, 0.24],
-        [-rx * 0.48, centerY + ry * 0.54, -rz * 0.42, 0.22],
-        [rx * 0.48, centerY + ry * 0.54, -rz * 0.42, 0.22],
-        [0, centerY + ry * 0.18, -rz * 0.82, 0.24],
-        [-rx * 0.52, centerY + ry * 0.14, -rz * 0.72, 0.22],
-        [rx * 0.52, centerY + ry * 0.14, -rz * 0.72, 0.22],
-        [0, centerY - ry * 0.22, -rz * 0.82, 0.23],
-        [-rx * 0.48, centerY - ry * 0.24, -rz * 0.68, 0.21],
-        [rx * 0.48, centerY - ry * 0.24, -rz * 0.68, 0.21],
-        [0, centerY - ry * 0.52, -rz * 0.66, 0.19],
-        [-rx * 0.42, centerY - ry * 0.48, -rz * 0.54, 0.18],
-        [rx * 0.42, centerY - ry * 0.48, -rz * 0.54, 0.18],
-      ];
-      puffs.forEach(([px, py, pz, rad], idx) => {
-        parts.push({
-          id: `${prefix}-puff-${idx}`,
-          shape: 'sphere',
-          position: [px, py, pz],
-          rotation: [0, 0, 0],
-          scale: [rad, rad, rad],
-          color: r.hairColor,
-          roughness: 0.86,
-        });
-      });
+      };
+      parts.push(part);
+      mainHairPart = part;
     };
 
     if (r.hair === 'short') {
       // Single seamless sculpted haircap (clean curved forehead hairline, smooth nape wrap!)
       addHairCap('hair-cap', 1.055);
+    } else if (r.hair === 'messy') {
+      // Single merged mesh: haircap + ~46 small evenly distributed tousled Fibonacci locks (1 draw call!)
+      const capMul = 1.055;
+      const part: AvatarMeshPart = {
+        id: 'hair-messy-shell',
+        shape: 'hair_messy',
+        position: [0, crownY, 0],
+        rotation: [0, 0, 0],
+        scale: [crownRx * capMul, crownRy * capMul, crownRz * capMul],
+        color: r.hairColor,
+        roughness: 0.82,
+      };
+      parts.push(part);
+      mainHairPart = part;
+    } else if (r.hair === 'swept') {
+      // Single merged mesh: haircap + continuous sculpted side-swept quiff wave (1 draw call!)
+      const capMul = 1.055;
+      const part: AvatarMeshPart = {
+        id: 'hair-swept-shell',
+        shape: 'hair_swept',
+        position: [0, crownY, 0],
+        rotation: [0, 0, 0],
+        scale: [crownRx * capMul, crownRy * capMul, crownRz * capMul],
+        color: r.hairColor,
+        roughness: 0.74,
+      };
+      parts.push(part);
+      mainHairPart = part;
     } else if (r.hair === 'tuft') {
       parts.push({
         id: 'hair-tuft-1',
@@ -1604,113 +1683,80 @@ export function buildAvatarParts(
         roughness: 0.78,
       });
     } else if (r.hair === 'curly') {
-      addCurlyCrown('hair-curly');
-    } else if (r.hair === 'long_curly') {
-      addCurlyCrown('hair-lcurly');
-      // Cascading curly side & back locks flowing down around the cheeks & shoulders
-      const cascades: [number, number, number, number][] = [
-        // Side locks stepping down along left & right
-        [-rx * 0.94, centerY - ry * 0.44, -0.08, 0.2],
-        [rx * 0.94, centerY - ry * 0.44, -0.08, 0.2],
-        [-rx * 0.96, centerY - ry * 0.78, -0.1, 0.2],
-        [rx * 0.96, centerY - ry * 0.78, -0.1, 0.2],
-        [-rx * 0.9, centerY - ry * 1.12, -0.14, 0.185],
-        [rx * 0.9, centerY - ry * 1.12, -0.14, 0.185],
-        // Back cascade down behind the neck & upper back
-        [0, centerY - ry * 0.84, -rz * 0.72, 0.23],
-        [-rx * 0.54, centerY - ry * 0.82, -rz * 0.58, 0.21],
-        [rx * 0.54, centerY - ry * 0.82, -rz * 0.58, 0.21],
-        [0, centerY - ry * 1.16, -rz * 0.68, 0.21],
-        [-rx * 0.5, centerY - ry * 1.14, -rz * 0.54, 0.195],
-        [rx * 0.5, centerY - ry * 1.14, -rz * 0.54, 0.195],
-      ];
-      cascades.forEach(([px, py, pz, rad], idx) => {
-        parts.push({
-          id: `hair-lcurly-drop-${idx}`,
-          shape: 'sphere',
-          position: [px, py, pz],
-          rotation: [0, 0, 0],
-          scale: [rad, rad, rad],
-          color: r.hairColor,
-          roughness: 0.86,
-        });
-      });
-    } else if (r.hair === 'bob') {
-      // Seamless sculpted haircap + sleek cheek-hugging bob curving gently inward toward the jaw
-      addHairCap('hair-bob-top', 1.07);
-      for (const side of [-1, 1] as const) {
-        parts.push({
-          id: `hair-bob-${side < 0 ? 'l' : 'r'}`,
-          shape: 'capsule',
-          position: [side * (rx * 0.8), centerY - ry * 0.2, -0.07],
-          rotation: [0, 0, side * 0.14],
-          scale: [0.18, ry * 0.66, 0.34],
-          color: r.hairColor,
-          roughness: 0.75,
-        });
-      }
-      parts.push({
-        id: 'hair-bob-back',
-        shape: 'sphere',
-        position: [0, centerY - ry * 0.24, -rz * 0.46],
+      // Single merged sculpted curly-hair shell (crown + variable-length billowy curls, 1 draw call!)
+      const capMul = 1.05;
+      const dropRatio =
+        (ry * (0.68 + len * 1.48)) / Math.max(0.01, crownRy * capMul);
+      const shellScaleX = isPear
+        ? Math.max(crownRx, rx * 0.96) * capMul
+        : crownRx * capMul;
+      const shellScaleZ = isPear
+        ? Math.max(crownRz, rz * 0.95) * capMul
+        : crownRz * capMul;
+      const part: AvatarMeshPart = {
+        id: 'hair-curly-shell',
+        shape: 'hair_curly',
+        geometry: createCurlyHairMesh(len, dropRatio),
+        position: [0, crownY, 0],
         rotation: [0, 0, 0],
-        scale: [rx * 0.94, ry * 0.66, rz * 0.58],
+        scale: [shellScaleX, crownRy * capMul, shellScaleZ],
         color: r.hairColor,
-        roughness: 0.75,
-      });
-    } else if (r.hair === 'long') {
-      addHairCap('hair-long-top', 1.07);
-      for (const side of [-1, 1] as const) {
-        parts.push({
-          id: `hair-long-${side < 0 ? 'l' : 'r'}`,
-          shape: 'capsule',
-          position: [side * (rx * 0.82), centerY - ry * 0.56, -0.12],
-          rotation: [0, 0, side * 0.04],
-          scale: [0.2, ry * 1.08, 0.32],
-          color: r.hairColor,
-          roughness: 0.75,
-        });
-      }
-      parts.push({
-        id: 'hair-long-back',
-        shape: 'capsule',
-        position: [0, centerY - ry * 0.58, -rz * 0.62],
+        roughness: 0.86,
+      };
+      parts.push(part);
+      mainHairPart = part;
+    } else if (r.hair === 'straight' || r.hair === 'wavy') {
+      const isWavy = r.hair === 'wavy';
+      const capMul = isWavy ? 1.075 : 1.065;
+      // Single unified, seamless crown + falling hair curtain mesh (ZERO crease, 1 draw call!)
+      const dropRatio = (ry * (0.86 + len * 1.32)) / Math.max(0.01, crownRy * capMul);
+      const shellScaleX = isPear
+        ? Math.max(crownRx, rx * 0.96) * capMul
+        : crownRx * capMul;
+      const shellScaleZ = isPear
+        ? Math.max(crownRz, rz * 0.95) * capMul
+        : crownRz * capMul;
+      const part: AvatarMeshPart = {
+        id: `hair-${r.hair}-shell`,
+        shape: isWavy ? 'hair_drape_wavy' : 'hair_drape_straight',
+        geometry: createLongHairShellMesh(isWavy, dropRatio),
+        position: [0, crownY, 0],
         rotation: [0, 0, 0],
-        scale: [rx * 0.92, ry * 1.06, rz * 0.44],
+        scale: [shellScaleX, crownRy * capMul, shellScaleZ],
         color: r.hairColor,
-        roughness: 0.75,
-      });
+        roughness: isWavy ? 0.78 : 0.72,
+      };
+      parts.push(part);
+      mainHairPart = part;
     } else if (r.hair === 'ponytail') {
-      addHairCap('hair-pony-top', 1.06);
+      const capMul = 1.06;
+      addHairCap('hair-pony-top', capMul);
       const tieColor = mixHexColors(r.shirtColor, '#ffffff', 0.28);
+      // Natural mid-back ponytail placement; hair tie sits cleanly behind the skull and tilts
+      // NEGATIVE around X so its top clears the haircap and wraps 360° around the pinched tail neck!
+      const tieY = crownY - crownRy * 0.08;
+      const tieZ = -crownRz * capMul * 1.015 - 0.04;
       parts.push({
         id: 'hair-pony-tie',
         shape: 'torus',
-        position: [0, centerY + ry * 0.08, -rz * 1.02],
-        rotation: [0.25, 0, 0],
-        scale: [0.11, 0.11, 0.16],
+        position: [0, tieY, tieZ],
+        rotation: [-0.42, 0, 0],
+        scale: [0.095, 0.095, 0.145],
         color: tieColor,
         roughness: 0.6,
       });
-      // Smooth continuous curved swooping ponytail (overlapping tapering spheres along a smooth arc!)
-      const tailNodes: [number, number, number, number][] = [
-        [0, centerY + ry * 0.04, -rz * 1.12, 0.145],
-        [0, centerY - ry * 0.12, -rz * 1.24, 0.16],
-        [0, centerY - ry * 0.32, -rz * 1.32, 0.155],
-        [0, centerY - ry * 0.54, -rz * 1.34, 0.138],
-        [0, centerY - ry * 0.74, -rz * 1.31, 0.112],
-        [0, centerY - ry * 0.92, -rz * 1.26, 0.082],
-      ];
-      tailNodes.forEach(([px, py, pz, rad], idx) => {
-        parts.push({
-          id: `hair-pony-seg-${idx}`,
-          shape: 'sphere',
-          position: [px, py, pz],
-          rotation: [0, 0, 0],
-          scale: [rad * 1.08, rad * 1.22, rad],
-          color: r.hairColor,
-          roughness: 0.76,
-        });
+      // Single smooth sculpted curved ponytail passing straight through the hair tie center!
+      const tailLen = ry * (0.82 + len * 1.48);
+      const tailWidth = 0.88 + len * 0.18;
+      const tailDepth = 0.82 + len * 0.24;
+      parts.push({
+        id: 'hair-pony-tail',
+        shape: 'ponytail',
+        position: [0, tieY, tieZ],
+        rotation: [0, 0, 0],
+        scale: [tailWidth, tailLen, tailDepth],
+        color: r.hairColor,
+        roughness: 0.74,
       });
     } else if (r.hair === 'mohawk') {
       // Swept center crest starting at the upper forehead (+0.38 rad) and flowing BACKWARD to the nape (-1.45 rad)
@@ -1753,30 +1799,50 @@ export function buildAvatarParts(
         roughness: 0.76,
       });
     } else if (r.hair === 'spiky') {
-      // Seamless sculpted haircap + bold dynamic spikes rooted deeply inside the crown
-      addHairCap('hair-spiky-base', 1.045);
-      const spikes: [number, number, number, number, number, number, number][] = [
-        [0, topY + 0.1, 0.08, 0.22, 0, 0.21, 0.42],
-        [-0.22, topY + 0.02, 0.08, 0.18, 0.56, 0.2, 0.4],
-        [0.22, topY + 0.02, 0.08, 0.18, -0.56, 0.2, 0.4],
-        [0, topY + 0.05, -0.18, -0.42, 0, 0.22, 0.42],
-        [-0.23, topY - 0.03, -0.18, -0.35, 0.54, 0.19, 0.38],
-        [0.23, topY - 0.03, -0.18, -0.35, -0.54, 0.19, 0.38],
-        [-0.36, centerY + ry * 0.64, -0.02, 0.04, 0.92, 0.18, 0.36],
-        [0.36, centerY + ry * 0.64, -0.02, 0.04, -0.92, 0.18, 0.36],
-        [0, centerY + ry * 0.55, -rz * 0.72, -1.0, 0, 0.19, 0.36],
-      ];
-      spikes.forEach(([sx, sy, sz, rxRot, rzRot, width, height], idx) => {
+      // Single merged mesh: haircap + ~38 evenly distributed Fibonacci spikes (1 draw call!)
+      const capMul = 1.05;
+      const part: AvatarMeshPart = {
+        id: 'hair-spiky-shell',
+        shape: 'hair_spiky',
+        position: [0, crownY, 0],
+        rotation: [0, 0, 0],
+        scale: [crownRx * capMul, crownRy * capMul, crownRz * capMul],
+        color: r.hairColor,
+        roughness: 0.76,
+      };
+      parts.push(part);
+      mainHairPart = part;
+    }
+
+    // Configurable forehead bangs: merged directly into the primary hair shell mesh (1 draw call!)
+    // for all crown hairstyles, falling back to a standalone part only for tuft/mohawk.
+    if (r.bangs !== 'none') {
+      const targetPart = mainHairPart as AvatarMeshPart | null;
+      if (targetPart) {
+        const baseGeo =
+          targetPart.geometry ?? getCachedPrimitiveMesh(targetPart.shape);
+        const bangsRadScale = r.hair === 'curly' ? 1.04 : 1.0;
+        targetPart.geometry = mergeHairWithBangs(
+          baseGeo,
+          r.bangs,
+          bangsRadScale
+        );
+      } else {
+        const bangsScale = 1.06;
         parts.push({
-          id: `hair-spike-${idx}`,
-          shape: 'cone',
-          position: [sx, sy, sz],
-          rotation: [rxRot, 0, rzRot],
-          scale: [width, height, width],
+          id: `hair-bangs-${r.bangs}`,
+          shape: `bangs_${r.bangs}`,
+          position: [0, crownY, 0],
+          rotation: [0, 0, 0],
+          scale: [
+            crownRx * bangsScale,
+            crownRy * bangsScale,
+            crownRz * bangsScale,
+          ],
           color: r.hairColor,
           roughness: 0.76,
         });
-      });
+      }
     }
   }
 

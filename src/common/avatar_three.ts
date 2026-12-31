@@ -253,7 +253,15 @@ function getUnitGeometry(
         geo = new THREE.SphereGeometry(0.85, 18, 12);
       }
       break;
+    case 'head_square':
+    case 'head_capsule':
+      geo = new THREE.SphereGeometry(1, 18, 12);
+      break;
     case 'haircap':
+    case 'hair_messy':
+    case 'hair_swept':
+    case 'hair_spiky':
+    case 'hair_curly':
       geo = new THREE.SphereGeometry(
         1,
         20,
@@ -273,6 +281,25 @@ function getUnitGeometry(
         Math.PI,
         Math.PI * 0.58,
         Math.PI * 0.4
+      );
+      break;
+    case 'ponytail':
+    case 'hair_drape_straight':
+    case 'hair_drape_wavy':
+      geo = new THREE.CylinderGeometry(0.6, 0.6, 1, 16);
+      break;
+    case 'bangs_straight':
+    case 'bangs_side':
+    case 'bangs_curtain':
+    case 'bangs_wispy':
+      geo = new THREE.SphereGeometry(
+        1,
+        18,
+        8,
+        0,
+        Math.PI,
+        Math.PI * 0.14,
+        Math.PI * 0.28
       );
       break;
   }
@@ -326,6 +353,7 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
   let neckPivotY = 0;
 
   let staticMaterials: ThreeMaterialLike[] = [];
+  let staticGeometries: ThreeDisposableLike[] = [];
   let faceMaterials: ThreeMaterialLike[] = [];
 
   interface MaterialTransparencyState {
@@ -355,9 +383,27 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
     part: AvatarMeshPart,
     yOffset: number,
     materialBucket: ThreeMaterialLike[],
-    inheritedTransparency?: MaterialTransparencyState
+    inheritedTransparency?: MaterialTransparencyState,
+    geometryBucket?: ThreeDisposableLike[]
   ): ThreeMeshLike => {
-    const geo = getUnitGeometry(THREE, part.shape);
+    let geo: ThreeDisposableLike;
+    if (part.geometry && THREE.BufferGeometry && THREE.BufferAttribute) {
+      const customGeo = new THREE.BufferGeometry();
+      customGeo.setAttribute(
+        'position',
+        new THREE.BufferAttribute(part.geometry.positions, 3)
+      );
+      customGeo.setAttribute(
+        'normal',
+        new THREE.BufferAttribute(part.geometry.normals, 3)
+      );
+      customGeo.setIndex(new THREE.BufferAttribute(part.geometry.indices, 1));
+      customGeo.computeBoundingSphere?.();
+      geometryBucket?.push(customGeo);
+      geo = customGeo;
+    } else {
+      geo = getUnitGeometry(THREE, part.shape);
+    }
     const useLambert =
       options.lowPowerMaterial || !THREE.MeshStandardMaterial;
     const fadeParams: MaterialTransparencyState = opacityControlled
@@ -463,6 +509,10 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
       mat.dispose();
     }
     staticMaterials = [];
+    for (const geo of staticGeometries) {
+      geo.dispose();
+    }
+    staticGeometries = [];
   };
 
   const rebuildFaceOnly = () => {
@@ -503,14 +553,28 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
       const part = parts[i];
       const grp = part.group ?? classifyAvatarPartGroup(part.id);
       if (grp === 'body') {
-        bodyGroup.add(createMeshForPart(part, 0, staticMaterials, inherited));
+        bodyGroup.add(
+          createMeshForPart(
+            part,
+            0,
+            staticMaterials,
+            inherited,
+            staticGeometries
+          )
+        );
       } else if (grp === 'face') {
         faceGroup.add(
           createMeshForPart(part, neckPivotY, faceMaterials, inherited)
         );
       } else {
         headGroup.add(
-          createMeshForPart(part, neckPivotY, staticMaterials, inherited)
+          createMeshForPart(
+            part,
+            neckPivotY,
+            staticMaterials,
+            inherited,
+            staticGeometries
+          )
         );
       }
     }

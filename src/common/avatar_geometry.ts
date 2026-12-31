@@ -8,7 +8,7 @@ export interface MeshGeometryData {
 
 // ---------- Low-Poly Procedural Unit Meshes ----------
 
-function createSphereMesh(latSegs = 14, lonSegs = 20): MeshGeometryData {
+function createSphereMesh(latSegs = 10, lonSegs = 16): MeshGeometryData {
   const positions: number[] = [];
   const normals: number[] = [];
   const indices: number[] = [];
@@ -127,7 +127,7 @@ function createBoxMesh(): MeshGeometryData {
   };
 }
 
-function createCylinderMesh(segs = 18): MeshGeometryData {
+function createCylinderMesh(segs = 14): MeshGeometryData {
   const positions: number[] = [];
   const normals: number[] = [];
   const indices: number[] = [];
@@ -172,7 +172,7 @@ function createCylinderMesh(segs = 18): MeshGeometryData {
   };
 }
 
-function createConeMesh(segs = 16): MeshGeometryData {
+function createConeMesh(segs = 10): MeshGeometryData {
   const positions: number[] = [];
   const normals: number[] = [];
   const indices: number[] = [];
@@ -212,8 +212,8 @@ function createConeMesh(segs = 16): MeshGeometryData {
 }
 
 function createCapsuleMesh(
-  radialSegs = 16,
-  hemiSegs = 6
+  radialSegs = 12,
+  hemiSegs = 5
 ): MeshGeometryData {
   // Unit capsule fitting inside [-1, 1] along X/Z and [-1, 1] along Y
   const positions: number[] = [];
@@ -269,8 +269,8 @@ function createCapsuleMesh(
 }
 
 function createTorusMesh(
-  majorSegs = 20,
-  minorSegs = 10,
+  majorSegs = 16,
+  minorSegs = 8,
   tubeRatio = 0.22
 ): MeshGeometryData {
   const positions: number[] = [];
@@ -307,7 +307,7 @@ function createTorusMesh(
   };
 }
 
-function createDomeMesh(latSegs = 10, lonSegs = 22): MeshGeometryData {
+function createDomeMesh(latSegs = 8, lonSegs = 16): MeshGeometryData {
   // Upper hemisphere cap spanning phi in [0, 0.54 * PI] with a closed bottom disc
   const positions: number[] = [];
   const normals: number[] = [];
@@ -598,7 +598,20 @@ function createBustMesh(radialSegs = 24): MeshGeometryData {
   };
 }
 
-function createHairCapMesh(latSegs = 14, lonSegs = 28): MeshGeometryData {
+function hairCapMaxPhi(theta: number): number {
+  // sin(theta) = +1 at front (+Z), -1 at back (-Z), 0 at sides (±X)
+  const frontness = Math.sin(theta);
+  // High, open front hairline (0.24*PI center, ~0.26*PI over brows) so bangs hang
+  // cleanly below the hairline over exposed forehead skin, sweeping smoothly around
+  // the temples/sideburns (0.54*PI at sides via cos^4) and down to the nape (0.72*PI).
+  const t = (1 - frontness) * 0.5; // 0 at front, 0.5 at sides, 1 at back
+  const base = 0.24 * Math.PI + Math.pow(t, 1.05) * 0.48 * Math.PI;
+  const c = Math.cos(theta);
+  const sideDrop = c * c * c * c * 0.07 * Math.PI;
+  return base + sideDrop;
+}
+
+function createHairCapMesh(latSegs = 12, lonSegs = 24): MeshGeometryData {
   // Sculpted seamless hair shell hugging the upper head:
   // Front (+Z, theta = PI/2) stops high at the forehead well above eyebrows,
   // sides (theta = 0, PI) taper cleanly around the temples/above ears,
@@ -606,19 +619,6 @@ function createHairCapMesh(latSegs = 14, lonSegs = 28): MeshGeometryData {
   const positions: number[] = [];
   const normals: number[] = [];
   const indices: number[] = [];
-
-  const maxPhiForTheta = (theta: number): number => {
-    // sin(theta) = +1 at front (+Z), -1 at back (-Z), 0 at sides (±X)
-    const frontness = Math.sin(theta);
-    // Front hairline: 0.33*PI (~60 deg from crown, well above brows)
-    // Sides: 0.50*PI (mid-temple)
-    // Back nape: 0.72*PI (~130 deg from crown, covers back of skull cleanly)
-    const t = (1 - frontness) * 0.5; // 0 at front, 0.5 at sides, 1 at back
-    const base = 0.33 * Math.PI + t * 0.39 * Math.PI;
-    // Slight subtle side-part dip in front & smooth temple curve
-    const temple = Math.cos(theta) * Math.cos(theta) * 0.04 * Math.PI;
-    return base + temple;
-  };
 
   // Add a tiny soft rolled-in hem at the very last ring so the hair edge looks thick & natural
   const totalRings = latSegs + 1;
@@ -628,7 +628,7 @@ function createHairCapMesh(latSegs = 14, lonSegs = 28): MeshGeometryData {
     const radiusScale = isHem ? 0.93 : 1.0 + Math.sin(v * Math.PI) * 0.02;
     for (let x = 0; x <= lonSegs; x++) {
       const theta = (x / lonSegs) * Math.PI * 2;
-      const phi = v * maxPhiForTheta(theta);
+      const phi = v * hairCapMaxPhi(theta);
       const sinPhi = Math.sin(phi);
       const cosPhi = Math.cos(phi);
       const nx = Math.cos(theta) * sinPhi;
@@ -711,46 +711,1588 @@ function createBeardMesh(uSegs = 24, vSegs = 12): MeshGeometryData {
 }
 
 /**
+ * Computes area-weighted smooth vertex normals from indexed triangle positions
+ * (guarantees crisp, accurate shading on sculpted wavy hair, ponytails, and bangs).
+ */
+function computeSmoothNormals(
+  positions: Float32Array,
+  indices: Uint16Array
+): Float32Array {
+  const normals = new Float32Array(positions.length);
+  for (let i = 0; i < indices.length; i += 3) {
+    const ia = indices[i] * 3;
+    const ib = indices[i + 1] * 3;
+    const ic = indices[i + 2] * 3;
+    const ax = positions[ia];
+    const ay = positions[ia + 1];
+    const az = positions[ia + 2];
+    const ux = positions[ib] - ax;
+    const uy = positions[ib + 1] - ay;
+    const uz = positions[ib + 2] - az;
+    const vx = positions[ic] - ax;
+    const vy = positions[ic + 1] - ay;
+    const vz = positions[ic + 2] - az;
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    normals[ia] += nx;
+    normals[ia + 1] += ny;
+    normals[ia + 2] += nz;
+    normals[ib] += nx;
+    normals[ib + 1] += ny;
+    normals[ib + 2] += nz;
+    normals[ic] += nx;
+    normals[ic + 1] += ny;
+    normals[ic + 2] += nz;
+  }
+  for (let i = 0; i < normals.length; i += 3) {
+    const len = Math.hypot(normals[i], normals[i + 1], normals[i + 2]);
+    if (len > 1e-8) {
+      normals[i] /= len;
+      normals[i + 1] /= len;
+      normals[i + 2] /= len;
+    } else {
+      normals[i + 1] = 1;
+    }
+  }
+  return normals;
+}
+
+function createHeadSquareMesh(latSegs = 12, lonSegs = 20): MeshGeometryData {
+  // Stylized square-jawed head: broad flat cheeks and crisp rounded-square jawline
+  // on the lower/mid face, smoothly rounding across the upper cranium & back nape
+  // so every hairstyle, bangs, hat, and beard fits cleanly with zero corner clipping!
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  for (let iy = 0; iy <= latSegs; iy++) {
+    const phi = (iy / latSegs) * Math.PI;
+    const sinPhi = Math.sin(phi);
+    const cosPhi = Math.cos(phi);
+    // jawWeight = 0 on upper cranium (y >= +0.32), smoothly -> 1 on cheeks/jaw (y <= -0.18)
+    const tJaw = Math.min(1, Math.max(0, (0.32 - cosPhi) / 0.5));
+    const jawWeight = tJaw * tJaw * (3 - 2 * tJaw);
+
+    for (let ix = 0; ix <= lonSegs; ix++) {
+      const theta = (ix / lonSegs) * Math.PI * 2;
+      const ct = Math.cos(theta);
+      const st = Math.sin(theta);
+      // Keep back of skull sleek so haircap nape & ponytail sit completely flush
+      const frontWeight = Math.min(1, Math.max(0, (st + 0.35) / 0.85));
+      const p = 2.0 + 1.15 * jawWeight * frontWeight;
+      const denom = Math.pow(
+        Math.pow(Math.abs(ct), p) + Math.pow(Math.abs(st), p),
+        1 / p
+      );
+      const squircle = denom > 1e-6 ? 1 / denom : 1;
+      // Gently square the lower jaw/cheeks while keeping upper skull <= 0.995 sphere
+      const jawFull =
+        1 +
+        0.075 * jawWeight * frontWeight * Math.pow(sinPhi, 1.2) -
+        0.015 * (1 - jawWeight);
+      const rHoriz = sinPhi * squircle * jawFull;
+      // Subtle flattened square chin at bottom
+      const y =
+        cosPhi < -0.78
+          ? -0.78 + (cosPhi + 0.78) * 0.78
+          : cosPhi * (1 - 0.01 * (1 - jawWeight));
+      positions.push(ct * rHoriz, y, st * rHoriz);
+    }
+  }
+
+  const row = lonSegs + 1;
+  for (let iy = 0; iy < latSegs; iy++) {
+    for (let ix = 0; ix < lonSegs; ix++) {
+      const a = iy * row + ix;
+      const b = a + row;
+      indices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return {
+    positions: posArr,
+    normals: computeSmoothNormals(posArr, idxArr),
+    indices: idxArr,
+  };
+}
+
+function createHeadCapsuleMesh(latSegs = 12, lonSegs = 20): MeshGeometryData {
+  // Sleek tall capsule/pill head: long straight parallel cheeks across the mid-face
+  // and full rounded chin, curving smoothly inside the unit ellipsoid on the upper
+  // forehead/crown and back nape so EVERY hairstyle, bangs, and hat fits with zero clipping!
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  for (let iy = 0; iy <= latSegs; iy++) {
+    const phi = (iy / latSegs) * Math.PI;
+    const sinPhi = Math.sin(phi);
+    const cosPhi = Math.cos(phi);
+    // Straighter cylindrical cheeks in the mid/lower face (y in [-0.60, +0.20]),
+    // transitioning smoothly to a true ellipsoid crown above y = +0.22 so haircap never clips!
+    const tMid = Math.min(1, Math.max(0, (0.28 - cosPhi) / 0.42));
+    const lowerWeight = tMid * tMid * (3 - 2 * tMid);
+    // Compute a subtle pill bulge only on the lower/mid face, clamped strictly <= 0.995 on crown
+    const pillR = Math.pow(
+      Math.max(0, 1 - Math.pow(Math.abs(cosPhi), 2.55)),
+      1 / 2.55
+    );
+    for (let ix = 0; ix <= lonSegs; ix++) {
+      const theta = (ix / lonSegs) * Math.PI * 2;
+      const ct = Math.cos(theta);
+      const st = Math.sin(theta);
+      const frontWeight = Math.min(1, Math.max(0, (st + 0.5) / 0.8));
+      const blend = lowerWeight * (0.35 + 0.65 * frontWeight);
+      const rHoriz = sinPhi * (1 - blend) + pillR * blend;
+      // Slight crown inset (0.985) so bangs & haircap wrap smoothly around tall foreheads
+      const crownScale = 1 - 0.015 * (1 - lowerWeight);
+      positions.push(
+        ct * rHoriz * crownScale,
+        cosPhi * crownScale,
+        st * rHoriz * crownScale
+      );
+    }
+  }
+
+  const row = lonSegs + 1;
+  for (let iy = 0; iy < latSegs; iy++) {
+    for (let ix = 0; ix < lonSegs; ix++) {
+      const a = iy * row + ix;
+      const b = a + row;
+      indices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return {
+    positions: posArr,
+    normals: computeSmoothNormals(posArr, idxArr),
+    indices: idxArr,
+  };
+}
+
+function createPonytailMesh(
+  lengthSegs = 18,
+  radialSegs = 12
+): MeshGeometryData {
+  // Single smooth sculpted ponytail:
+  // - t = 0..0.10: gathered root tucked inside the back of haircap (+Z) narrowing into a
+  //   slim pinched neck passing right through the center (0, 0, 0) of the hair tie at t = 0.10!
+  // - t = 0.10..1.00: exits cleanly through the hair tie, then swells into a graceful curved
+  //   teardrop tail swooping backward (-Z) and downward to y = -1.0.
+  const spineAt = (t: number): { y: number; z: number } => {
+    if (t <= 0.1) {
+      const s = 1 - t / 0.1; // 1 inside head -> 0 at hair tie center (0, 0, 0)
+      return { y: 0.032 * s, z: 0.072 * s };
+    }
+    const u = (t - 0.1) / 0.9; // 0 at hair tie -> 1 at tip
+    return {
+      y: -0.04 * u - Math.pow(u, 1.32) * 0.96,
+      z:
+        -0.29 * Math.sin(u * Math.PI * 0.68) -
+        0.11 * u +
+        0.05 * Math.sin(u * Math.PI * 1.45),
+    };
+  };
+
+  const radiusAt = (t: number): { rx: number; rz: number } => {
+    if (t <= 0.1) {
+      // Gently taper from gathered root (0.088 inside skull) down to slim 0.068 neck at the hair tie!
+      const s = 1 - t / 0.1;
+      const rx = 0.068 + 0.02 * s * s;
+      return { rx, rz: rx * 0.92 };
+    }
+    const u = (t - 0.1) / 0.9;
+    // Stay slim right behind the hair tie (u=0..0.14) so the elastic band wraps 360 deg visibly,
+    // then swell smoothly into a silky teardrop peaking around u=0.36 and tapering to the tip!
+    const clearBand = Math.min(1, u / 0.18);
+    const bandSmooth = clearBand * clearBand * (3 - 2 * clearBand);
+    const swell = Math.sin(Math.pow(u, 0.66) * Math.PI) * bandSmooth;
+    const rx = 0.068 * (1 - u * 0.85) + 0.18 * swell + 0.008;
+    return { rx, rz: rx * 0.86 };
+  };
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  for (let i = 0; i <= lengthSegs; i++) {
+    const t = i / lengthSegs;
+    const p = spineAt(t);
+    const pPrev = spineAt(Math.max(0, t - 0.01));
+    const pNext = spineAt(Math.min(1, t + 0.01));
+    const dy = pNext.y - pPrev.y;
+    const dz = pNext.z - pPrev.z;
+    const tLen = Math.hypot(dy, dz) || 1;
+    const ty = dy / tLen;
+    const tz = dz / tLen;
+    // Frame: X = (1, 0, 0), N = T x X = (0, tz, -ty) so X x N = T
+    const ny = tz;
+    const nz = -ty;
+
+    const { rx, rz } = radiusAt(t);
+    const strandEnv = Math.sin(t * Math.PI);
+    for (let j = 0; j <= radialSegs; j++) {
+      const theta = (j / radialSegs) * Math.PI * 2;
+      const c = Math.cos(theta);
+      const s = Math.sin(theta);
+      // Subtle soft longitudinal hair-strand flutes for realistic shading
+      const flute = 1 + 0.035 * Math.cos(theta * 5) * strandEnv;
+      const ox = c * rx * flute;
+      const on = s * rz * flute;
+      positions.push(ox, p.y + ny * on, p.z + nz * on);
+    }
+  }
+
+  const row = radialSegs + 1;
+  for (let i = 0; i < lengthSegs; i++) {
+    for (let j = 0; j < radialSegs; j++) {
+      const a = i * row + j;
+      const b = a + row;
+      indices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+
+  // Close start cap (t = 0) and tip cap (t = 1) so mesh is watertight
+  const startCenter = positions.length / 3;
+  const p0 = spineAt(0);
+  positions.push(0, p0.y, p0.z);
+  for (let j = 0; j < radialSegs; j++) {
+    indices.push(startCenter, j + 1, j);
+  }
+
+  const tipCenter = positions.length / 3;
+  const p1 = spineAt(1);
+  positions.push(0, p1.y - 0.015, p1.z);
+  const lastRow = lengthSegs * row;
+  for (let j = 0; j < radialSegs; j++) {
+    indices.push(tipCenter, lastRow + j, lastRow + j + 1);
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return {
+    positions: posArr,
+    normals: computeSmoothNormals(posArr, idxArr),
+    indices: idxArr,
+  };
+}
+
+function createHairDrapeMesh(
+  wavy: boolean,
+  uSegs = 24,
+  vSegs = 14
+): MeshGeometryData {
+  // Watertight sculpted hair curtain anchored right at the equator (y = 0.0) of the haircap
+  // with exact C1 tangent & normal continuity (vertical normal (cos θ, 0, sin θ) matching
+  // the haircap equator!) and decoupled top-cap vertices so NO shading crease appears!
+  const positions: number[] = [];
+  const outerIndices: number[] = [];
+  const otherIndices: number[] = [];
+
+  const evalPoint = (
+    u: number,
+    v: number,
+    isInner: boolean
+  ): [number, number, number] => {
+    // u in [0, 1] across sides+back; edgeDist = 0 at front cheek edges, 1 at center back
+    const edgeDist = Math.sin(u * Math.PI);
+    // Smooth zero-slope flare starting below the equator so tangent matches haircap vertically
+    const flareT = Math.min(1, Math.max(0, (v - 0.04) / 0.55));
+    const flare = flareT * flareT * (3 - 2 * flareT);
+    // Gradual wave ramp so waves emerge smoothly below the back of the head
+    const waveT = Math.min(1, Math.max(0, (v - 0.12) / 0.42));
+    const waveEnv = waveT * waveT * (3 - 2 * waveT);
+
+    // At v=0 (equator), meet cleanly slightly behind temples [0.95*PI, 2.05*PI],
+    // sweeping gently forward to [0.87*PI, 2.13*PI] as hair cascades past the cheeks.
+    const tSweep = Math.min(1, v / 0.42);
+    const sweep = tSweep * tSweep * (3 - 2 * tSweep);
+    const startTheta = Math.PI * (0.95 - 0.08 * sweep);
+    const endTheta = Math.PI * (2.05 + 0.08 * sweep);
+
+    // Gentle S-sway along side locks for wavy hair so silhouette visibly undulates
+    const sway = wavy
+      ? Math.sin(v * Math.PI * 3.0 + 0.25) *
+        0.045 *
+        waveEnv *
+        (1 - edgeDist * 0.45)
+      : 0;
+    const baseTheta = startTheta + u * (endTheta - startTheta);
+    const theta = baseTheta + (u < 0.5 ? -sway : sway);
+
+    // Exact match to haircap's equator radius (1.007 at sides -> 1.019 at back, +0.0025 clear
+    // of haircap to eliminate any 1px z-stitch while preserving exact C1 normal continuity!)
+    const capEqR = 1.007 + 0.0125 * edgeDist;
+    let r = capEqR + 0.02 * flare;
+    if (!wavy) {
+      r -= 0.026 * Math.pow(v, 2.2) * (1 - edgeDist * 0.35);
+    } else {
+      const radialWave =
+        Math.sin(v * Math.PI * 3.2 + Math.cos(theta * 3) * 0.6) *
+        0.056 *
+        waveEnv;
+      const crossWave = Math.cos(theta * 5 + v * 2.0) * 0.015 * waveEnv;
+      r += radialWave + crossWave + 0.016 * waveEnv;
+    }
+
+    const shellThickness =
+      (0.1 + 0.03 * edgeDist) * (0.35 + 0.65 * Math.sin(u * Math.PI));
+    const finalR = isInner ? Math.max(0.76, r - shellThickness) : r;
+
+    // Strictly y <= 0 at the top so scaling Y by drapeDrop NEVER lifts the top above the equator!
+    const yTop = -0.015 * (1 - edgeDist);
+    const yBottom =
+      -1.0 +
+      (1 - edgeDist) * 0.1 +
+      (wavy ? Math.sin(theta * 6) * 0.032 * Math.sin(u * Math.PI) : 0);
+    const y = yTop + v * (yBottom - yTop);
+
+    return [Math.cos(theta) * finalR, y, Math.sin(theta) * finalR];
+  };
+
+  const row = uSegs + 1;
+  // 1. Outer surface (normals computed cleanly from outer grid ONLY — never polluted by flat caps!)
+  const outerBase = 0;
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const v = iv / vSegs;
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const [x, y, z] = evalPoint(u, v, false);
+      positions.push(x, y, z);
+    }
+  }
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = outerBase + iv * row + iu;
+      const b = a + row;
+      outerIndices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+
+  // 2. Inner surface (reversed winding so inside of curtain behind neck is solid)
+  const innerBase = positions.length / 3;
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const v = iv / vSegs;
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const [x, y, z] = evalPoint(u, v, true);
+      positions.push(x, y, z);
+    }
+  }
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = innerBase + iv * row + iu;
+      const b = a + row;
+      otherIndices.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+
+  // 3. Dedicated top-cap vertices (decoupled from outerBase row 0 so top-cap upward normals
+  // NEVER bend row 0's smooth spherical-equator normals!)
+  const topCapOuter = positions.length / 3;
+  for (let iu = 0; iu <= uSegs; iu++) {
+    const u = iu / uSegs;
+    const [x, y, z] = evalPoint(u, 0, false);
+    positions.push(x, y, z);
+  }
+  const topCapInner = positions.length / 3;
+  for (let iu = 0; iu <= uSegs; iu++) {
+    const u = iu / uSegs;
+    const [x, y, z] = evalPoint(u, 0, true);
+    positions.push(x, y, z);
+  }
+  for (let iu = 0; iu < uSegs; iu++) {
+    const to0 = topCapOuter + iu;
+    const to1 = to0 + 1;
+    const ti0 = topCapInner + iu;
+    const ti1 = ti0 + 1;
+    otherIndices.push(to0, ti0, to1, ti0, ti1, to1);
+  }
+
+  // 4. Stitch bottom hem and left/right cheek edges cleanly
+  const lastRowOff = vSegs * row;
+  for (let iu = 0; iu < uSegs; iu++) {
+    const o0 = outerBase + lastRowOff + iu;
+    const o1 = o0 + 1;
+    const i0 = innerBase + lastRowOff + iu;
+    const i1 = i0 + 1;
+    otherIndices.push(o0, o1, i0, i0, o1, i1);
+  }
+  for (let iv = 0; iv < vSegs; iv++) {
+    const lo0 = outerBase + iv * row;
+    const lo1 = lo0 + row;
+    const li0 = innerBase + iv * row;
+    const li1 = li0 + row;
+    otherIndices.push(lo0, lo1, li0, li0, lo1, li1);
+
+    const ro0 = outerBase + iv * row + uSegs;
+    const ro1 = ro0 + row;
+    const ri0 = innerBase + iv * row + uSegs;
+    const ri1 = ri0 + row;
+    otherIndices.push(ro0, ri0, ro1, ri0, ri1, ro1);
+  }
+
+  const posArr = new Float32Array(positions);
+  const outerIdxArr = new Uint16Array(outerIndices);
+  const allIdxArr = new Uint16Array([...outerIndices, ...otherIndices]);
+  // Compute smooth normals for outer surface separately from inner/caps, then merge
+  const outerNormals = computeSmoothNormals(posArr, outerIdxArr);
+  const allNormals = computeSmoothNormals(posArr, allIdxArr);
+  // Copy clean outer-surface normals onto outer vertices, pinning row 0 to exact equator sphere normal!
+  const outerVertCount = (vSegs + 1) * row;
+  for (let i = 0; i < outerVertCount; i++) {
+    const i3 = i * 3;
+    allNormals[i3] = outerNormals[i3];
+    allNormals[i3 + 1] = outerNormals[i3 + 1];
+    allNormals[i3 + 2] = outerNormals[i3 + 2];
+  }
+  // Exact C1 normal match to haircap at the equator seam (row 0)!
+  for (let iu = 0; iu <= uSegs; iu++) {
+    const i3 = iu * 3;
+    const px = posArr[i3];
+    const pz = posArr[i3 + 2];
+    const hLen = Math.hypot(px, pz) || 1;
+    allNormals[i3] = px / hLen;
+    allNormals[i3 + 1] = 0;
+    allNormals[i3 + 2] = pz / hLen;
+  }
+
+  return {
+    positions: posArr,
+    normals: allNormals,
+    indices: allIdxArr,
+  };
+}
+
+function createBangsMesh(
+  style: 'straight' | 'side' | 'curtain' | 'wispy',
+  uSegs = 28,
+  vSegs = 10
+): MeshGeometryData {
+  // Sculpted curved forehead-hugging fringe shell spanning from temple to temple
+  // across +Z (theta = PI/2), starting inside the crown (phi = 0.14*PI) and
+  // stopping cleanly above the eyebrows with a soft rolled-in bottom hem.
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const totalRings = vSegs + 1; // extra ring for soft rolled-in bottom hem
+
+  const phiBottomForU = (u: number): number => {
+    const au = Math.abs(u);
+    if (style === 'straight') {
+      // Classic straight fringe hanging well below the 0.24*PI hairline, cleanly above brows
+      return Math.PI * (0.352 + 0.022 * au * au);
+    }
+    if (style === 'side') {
+      // Smooth diagonal side-swept fringe starting at the right hairline and sweeping across to left
+      const sweep = (u + 1) * 0.5; // 0..1 across forehead
+      const edgeLift = Math.pow(au, 4) * 0.02;
+      return Math.PI * (0.285 + 0.125 * Math.pow(sweep, 0.85) - edgeLift);
+    }
+    if (style === 'curtain') {
+      // Center-parted V opening aligned cleanly with the 0.24*PI hairline so exposed forehead skin
+      // is visible in the center part while both wings sweep gracefully down to frame the temples
+      const curve = Math.pow(au, 0.72);
+      return Math.PI * (0.242 + 0.205 * curve - 0.015 * Math.pow(au, 4));
+    }
+    // 'wispy': soft feathery fringe with gentle rounded lock tips below the hairline
+    const wisps =
+      0.018 * Math.sin(u * Math.PI * 4.5 + 0.3) +
+      0.008 * Math.cos(u * Math.PI * 7.5);
+    return Math.PI * (0.342 + wisps + 0.014 * au * au);
+  };
+
+  for (let iv = 0; iv <= totalRings; iv++) {
+    const isHem = iv === totalRings;
+    const v = isHem ? 1.0 : iv / vSegs;
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = (iu / uSegs) * 2 - 1; // -1 (+X) .. 0 (+Z) .. +1 (-X)
+      const au = Math.abs(u);
+      const span = style === 'straight' || style === 'wispy' ? 0.36 : 0.42;
+      const theta = Math.PI / 2 + u * (Math.PI * span);
+      const phiTop = Math.PI * 0.1;
+      const phiBot = phiBottomForU(u);
+      const phi = phiTop + v * (phiBot - phiTop);
+
+      // Deeply tucked inside haircap/head at top (v=0 -> r=0.91), emerging flush right at the
+      // 0.24*PI hairline and gently lofting over the forehead skin with a rolled-in bottom hem.
+      const topTuck = Math.pow(Math.max(0, 1 - v * 2.2), 2) * 0.095;
+      const edgeTaper = 1 - Math.pow(au, 4) * 0.038;
+      const partPinch =
+        style === 'curtain' ? Math.exp(-au * au * 45) * 0.016 * v : 0;
+      const r = isHem
+        ? 0.94
+        : (1.005 + Math.sin(v * Math.PI) * 0.018 - topTuck - partPinch) *
+          edgeTaper;
+
+      const sinPhi = Math.sin(phi);
+      const cosPhi = Math.cos(phi);
+      positions.push(
+        Math.cos(theta) * sinPhi * r,
+        cosPhi * r,
+        Math.sin(theta) * sinPhi * r
+      );
+    }
+  }
+
+  const row = uSegs + 1;
+  for (let iv = 0; iv < totalRings; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = iv * row + iu;
+      const b = a + row;
+      indices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return {
+    positions: posArr,
+    normals: computeSmoothNormals(posArr, idxArr),
+    indices: idxArr,
+  };
+}
+
+const longHairShellCache = new Map<string, MeshGeometryData>();
+
+/**
+ * Generates a single unified, seamless watertight shell mesh combining the
+ * upper scalp crown AND the falling straight or wavy hair curtain into one
+ * continuous vertex-shared surface (zero seam, zero crease, fewer triangles,
+ * and 1 draw call instead of 2!). Cached by quantized dropRatio for zero
+ * per-frame GC during expression/voice updates.
+ */
+export function createLongHairShellMesh(
+  wavy: boolean,
+  dropRatio: number
+): MeshGeometryData {
+  const qDrop = Math.max(0.5, Math.min(2.6, Math.round(dropRatio * 50) / 50));
+  const cacheKey = `${wavy ? 'w' : 's'}:${qDrop.toFixed(2)}`;
+  const cached = longHairShellCache.get(cacheKey);
+  if (cached) return cached;
+
+  const lonSegs = 28;
+  const frontHalfSegs = 5; // front forehead spans [-5..+5] around +Z (theta = PI/2), ~128.6 deg wide
+  const skirtStartIx = frontHalfSegs; // 5 (left temple, theta ≈ 0.857*PI)
+  const skirtEndIx = lonSegs - frontHalfSegs; // 23 (right temple, theta ≈ 2.143*PI)
+  const skirtUCount = skirtEndIx - skirtStartIx; // 18 segments around sides & back
+  const crownSegs = 8;
+  const skirtSegs = wavy ? 14 : 8;
+
+  const positions: number[] = [];
+  const outerIndices: number[] = [];
+  const innerIndices: number[] = [];
+
+  // theta(ix) starts at front center (+Z = PI/2) so the hanging sides+back skirt
+  // is a single contiguous index range [skirtStartIx .. skirtEndIx]!
+  const thetaForIx = (ix: number): number =>
+    Math.PI / 2 + (ix / lonSegs) * Math.PI * 2;
+
+  const phiEndForIx = (ix: number): number => {
+    const distFromFront = Math.min(ix, lonSegs - ix);
+    if (distFromFront >= frontHalfSegs) {
+      // Exact equator (0.50*PI) across the entire sides + back where crown meets skirt seamlessly!
+      return Math.PI * 0.5;
+    }
+    const uFront = distFromFront / frontHalfSegs; // 0 at center forehead -> 1 at temples
+    // Smooth high open forehead arch (0.24*PI center -> 0.50*PI at temples)
+    return Math.PI * (0.24 + 0.26 * Math.pow(uFront, 1.65));
+  };
+
+  // 1. Unified Crown Dome (iy = 0..crownSegs, ix = 0..lonSegs)
+  const crownRow = lonSegs + 1;
+  for (let iy = 0; iy <= crownSegs; iy++) {
+    const v = iy / crownSegs;
+    const r = 1.0 + 0.016 * Math.sin(v * Math.PI * 0.5);
+    for (let ix = 0; ix <= lonSegs; ix++) {
+      const theta = thetaForIx(ix);
+      const phi = v * phiEndForIx(ix);
+      const sinPhi = Math.sin(phi);
+      const cosPhi = Math.cos(phi);
+      positions.push(
+        Math.cos(theta) * sinPhi * r,
+        cosPhi * r,
+        Math.sin(theta) * sinPhi * r
+      );
+    }
+  }
+  for (let iy = 0; iy < crownSegs; iy++) {
+    for (let ix = 0; ix < lonSegs; ix++) {
+      const a = iy * crownRow + ix;
+      const b = a + crownRow;
+      outerIndices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+
+  // 2. Soft rolled-in forehead hem ONLY along the front forehead opening (ix in [0..5] and [23..28])
+  const addForeheadHem = (startIx: number, endIx: number) => {
+    const hemBase = positions.length / 3;
+    const crownLastRow = crownSegs * crownRow;
+    for (let ix = startIx; ix <= endIx; ix++) {
+      const theta = thetaForIx(ix);
+      const phi = phiEndForIx(ix);
+      const sinPhi = Math.sin(phi);
+      const cosPhi = Math.cos(phi);
+      const rHem = 0.94;
+      positions.push(
+        Math.cos(theta) * sinPhi * rHem,
+        cosPhi * rHem,
+        Math.sin(theta) * sinPhi * rHem
+      );
+    }
+    for (let ix = startIx; ix < endIx; ix++) {
+      const c0 = crownLastRow + ix;
+      const c1 = c0 + 1;
+      const h0 = hemBase + (ix - startIx);
+      const h1 = h0 + 1;
+      innerIndices.push(c0, c1, h0, h0, c1, h1);
+    }
+  };
+  addForeheadHem(0, skirtStartIx);
+  addForeheadHem(skirtEndIx, lonSegs);
+
+  // Helper evaluating outer or inner hanging skirt positions for (sIdx in 0..skirtUCount, v in 0..1)
+  const cycles = 1.05 + qDrop * 0.88;
+  const evalSkirtPoint = (
+    sIdx: number,
+    v: number,
+    isInner: boolean
+  ): [number, number, number] => {
+    const ix = skirtStartIx + sIdx;
+    const u = sIdx / skirtUCount; // 0 (left temple) .. 0.5 (back) .. 1 (right temple)
+    const edgeDist = Math.sin(u * Math.PI);
+    const baseTheta = thetaForIx(ix);
+
+    // Smooth zero-slope flare & gradual wave onset below the equator (v = 0)
+    const flare = v * v * (3 - 2 * v);
+    const waveT = Math.min(1, Math.max(0, (v - 0.06) / 0.4));
+    const waveEnv = waveT * waveT * (3 - 2 * waveT);
+
+    // Gentle S-sway along the falling locks for wavy hair
+    const sway = wavy
+      ? Math.sin(v * Math.PI * 2 * cycles + 0.25) *
+        0.044 *
+        waveEnv *
+        (1 - edgeDist * 0.42)
+      : 0;
+    const theta = baseTheta + (u < 0.5 ? -sway : sway);
+
+    // Start at EXACT crown equator radius (1.016) at v = 0 with zero initial slope!
+    let r = 1.016 + 0.026 * flare;
+    if (!wavy) {
+      r -= 0.028 * Math.pow(v, 2.2) * (1 - edgeDist * 0.35);
+    } else {
+      const radialWave =
+        Math.sin(v * Math.PI * 2 * cycles + Math.cos(theta * 3) * 0.55) *
+        0.056 *
+        waveEnv;
+      const crossWave = Math.cos(theta * 5 + v * 2.0) * 0.015 * waveEnv;
+      r += radialWave + crossWave + 0.016 * waveEnv;
+    }
+
+    const thickness = (0.095 + 0.028 * edgeDist) * (0.35 + 0.65 * edgeDist);
+    const finalR = isInner ? Math.max(0.76, r - thickness) : r;
+
+    const frontLift = (1 - edgeDist) * Math.min(0.14, qDrop * 0.1);
+    const hemWave = wavy ? Math.sin(theta * 6) * 0.032 * edgeDist : 0;
+    const yBottom = -qDrop + frontLift + hemWave;
+    const y = v * yBottom;
+
+    return [Math.cos(theta) * finalR, y, Math.sin(theta) * finalR];
+  };
+
+  // 3. Hanging Outer Skirt (row iv = 0 LITERALLY REUSES crown's bottom row vertices — ZERO seam!)
+  const skirtRow = skirtUCount + 1;
+  const crownEqRowBase = crownSegs * crownRow + skirtStartIx;
+  const outerSkirtStart = positions.length / 3; // stores rows iv = 1..skirtSegs
+  for (let iv = 1; iv <= skirtSegs; iv++) {
+    const v = iv / skirtSegs;
+    for (let sIdx = 0; sIdx <= skirtUCount; sIdx++) {
+      const [x, y, z] = evalSkirtPoint(sIdx, v, false);
+      positions.push(x, y, z);
+    }
+  }
+  const outerVertexAt = (iv: number, sIdx: number): number =>
+    iv === 0
+      ? crownEqRowBase + sIdx
+      : outerSkirtStart + (iv - 1) * skirtRow + sIdx;
+
+  for (let iv = 0; iv < skirtSegs; iv++) {
+    for (let sIdx = 0; sIdx < skirtUCount; sIdx++) {
+      const a = outerVertexAt(iv, sIdx);
+      const b = outerVertexAt(iv + 1, sIdx);
+      const c = outerVertexAt(iv, sIdx + 1);
+      const d = outerVertexAt(iv + 1, sIdx + 1);
+      outerIndices.push(a, c, b, b, c, d);
+    }
+  }
+
+  // 4. Inner Skirt Lining + Bottom Hem & Cheek Edge Closures (watertight & solid from below!)
+  const innerSkirtBase = positions.length / 3;
+  for (let iv = 0; iv <= skirtSegs; iv++) {
+    const v = iv / skirtSegs;
+    for (let sIdx = 0; sIdx <= skirtUCount; sIdx++) {
+      const [x, y, z] = evalSkirtPoint(sIdx, v, true);
+      positions.push(x, y, z);
+    }
+  }
+  for (let iv = 0; iv < skirtSegs; iv++) {
+    for (let sIdx = 0; sIdx < skirtUCount; sIdx++) {
+      const a = innerSkirtBase + iv * skirtRow + sIdx;
+      const b = a + skirtRow;
+      innerIndices.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+  // Stitch bottom hem (iv = skirtSegs) and left/right cheek edges (sIdx = 0 and skirtUCount)
+  for (let sIdx = 0; sIdx < skirtUCount; sIdx++) {
+    const o0 = outerVertexAt(skirtSegs, sIdx);
+    const o1 = outerVertexAt(skirtSegs, sIdx + 1);
+    const i0 = innerSkirtBase + skirtSegs * skirtRow + sIdx;
+    const i1 = i0 + 1;
+    innerIndices.push(o0, o1, i0, i0, o1, i1);
+  }
+  for (let iv = 0; iv < skirtSegs; iv++) {
+    // Left cheek edge (sIdx = 0)
+    const lo0 = outerVertexAt(iv, 0);
+    const lo1 = outerVertexAt(iv + 1, 0);
+    const li0 = innerSkirtBase + iv * skirtRow;
+    const li1 = li0 + skirtRow;
+    innerIndices.push(lo0, lo1, li0, li0, lo1, li1);
+
+    // Right cheek edge (sIdx = skirtUCount)
+    const ro0 = outerVertexAt(iv, skirtUCount);
+    const ro1 = outerVertexAt(iv + 1, skirtUCount);
+    const ri0 = innerSkirtBase + iv * skirtRow + skirtUCount;
+    const ri1 = ri0 + skirtRow;
+    innerIndices.push(ro0, ri0, ro1, ri0, ri1, ro1);
+  }
+
+  const posArr = new Float32Array(positions);
+  const outerIdxArr = new Uint16Array(outerIndices);
+  const allIdxArr = new Uint16Array([...outerIndices, ...innerIndices]);
+  // Compute silky-smooth normals across the unified crown+outer skirt WITHOUT inner/edge caps pulling them
+  const outerNormals = computeSmoothNormals(posArr, outerIdxArr);
+  const allNormals = computeSmoothNormals(posArr, allIdxArr);
+
+  // Copy clean outer normals onto all crown + outer skirt vertices
+  const crownVertCount = (crownSegs + 1) * crownRow;
+  for (let i = 0; i < crownVertCount; i++) {
+    const i3 = i * 3;
+    allNormals[i3] = outerNormals[i3];
+    allNormals[i3 + 1] = outerNormals[i3 + 1];
+    allNormals[i3 + 2] = outerNormals[i3 + 2];
+  }
+  const outerSkirtEnd = outerSkirtStart + skirtSegs * skirtRow;
+  for (let i = outerSkirtStart; i < outerSkirtEnd; i++) {
+    const i3 = i * 3;
+    allNormals[i3] = outerNormals[i3];
+    allNormals[i3 + 1] = outerNormals[i3 + 1];
+    allNormals[i3 + 2] = outerNormals[i3 + 2];
+  }
+  // Weld front-center seam (ix = 0 and ix = lonSegs) + top crown pole (iy = 0) normals!
+  for (let ix = 0; ix <= lonSegs; ix++) {
+    const i3 = ix * 3;
+    allNormals[i3] = 0;
+    allNormals[i3 + 1] = 1;
+    allNormals[i3 + 2] = 0;
+  }
+  for (let iy = 1; iy <= crownSegs; iy++) {
+    const a3 = iy * crownRow * 3;
+    const b3 = (iy * crownRow + lonSegs) * 3;
+    const nx = allNormals[a3] + allNormals[b3];
+    const ny = allNormals[a3 + 1] + allNormals[b3 + 1];
+    const nz = allNormals[a3 + 2] + allNormals[b3 + 2];
+    const len = Math.hypot(nx, ny, nz) || 1;
+    allNormals[a3] = allNormals[b3] = nx / len;
+    allNormals[a3 + 1] = allNormals[b3 + 1] = ny / len;
+    allNormals[a3 + 2] = allNormals[b3 + 2] = nz / len;
+  }
+
+  const result: MeshGeometryData = {
+    positions: posArr,
+    normals: allNormals,
+    indices: allIdxArr,
+  };
+  if (longHairShellCache.size > 48) {
+    longHairShellCache.clear();
+  }
+  longHairShellCache.set(cacheKey, result);
+  return result;
+}
+
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+
+function mergeMeshList(meshes: MeshGeometryData[]): MeshGeometryData {
+  let totalVerts = 0;
+  let totalIndices = 0;
+  for (const m of meshes) {
+    totalVerts += m.positions.length / 3;
+    totalIndices += m.indices.length;
+  }
+  const positions = new Float32Array(totalVerts * 3);
+  const normals = new Float32Array(totalVerts * 3);
+  const indices = new Uint16Array(totalIndices);
+  let vOff = 0;
+  let iOff = 0;
+  for (const m of meshes) {
+    positions.set(m.positions, vOff * 3);
+    normals.set(m.normals, vOff * 3);
+    for (let i = 0; i < m.indices.length; i++) {
+      indices[iOff + i] = m.indices[i] + vOff;
+    }
+    vOff += m.positions.length / 3;
+    iOff += m.indices.length;
+  }
+  return { positions, normals, indices };
+}
+
+/**
+ * Builds a small tapered, curved 3D hair tuft/spike along a 3-point local spine
+ * (used to pack dozens of evenly distributed spikes or messy locks into ONE single mesh!).
+ */
+function buildCurvedTuftGeometry(
+  origin: [number, number, number],
+  axisOut: [number, number, number],
+  axisSweep: [number, number, number],
+  baseW: number,
+  baseThick: number,
+  length: number,
+  bend: number,
+  radialSegs = 6,
+  lengthSegs = 2,
+  pointed = true
+): MeshGeometryData {
+  // Orthonormal frame (U = sweep, N = out, B = N x U)
+  const [nx, ny, nz] = axisOut;
+  let [ux, uy, uz] = axisSweep;
+  const dot = ux * nx + uy * ny + uz * nz;
+  ux -= nx * dot;
+  uy -= ny * dot;
+  uz -= nz * dot;
+  const uLen = Math.hypot(ux, uy, uz) || 1;
+  ux /= uLen;
+  uy /= uLen;
+  uz /= uLen;
+  const bx = ny * uz - nz * uy;
+  const by = nz * ux - nx * uz;
+  const bz = nx * uy - ny * ux;
+
+  const positions: number[] = [];
+  const indices: number[] = [];
+  const row = radialSegs + 1;
+
+  for (let iv = 0; iv <= lengthSegs; iv++) {
+    const t = iv / lengthSegs;
+    // Curved spine lifting along N and sweeping progressively along U
+    const alongN = t * length * (1 - 0.18 * bend * t);
+    const alongU = t * t * length * bend;
+    const cx = origin[0] + nx * alongN + ux * alongU;
+    const cy = origin[1] + ny * alongN + uy * alongU;
+    const cz = origin[2] + nz * alongN + uz * alongU;
+    // Sharp taper for spikes; fuller soft tapered ribbon for messy tousled locks
+    const taper = pointed
+      ? Math.pow(1 - t * 0.92, 0.82)
+      : Math.max(0.32, 1 - 0.58 * t * t);
+    const rw = baseW * taper;
+    const rt = baseThick * taper;
+    for (let ir = 0; ir <= radialSegs; ir++) {
+      const a = (ir / radialSegs) * Math.PI * 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      positions.push(
+        cx + bx * ca * rw + ux * sa * rt,
+        cy + by * ca * rw + uy * sa * rt,
+        cz + bz * ca * rw + uz * sa * rt
+      );
+    }
+  }
+
+  for (let iv = 0; iv < lengthSegs; iv++) {
+    for (let ir = 0; ir < radialSegs; ir++) {
+      const a = iv * row + ir;
+      const b = a + row;
+      // Strict CCW outward winding: (b - a) x ((a+1) - a) = N x U = +B (strictly outward!)
+      indices.push(a, b, a + 1, b, b + 1, a + 1);
+    }
+  }
+
+  // Tip vertex (sharp point for spikes, softly rounded cap for messy locks)
+  const tipIdx = positions.length / 3;
+  const tipExtra = pointed ? 1.0 : 1.08;
+  const tipN = length * tipExtra * (1 - 0.18 * bend);
+  const tipU = length * tipExtra * bend;
+  positions.push(
+    origin[0] + nx * tipN + ux * tipU,
+    origin[1] + ny * tipN + uy * tipU,
+    origin[2] + nz * tipN + uz * tipU
+  );
+  const lastRow = lengthSegs * row;
+  for (let ir = 0; ir < radialSegs; ir++) {
+    indices.push(lastRow + ir, tipIdx, lastRow + ir + 1);
+  }
+
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  return {
+    positions: posArr,
+    normals: computeSmoothNormals(posArr, idxArr),
+    indices: idxArr,
+  };
+}
+
+function createSpikyHairMesh(): MeshGeometryData {
+  // Single merged mesh: sculpted haircap + ~38 crisp smaller spikes distributed
+  // evenly across the ENTIRE scalp via a golden-angle Fibonacci spiral (1 draw call!).
+  const parts: MeshGeometryData[] = [createHairCapMesh(12, 24)];
+  const totalSphereSamples = 82;
+  for (let i = 0; i < totalSphereSamples; i++) {
+    const cosPhi = 1 - (2 * (i + 0.5)) / totalSphereSamples;
+    const phi = Math.acos(Math.max(-1, Math.min(1, cosPhi)));
+    const theta = (i * GOLDEN_ANGLE) % (Math.PI * 2);
+    const limit = hairCapMaxPhi(theta) - 0.045 * Math.PI;
+    if (phi > limit) continue;
+
+    const sinPhi = Math.sin(phi);
+    const nx = Math.cos(theta) * sinPhi;
+    const ny = cosPhi;
+    const nz = Math.sin(theta) * sinPhi;
+
+    // Slight natural sweep: crown spikes lift upward, side/back spikes sweep gently outward/back
+    const sx = -Math.sin(theta) * 0.25 + nx * 0.15;
+    const sy = 0.55 - 0.35 * (phi / Math.PI);
+    const sz = Math.cos(theta) * 0.25 - 0.2;
+
+    // Deterministic gentle length/width variation for lively organic silhouette
+    const jitter = ((i * 37) % 11) / 10; // 0..1
+    const baseR = 0.105 + jitter * 0.028;
+    const len = 0.21 + jitter * 0.07 + (1 - phi / Math.PI) * 0.04;
+    const rootR = 0.94;
+    parts.push(
+      buildCurvedTuftGeometry(
+        [nx * rootR, ny * rootR, nz * rootR],
+        [nx, ny, nz],
+        [sx, sy, sz],
+        baseR,
+        baseR,
+        len,
+        0.16,
+        5,
+        2
+      )
+    );
+  }
+  return mergeMeshList(parts);
+}
+
+function createMessyHairMesh(): MeshGeometryData {
+  // Single merged mesh: sculpted haircap + ~46 smaller, flattened, tousled hair locks
+  // evenly distributed via a golden-angle Fibonacci spiral and lying organically along
+  // the scalp with playful lifted tips (no giant puffs, 1 draw call!).
+  const parts: MeshGeometryData[] = [createHairCapMesh(12, 24)];
+  const totalSphereSamples = 96;
+  for (let i = 0; i < totalSphereSamples; i++) {
+    const cosPhi = 1 - (2 * (i + 0.5)) / totalSphereSamples;
+    const phi = Math.acos(Math.max(-1, Math.min(1, cosPhi)));
+    const theta = (i * GOLDEN_ANGLE) % (Math.PI * 2);
+    const limit = hairCapMaxPhi(theta) - 0.03 * Math.PI;
+    if (phi > limit) continue;
+
+    const sinPhi = Math.sin(phi);
+    const nx = Math.cos(theta) * sinPhi;
+    const ny = cosPhi;
+    const nz = Math.sin(theta) * sinPhi;
+
+    // Tangent basis along scalp: ePhi (downhill away from crown) & eTheta (around head)
+    const ePhiX = Math.cos(theta) * cosPhi;
+    const ePhiY = -sinPhi;
+    const ePhiZ = Math.sin(theta) * cosPhi;
+    const eThX = -Math.sin(theta);
+    const eThZ = Math.cos(theta);
+
+    // Deterministic tousled swirl angle so adjacent locks cross & ruffle naturally
+    const hash = Math.sin(i * 12.9898) * 43758.5453;
+    const frac = hash - Math.floor(hash); // 0..1
+    const swirl = (frac - 0.5) * 1.9; // ~±55 deg tousled sweep
+    const cs = Math.cos(swirl);
+    const ss = Math.sin(swirl);
+    const tanX = ePhiX * cs + eThX * ss;
+    const tanY = ePhiY * cs;
+    const tanZ = ePhiZ * cs + eThZ * ss;
+
+    // Soft tousled locks lying mostly tangential along the scalp with gently flicked tips (distinct from spiky!)
+    const lift = 0.28 + frac * 0.14;
+    const outX = tanX + nx * lift;
+    const outY = tanY + ny * lift;
+    const outZ = tanZ + nz * lift;
+    const oLen = Math.hypot(outX, outY, outZ) || 1;
+
+    // Root smoothly inside scalp so soft overlapping locks ruffle naturally over the head
+    const rootR = 0.96;
+    const width = 0.095 + frac * 0.025;
+    const thick = 0.055 + frac * 0.014;
+    const len = 0.2 + frac * 0.06;
+    parts.push(
+      buildCurvedTuftGeometry(
+        [nx * rootR, ny * rootR, nz * rootR],
+        [outX / oLen, outY / oLen, outZ / oLen],
+        [nx, ny, nz],
+        width,
+        thick,
+        len,
+        0.24,
+        6,
+        2,
+        false
+      )
+    );
+  }
+  return mergeMeshList(parts);
+}
+
+function createSweptHairMesh(): MeshGeometryData {
+  // Single merged mesh: sculpted haircap + one continuous sleek side-swept quiff wave
+  // flowing seamlessly across the front crown without separate capsule seams (1 draw call!).
+  const parts: MeshGeometryData[] = [createHairCapMesh(12, 24)];
+
+  const uSegs = 16;
+  const rSegs = 10;
+  const positions: number[] = [];
+  const indices: number[] = [];
+
+  // Spine curves across the upper front crown from left hairline (-X) up & across to right (+X)
+  const spineAt = (t: number): { x: number; y: number; z: number; rw: number; rh: number } => {
+    const x = -0.48 + t * 1.02;
+    const arch = Math.sin(t * Math.PI);
+    const y = 0.68 + arch * 0.23 + t * 0.04;
+    const z = 0.36 + arch * 0.18 - t * 0.08;
+    const rw = 0.07 + Math.pow(arch, 0.68) * 0.22;
+    const rh = 0.055 + Math.pow(arch, 0.76) * 0.12;
+    return { x, y, z, rw, rh };
+  };
+
+  for (let iu = 0; iu <= uSegs; iu++) {
+    const t = iu / uSegs;
+    const p = spineAt(t);
+    const pPrev = spineAt(Math.max(0, t - 0.02));
+    const pNext = spineAt(Math.min(1, t + 0.02));
+    const tx = pNext.x - pPrev.x;
+    const ty = pNext.y - pPrev.y;
+    const tz = pNext.z - pPrev.z;
+    const tLen = Math.hypot(tx, ty, tz) || 1;
+    const T = [tx / tLen, ty / tLen, tz / tLen];
+    // Up-ish normal B = normalize(cross(T, (0,0,1))) or radial outward from head center
+    const rLen = Math.hypot(p.x, p.y, p.z) || 1;
+    let nx = p.x / rLen;
+    let ny = p.y / rLen;
+    let nz = p.z / rLen;
+    const d = nx * T[0] + ny * T[1] + nz * T[2];
+    nx -= T[0] * d;
+    ny -= T[1] * d;
+    nz -= T[2] * d;
+    const nLen = Math.hypot(nx, ny, nz) || 1;
+    nx /= nLen;
+    ny /= nLen;
+    nz /= nLen;
+    // Side vector S = N x T
+    const sx = ny * T[2] - nz * T[1];
+    const sy = nz * T[0] - nx * T[2];
+    const sz = nx * T[1] - ny * T[0];
+
+    for (let ir = 0; ir <= rSegs; ir++) {
+      const a = (ir / rSegs) * Math.PI * 2;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      positions.push(
+        p.x + sx * ca * p.rw + nx * sa * p.rh,
+        p.y + sy * ca * p.rw + ny * sa * p.rh,
+        p.z + sz * ca * p.rw + nz * sa * p.rh
+      );
+    }
+  }
+
+  const row = rSegs + 1;
+  for (let iu = 0; iu < uSegs; iu++) {
+    for (let ir = 0; ir < rSegs; ir++) {
+      const a = iu * row + ir;
+      const b = a + row;
+      indices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+  const posArr = new Float32Array(positions);
+  const idxArr = new Uint16Array(indices);
+  parts.push({
+    positions: posArr,
+    normals: computeSmoothNormals(posArr, idxArr),
+    indices: idxArr,
+  });
+
+  return mergeMeshList(parts);
+}
+
+const curlyHairMeshCache = new Map<string, MeshGeometryData>();
+
+/**
+ * Generates a single unified, watertight sculpted curly-hair shell mesh:
+ * - At short lengths (`hairLength <= 0.08`): lush billowy curly crown wrapping cleanly to the nape.
+ * - At medium..long lengths: seamless unified crown + falling curly cascade down to `-dropRatio`
+ *   with evenly distributed Fibonacci curl domes sculpted directly into the mesh (1 draw call,
+ *   ~2,400 tris — replacing 56 separate spheres & 17,920 tris!).
+ */
+export function createCurlyHairMesh(
+  hairLength: number,
+  dropRatio: number
+): MeshGeometryData {
+  const isCropped = hairLength <= 0.08;
+  const qDrop = isCropped
+    ? 0
+    : Math.max(0.45, Math.min(2.6, Math.round(dropRatio * 25) / 25));
+  const cacheKey = isCropped ? 'cropped' : `c:${qDrop.toFixed(2)}`;
+  const cached = curlyHairMeshCache.get(cacheKey);
+  if (cached) return cached;
+
+  // 1. Build evenly spaced 3D curl-dome centers across crown (+ falling skirt when not cropped)
+  const curlCenters: Array<[number, number, number, number]> = [];
+  const crownSamples = 68;
+  for (let i = 0; i < crownSamples; i++) {
+    const cosPhi = 1 - (2 * (i + 0.5)) / crownSamples;
+    const phi = Math.acos(Math.max(-1, Math.min(1, cosPhi)));
+    const theta = (i * GOLDEN_ANGLE) % (Math.PI * 2);
+    const maxP = isCropped ? hairCapMaxPhi(theta) : Math.PI * 0.52;
+    if (phi > maxP) continue;
+    if (!isCropped && Math.sin(theta) > 0.34 && phi > hairCapMaxPhi(theta)) {
+      continue;
+    }
+    const sp = Math.sin(phi);
+    const r = 1.05;
+    curlCenters.push([
+      Math.cos(theta) * sp * r,
+      cosPhi * r,
+      Math.sin(theta) * sp * r,
+      0.28,
+    ]);
+  }
+  if (!isCropped) {
+    const skirtTiers = Math.max(2, Math.round(qDrop * 4.2));
+    const perTier = 12;
+    for (let tier = 0; tier < skirtTiers; tier++) {
+      const vt = (tier + 0.5) / skirtTiers;
+      const y = -vt * qDrop;
+      const stagger = (tier % 2) * 0.5;
+      for (let k = 0; k < perTier; k++) {
+        const u = (k + stagger) / perTier;
+        if (u > 1) continue;
+        const theta = Math.PI * 0.86 + u * Math.PI * 1.28;
+        const r = 1.08 + vt * 0.05;
+        curlCenters.push([Math.cos(theta) * r, y, Math.sin(theta) * r, 0.29]);
+      }
+    }
+  }
+
+  const curlBumpAt = (x: number, y: number, z: number): number => {
+    let best = 0;
+    for (let i = 0; i < curlCenters.length; i++) {
+      const c = curlCenters[i];
+      const dx = x - c[0];
+      const dy = y - c[1];
+      const dz = z - c[2];
+      const d2 = dx * dx + dy * dy + dz * dz;
+      const r2 = c[3] * c[3];
+      if (d2 < r2) {
+        const v = 1 - d2 / r2;
+        if (v > best) best = v;
+      }
+    }
+    return Math.pow(best, 0.62) * 0.21;
+  };
+
+  const lonSegs = 36;
+  const frontHalfSegs = 6;
+  const skirtStartIx = frontHalfSegs;
+  const skirtEndIx = lonSegs - frontHalfSegs;
+  const skirtUCount = skirtEndIx - skirtStartIx;
+  const crownSegs = 12;
+  const skirtSegs = isCropped ? 0 : Math.max(8, Math.round(6 + qDrop * 6));
+
+  const positions: number[] = [];
+  const outerIndices: number[] = [];
+  const innerIndices: number[] = [];
+
+  const thetaForIx = (ix: number): number =>
+    Math.PI / 2 + (ix / lonSegs) * Math.PI * 2;
+
+  const phiEndForIx = (ix: number): number => {
+    if (isCropped) {
+      return hairCapMaxPhi(thetaForIx(ix));
+    }
+    const distFromFront = Math.min(ix, lonSegs - ix);
+    if (distFromFront >= frontHalfSegs) {
+      return Math.PI * 0.5;
+    }
+    const uFront = distFromFront / frontHalfSegs;
+    return Math.PI * (0.24 + 0.26 * Math.pow(uFront, 1.65));
+  };
+
+  // 1. Sculpted Curly Crown Dome
+  const crownRow = lonSegs + 1;
+  for (let iy = 0; iy <= crownSegs; iy++) {
+    const v = iy / crownSegs;
+    for (let ix = 0; ix <= lonSegs; ix++) {
+      const theta = thetaForIx(ix);
+      const phi = v * phiEndForIx(ix);
+      const sinPhi = Math.sin(phi);
+      const cosPhi = Math.cos(phi);
+      const nx = Math.cos(theta) * sinPhi;
+      const ny = cosPhi;
+      const nz = Math.sin(theta) * sinPhi;
+      const baseR = 1.04;
+      const edgeFade = isCropped
+        ? 1 - Math.pow(Math.max(0, (v - 0.85) / 0.15), 2) * 0.45
+        : Math.min(ix, lonSegs - ix) < frontHalfSegs
+          ? 1 - Math.pow(Math.max(0, (v - 0.82) / 0.18), 2) * 0.55
+          : 1;
+      const bump = curlBumpAt(nx * baseR, ny * baseR, nz * baseR) * edgeFade;
+      const r = baseR + bump;
+      positions.push(nx * r, ny * r, nz * r);
+    }
+  }
+  for (let iy = 0; iy < crownSegs; iy++) {
+    for (let ix = 0; ix < lonSegs; ix++) {
+      const a = iy * crownRow + ix;
+      const b = a + crownRow;
+      outerIndices.push(a, a + 1, b, b, a + 1, b + 1);
+    }
+  }
+
+  // Rolled-in forehead hem (or full perimeter hem when cropped)
+  const addRolledHem = (startIx: number, endIx: number) => {
+    const hemBase = positions.length / 3;
+    const crownLastRow = crownSegs * crownRow;
+    for (let ix = startIx; ix <= endIx; ix++) {
+      const theta = thetaForIx(ix);
+      const phi = phiEndForIx(ix);
+      const sinPhi = Math.sin(phi);
+      const cosPhi = Math.cos(phi);
+      const rHem = 0.94;
+      positions.push(
+        Math.cos(theta) * sinPhi * rHem,
+        cosPhi * rHem,
+        Math.sin(theta) * sinPhi * rHem
+      );
+    }
+    for (let ix = startIx; ix < endIx; ix++) {
+      const c0 = crownLastRow + ix;
+      const c1 = c0 + 1;
+      const h0 = hemBase + (ix - startIx);
+      const h1 = h0 + 1;
+      innerIndices.push(c0, c1, h0, h0, c1, h1);
+    }
+  };
+
+  let outerSkirtStart = positions.length / 3;
+  let outerSkirtEnd = outerSkirtStart;
+
+  if (isCropped) {
+    addRolledHem(0, lonSegs);
+  } else {
+    addRolledHem(0, skirtStartIx);
+    addRolledHem(skirtEndIx, lonSegs);
+
+    const skirtRow = skirtUCount + 1;
+    const crownEqRowBase = crownSegs * crownRow + skirtStartIx;
+    const evalCurlySkirt = (
+      sIdx: number,
+      v: number,
+      isInner: boolean
+    ): [number, number, number] => {
+      const ix = skirtStartIx + sIdx;
+      const u = sIdx / skirtUCount;
+      const edgeDist = Math.sin(u * Math.PI);
+      const theta = thetaForIx(ix);
+      const ct = Math.cos(theta);
+      const st = Math.sin(theta);
+
+      const frontLift = (1 - edgeDist) * Math.min(0.14, qDrop * 0.1);
+      const hemScallop = Math.sin(theta * 9) * 0.055 * edgeDist;
+      const y = v * (-qDrop + frontLift + hemScallop);
+
+      const flare = v * v * (3 - 2 * v);
+      const baseR = 1.04 + 0.065 * flare;
+      const hemTaper = v > 0.88 ? 1 - ((v - 0.88) / 0.12) * 0.35 : 1;
+      const bump = isInner
+        ? 0
+        : curlBumpAt(ct * baseR, y, st * baseR) * hemTaper;
+      const thickness = (0.12 + 0.04 * edgeDist) * (0.4 + 0.6 * edgeDist);
+      const finalR = isInner ? Math.max(0.76, baseR - thickness) : baseR + bump;
+      return [ct * finalR, y, st * finalR];
+    };
+
+    outerSkirtStart = positions.length / 3;
+    for (let iv = 1; iv <= skirtSegs; iv++) {
+      const v = iv / skirtSegs;
+      for (let sIdx = 0; sIdx <= skirtUCount; sIdx++) {
+        const [x, y, z] = evalCurlySkirt(sIdx, v, false);
+        positions.push(x, y, z);
+      }
+    }
+    outerSkirtEnd = positions.length / 3;
+    const outerVertexAt = (iv: number, sIdx: number): number =>
+      iv === 0
+        ? crownEqRowBase + sIdx
+        : outerSkirtStart + (iv - 1) * skirtRow + sIdx;
+
+    for (let iv = 0; iv < skirtSegs; iv++) {
+      for (let sIdx = 0; sIdx < skirtUCount; sIdx++) {
+        const a = outerVertexAt(iv, sIdx);
+        const b = outerVertexAt(iv + 1, sIdx);
+        const c = outerVertexAt(iv, sIdx + 1);
+        const d = outerVertexAt(iv + 1, sIdx + 1);
+        outerIndices.push(a, c, b, b, c, d);
+      }
+    }
+
+    // Inner lining + bottom hem & cheek edge stitching
+    const innerSkirtBase = positions.length / 3;
+    for (let iv = 0; iv <= skirtSegs; iv++) {
+      const v = iv / skirtSegs;
+      for (let sIdx = 0; sIdx <= skirtUCount; sIdx++) {
+        const [x, y, z] = evalCurlySkirt(sIdx, v, true);
+        positions.push(x, y, z);
+      }
+    }
+    for (let iv = 0; iv < skirtSegs; iv++) {
+      for (let sIdx = 0; sIdx < skirtUCount; sIdx++) {
+        const a = innerSkirtBase + iv * skirtRow + sIdx;
+        const b = a + skirtRow;
+        innerIndices.push(a, b, a + 1, b, b + 1, a + 1);
+      }
+    }
+    for (let sIdx = 0; sIdx < skirtUCount; sIdx++) {
+      const o0 = outerVertexAt(skirtSegs, sIdx);
+      const o1 = outerVertexAt(skirtSegs, sIdx + 1);
+      const i0 = innerSkirtBase + skirtSegs * skirtRow + sIdx;
+      const i1 = i0 + 1;
+      innerIndices.push(o0, o1, i0, i0, o1, i1);
+    }
+    for (let iv = 0; iv < skirtSegs; iv++) {
+      const lo0 = outerVertexAt(iv, 0);
+      const lo1 = outerVertexAt(iv + 1, 0);
+      const li0 = innerSkirtBase + iv * skirtRow;
+      const li1 = li0 + skirtRow;
+      innerIndices.push(lo0, lo1, li0, li0, lo1, li1);
+
+      const ro0 = outerVertexAt(iv, skirtUCount);
+      const ro1 = outerVertexAt(iv + 1, skirtUCount);
+      const ri0 = innerSkirtBase + iv * skirtRow + skirtUCount;
+      const ri1 = ri0 + skirtRow;
+      innerIndices.push(ro0, ri0, ro1, ri0, ri1, ro1);
+    }
+  }
+
+  const posArr = new Float32Array(positions);
+  const outerIdxArr = new Uint16Array(outerIndices);
+  const allIdxArr = new Uint16Array([...outerIndices, ...innerIndices]);
+  const outerNormals = computeSmoothNormals(posArr, outerIdxArr);
+  const allNormals = computeSmoothNormals(posArr, allIdxArr);
+
+  const crownVertCount = (crownSegs + 1) * crownRow;
+  for (let i = 0; i < crownVertCount; i++) {
+    const i3 = i * 3;
+    allNormals[i3] = outerNormals[i3];
+    allNormals[i3 + 1] = outerNormals[i3 + 1];
+    allNormals[i3 + 2] = outerNormals[i3 + 2];
+  }
+  for (let i = outerSkirtStart; i < outerSkirtEnd; i++) {
+    const i3 = i * 3;
+    allNormals[i3] = outerNormals[i3];
+    allNormals[i3 + 1] = outerNormals[i3 + 1];
+    allNormals[i3 + 2] = outerNormals[i3 + 2];
+  }
+  // Weld pole & front seam normals
+  for (let ix = 0; ix <= lonSegs; ix++) {
+    const i3 = ix * 3;
+    allNormals[i3] = 0;
+    allNormals[i3 + 1] = 1;
+    allNormals[i3 + 2] = 0;
+  }
+  for (let iy = 1; iy <= crownSegs; iy++) {
+    const a3 = iy * crownRow * 3;
+    const b3 = (iy * crownRow + lonSegs) * 3;
+    const nx = allNormals[a3] + allNormals[b3];
+    const ny = allNormals[a3 + 1] + allNormals[b3 + 1];
+    const nz = allNormals[a3 + 2] + allNormals[b3 + 2];
+    const len = Math.hypot(nx, ny, nz) || 1;
+    allNormals[a3] = allNormals[b3] = nx / len;
+    allNormals[a3 + 1] = allNormals[b3 + 1] = ny / len;
+    allNormals[a3 + 2] = allNormals[b3 + 2] = nz / len;
+  }
+
+  const result: MeshGeometryData = {
+    positions: posArr,
+    normals: allNormals,
+    indices: allIdxArr,
+  };
+  if (curlyHairMeshCache.size > 32) {
+    curlyHairMeshCache.clear();
+  }
+  curlyHairMeshCache.set(cacheKey, result);
+  return result;
+}
+
+const cachedPrimitiveMeshes = new Map<AvatarPrimitiveShape, MeshGeometryData>();
+const mergedBangsCache = new WeakMap<
+  MeshGeometryData,
+  Map<string, MeshGeometryData>
+>();
+
+/**
+ * Returns a cached shared template mesh for a unit primitive shape.
+ */
+export function getCachedPrimitiveMesh(
+  shape: AvatarPrimitiveShape
+): MeshGeometryData {
+  let cached = cachedPrimitiveMeshes.get(shape);
+  if (!cached) {
+    cached = createAvatarPrimitiveMesh(shape);
+    cachedPrimitiveMeshes.set(shape, cached);
+  }
+  return cached;
+}
+
+/**
+ * Merges a bangs mesh directly into a hair crown/shell mesh so the entire
+ * hairstyle + bangs renders in ONE single draw call (cached via WeakMap
+ * for zero GC overhead during talking/expression updates).
+ */
+export function mergeHairWithBangs(
+  baseGeometry: MeshGeometryData,
+  bangsStyle: 'straight' | 'side' | 'curtain' | 'wispy',
+  bangsRadiusScale = 1.0
+): MeshGeometryData {
+  const key = `${bangsStyle}:${bangsRadiusScale.toFixed(3)}`;
+  let inner = mergedBangsCache.get(baseGeometry);
+  if (!inner) {
+    inner = new Map();
+    mergedBangsCache.set(baseGeometry, inner);
+  }
+  const hit = inner.get(key);
+  if (hit) return hit;
+
+  const bangsMesh = getCachedPrimitiveMesh(`bangs_${bangsStyle}`);
+  let scaledBangs = bangsMesh;
+  if (Math.abs(bangsRadiusScale - 1) > 1e-4) {
+    const pos = new Float32Array(bangsMesh.positions.length);
+    for (let i = 0; i < pos.length; i++) {
+      pos[i] = bangsMesh.positions[i] * bangsRadiusScale;
+    }
+    scaledBangs = {
+      positions: pos,
+      normals: bangsMesh.normals,
+      indices: bangsMesh.indices,
+    };
+  }
+  const merged = mergeMeshList([baseGeometry, scaledBangs]);
+  inner.set(key, merged);
+  return merged;
+}
+
+export const ALL_AVATAR_PRIMITIVE_SHAPES: readonly AvatarPrimitiveShape[] = [
+  'sphere',
+  'box',
+  'cylinder',
+  'cone',
+  'capsule',
+  'torus',
+  'dome',
+  'arc',
+  'arch',
+  'ring',
+  'bust',
+  'head_square',
+  'head_capsule',
+  'haircap',
+  'hair_messy',
+  'hair_swept',
+  'hair_spiky',
+  'hair_curly',
+  'beard',
+  'ponytail',
+  'hair_drape_straight',
+  'hair_drape_wavy',
+  'bangs_straight',
+  'bangs_side',
+  'bangs_curtain',
+  'bangs_wispy',
+];
+
+/**
  * Generates the shared unit-space triangle mesh for any Lobby avatar primitive
  * shape. Used identically by both the standalone WebGL avatar editor and the
  * Three.js adapter (`createThreeAvatar`) so games and Lobby render identical
- * sculpted geometry (haircap, beard, bust, hollow ring, rounded arcs, etc.).
+ * sculpted geometry (head shapes, haircap, beard, bust, hollow ring, rounded arcs,
+ * wavy/straight hair drapes, smooth ponytail, and bangs).
  */
 export function createAvatarPrimitiveMesh(
   shape: AvatarPrimitiveShape
 ): MeshGeometryData {
   switch (shape) {
     case 'sphere':
-      return createSphereMesh();
+      return createSphereMesh(10, 16);
     case 'box':
       return createBoxMesh();
     case 'cylinder':
-      return createCylinderMesh();
+      return createCylinderMesh(14);
     case 'cone':
-      return createConeMesh();
+      return createConeMesh(10);
     case 'capsule':
-      return createCapsuleMesh();
+      return createCapsuleMesh(12, 5);
     case 'torus':
-      return createTorusMesh();
+      return createTorusMesh(16, 8);
     case 'dome':
-      return createDomeMesh();
+      return createDomeMesh(8, 16);
     case 'arc':
       return createPartialTorusMesh(
         Math.PI / 2 - 0.88,
         Math.PI / 2 + 0.88,
         0.24,
-        18,
-        10
+        14,
+        8
       );
     case 'arch':
-      return createPartialTorusMesh(0, Math.PI, 0.11, 24, 10);
+      return createPartialTorusMesh(0, Math.PI, 0.11, 18, 8);
     case 'ring':
-      return createHollowRingMesh(24, 0.84);
+      return createHollowRingMesh(18, 0.84);
     case 'bust':
-      return createBustMesh(24);
+      return createBustMesh(18);
+    case 'head_square':
+      return createHeadSquareMesh(12, 20);
+    case 'head_capsule':
+      return createHeadCapsuleMesh(12, 20);
     case 'haircap':
-      return createHairCapMesh(14, 28);
+      return createHairCapMesh(12, 24);
+    case 'hair_messy':
+      return createMessyHairMesh();
+    case 'hair_swept':
+      return createSweptHairMesh();
+    case 'hair_spiky':
+      return createSpikyHairMesh();
+    case 'hair_curly':
+      return createCurlyHairMesh(0, 0);
     case 'beard':
-      return createBeardMesh(24, 12);
+      return createBeardMesh(18, 9);
+    case 'ponytail':
+      return createPonytailMesh(16, 12);
+    case 'hair_drape_straight':
+      return createHairDrapeMesh(false, 24, 14);
+    case 'hair_drape_wavy':
+      return createHairDrapeMesh(true, 26, 18);
+    case 'bangs_straight':
+      return createBangsMesh('straight', 20, 7);
+    case 'bangs_side':
+      return createBangsMesh('side', 20, 7);
+    case 'bangs_curtain':
+      return createBangsMesh('curtain', 20, 7);
+    case 'bangs_wispy':
+      return createBangsMesh('wispy', 24, 7);
   }
 }

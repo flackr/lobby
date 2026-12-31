@@ -8,6 +8,7 @@ import {
 } from './avatar.ts';
 import { renderAvatar2D } from './avatar_2d.ts';
 import {
+  ALL_AVATAR_PRIMITIVE_SHAPES,
   createAvatarPrimitiveMesh,
   type MeshGeometryData,
 } from './avatar_geometry.ts';
@@ -205,6 +206,7 @@ export class AvatarWebGLViewer {
   #gl: WebGLRenderingContext | null = null;
   #program: WebGLProgram | null = null;
   #meshes: Map<AvatarPrimitiveShape, GlMeshBuffers> = new Map();
+  #customMeshes: Map<MeshGeometryData, GlMeshBuffers> = new Map();
   #aPosition = -1;
   #aNormal = -1;
   #uModelView: WebGLUniformLocation | null = null;
@@ -369,44 +371,55 @@ export class AvatarWebGLViewer {
     this.#uRoughness = gl.getUniformLocation(program, 'uRoughness');
     this.#uEmissive = gl.getUniformLocation(program, 'uEmissive');
 
-    const upload = (data: MeshGeometryData): GlMeshBuffers => {
-      const posBuffer = gl!.createBuffer()!;
-      gl!.bindBuffer(gl!.ARRAY_BUFFER, posBuffer);
-      gl!.bufferData(gl!.ARRAY_BUFFER, data.positions, gl!.STATIC_DRAW);
+    for (const shape of ALL_AVATAR_PRIMITIVE_SHAPES) {
+      this.#meshes.set(shape, this.#uploadMesh(gl, createAvatarPrimitiveMesh(shape)));
+    }
+    this.#syncCustomMeshes();
+  }
 
-      const normBuffer = gl!.createBuffer()!;
-      gl!.bindBuffer(gl!.ARRAY_BUFFER, normBuffer);
-      gl!.bufferData(gl!.ARRAY_BUFFER, data.normals, gl!.STATIC_DRAW);
+  #uploadMesh(
+    gl: WebGLRenderingContext,
+    data: MeshGeometryData
+  ): GlMeshBuffers {
+    const posBuffer = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data.positions, gl.STATIC_DRAW);
 
-      const idxBuffer = gl!.createBuffer()!;
-      gl!.bindBuffer(gl!.ELEMENT_ARRAY_BUFFER, idxBuffer);
-      gl!.bufferData(gl!.ELEMENT_ARRAY_BUFFER, data.indices, gl!.STATIC_DRAW);
+    const normBuffer = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, normBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, data.normals, gl.STATIC_DRAW);
 
-      return {
-        posBuffer,
-        normBuffer,
-        idxBuffer,
-        indexCount: data.indices.length,
-      };
+    const idxBuffer = gl.createBuffer()!;
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, data.indices, gl.STATIC_DRAW);
+
+    return {
+      posBuffer,
+      normBuffer,
+      idxBuffer,
+      indexCount: data.indices.length,
     };
+  }
 
-    const shapes: AvatarPrimitiveShape[] = [
-      'sphere',
-      'box',
-      'cylinder',
-      'cone',
-      'capsule',
-      'torus',
-      'dome',
-      'arc',
-      'arch',
-      'ring',
-      'bust',
-      'haircap',
-      'beard',
-    ];
-    for (const shape of shapes) {
-      this.#meshes.set(shape, upload(createAvatarPrimitiveMesh(shape)));
+  #syncCustomMeshes(): void {
+    const gl = this.#gl;
+    if (!gl) return;
+    const needed = new Set<MeshGeometryData>();
+    for (const part of this.#parts) {
+      if (part.geometry) {
+        needed.add(part.geometry);
+        if (!this.#customMeshes.has(part.geometry)) {
+          this.#customMeshes.set(part.geometry, this.#uploadMesh(gl, part.geometry));
+        }
+      }
+    }
+    for (const [geom, buf] of this.#customMeshes) {
+      if (!needed.has(geom)) {
+        gl.deleteBuffer(buf.posBuffer);
+        gl.deleteBuffer(buf.normBuffer);
+        gl.deleteBuffer(buf.idxBuffer);
+        this.#customMeshes.delete(geom);
+      }
     }
   }
 
@@ -449,6 +462,7 @@ export class AvatarWebGLViewer {
       this.#preferredColor,
       this.#expression
     );
+    this.#syncCustomMeshes();
     this.render();
   }
 
@@ -515,7 +529,9 @@ export class AvatarWebGLViewer {
     view = mat4Multiply(view, mat4RotateY(this.#yaw));
 
     for (const part of this.#parts) {
-      const mesh = this.#meshes.get(part.shape);
+      const mesh = part.geometry
+        ? this.#customMeshes.get(part.geometry)
+        : this.#meshes.get(part.shape);
       if (!mesh) continue;
 
       let model = mat4Translate(
@@ -579,6 +595,12 @@ export class AvatarWebGLViewer {
         this.#gl.deleteBuffer(mesh.idxBuffer);
       }
       this.#meshes.clear();
+      for (const mesh of this.#customMeshes.values()) {
+        this.#gl.deleteBuffer(mesh.posBuffer);
+        this.#gl.deleteBuffer(mesh.normBuffer);
+        this.#gl.deleteBuffer(mesh.idxBuffer);
+      }
+      this.#customMeshes.clear();
       if (this.#program) {
         this.#gl.deleteProgram(this.#program);
         this.#program = null;

@@ -4,10 +4,12 @@ import {
   DEFAULT_PREFERRED_COLOR,
   EYE_IRIS_COLOR_PRESETS,
   HAIR_COLOR_PRESETS,
+  HAIR_STYLES_WITH_LENGTH,
   normalizeHexColor,
   PREFERRED_COLOR_PRESETS,
   resolveAvatar,
   SKIN_AND_HEAD_COLOR_PRESETS,
+  VALID_AVATAR_BANGS_STYLES,
   VALID_AVATAR_BEARD_STYLES,
   VALID_AVATAR_EYE_STYLES,
   VALID_AVATAR_EYEBROW_STYLES,
@@ -82,15 +84,19 @@ const LABELS: Record<string, string> = {
   goatee: 'Goatee',
   full: 'Full',
   short: 'Short',
+  messy: 'Messy',
+  swept: 'Swept',
   tuft: 'Tuft',
+  straight: 'Straight',
+  wavy: 'Wavy',
   curly: 'Curly',
-  long_curly: 'Long Curly',
-  bob: 'Bob',
-  long: 'Long',
   ponytail: 'Ponytail',
   mohawk: 'Mohawk',
   bun: 'Bun',
   spiky: 'Spiky',
+  side: 'Side Swept',
+  curtain: 'Curtain',
+  wispy: 'Wispy',
   sunglasses: 'Shades',
   cap: 'Cap',
   beanie: 'Beanie',
@@ -604,7 +610,28 @@ export function mountAvatarEditor(
       state.avatar.hair = val;
     }
   );
-  addColorGroup(
+  const hairLengthGroup = addSliderGroup(
+    hairPanel,
+    'Hair Length',
+    0,
+    1,
+    0.05,
+    () => state.avatar.hairLength,
+    (v) => {
+      state.avatar.hairLength = v;
+    },
+    (v) => (v < 0.25 ? 'Short' : v < 0.72 ? 'Medium' : 'Long')
+  );
+  const bangsGroup = addChoiceGroup(
+    hairPanel,
+    'Bangs',
+    VALID_AVATAR_BANGS_STYLES,
+    () => state.avatar.bangs,
+    (val) => {
+      state.avatar.bangs = val;
+    }
+  );
+  const hairColorGroup = addColorGroup(
     hairPanel,
     'Hair Colour',
     HAIR_COLOR_PRESETS,
@@ -615,6 +642,13 @@ export function mountAvatarEditor(
     },
     { autoLabel: 'Auto' }
   );
+  syncCallbacks.push(() => {
+    const hasHair = state.avatar.hair !== 'none';
+    const supportsLength = HAIR_STYLES_WITH_LENGTH.includes(state.avatar.hair);
+    hairLengthGroup.classList.toggle('hidden', !supportsLength);
+    bangsGroup.classList.toggle('hidden', !hasHair);
+    hairColorGroup.classList.toggle('hidden', !hasHair);
+  });
 
   // --- Tab 4: Accessories ---
   const accPanel = el('div', 'avatar-tab-panel');

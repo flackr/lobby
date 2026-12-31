@@ -137,31 +137,42 @@ function drawFittedScalpHair(
   rx: number,
   ry: number,
   color: string,
-  options: { foreheadYRatio?: number; templeDropRatio?: number; expand?: number } = {}
+  options: {
+    foreheadYRatio?: number;
+    templeDropRatio?: number;
+    expand?: number;
+    headShape?: ResolvedParametricAvatar['headShape'];
+  } = {}
 ): void {
   const foreheadY = headCy - ry * (options.foreheadYRatio ?? 0.46);
   const templeY = headCy - ry * (options.templeDropRatio ?? 0.08);
-  const ex = options.expand ?? 1.06;
+  const isSquare = options.headShape === 'square';
+  const ex = Math.max(options.expand ?? 1.06, isSquare ? 1.07 : 0);
   const rxOut = rx * ex;
   const ryOut = ry * (ex + 0.02);
+  // On square heads, pull outer crown Bezier control points toward the rounded-square corners
+  // so the upper corners of the head never poke through the hair silhouette!
+  const cX1 = isSquare ? 1.04 : 1.02;
+  const cY1 = isSquare ? 1.01 : 0.86;
+  const cX2 = isSquare ? 0.96 : 0.56;
 
   ctx.fillStyle = color;
   ctx.beginPath();
-  // Start at left temple, follow outer scalp ellipse over top to right temple
+  // Start at left temple, follow outer scalp arch over top to right temple
   ctx.moveTo(cx - rxOut, templeY);
   ctx.bezierCurveTo(
-    cx - rxOut * 1.02,
-    headCy - ryOut * 0.86,
-    cx - rxOut * 0.56,
+    cx - rxOut * cX1,
+    headCy - ryOut * cY1,
+    cx - rxOut * cX2,
     headCy - ryOut * 1.04,
     cx,
     headCy - ryOut * 1.04
   );
   ctx.bezierCurveTo(
-    cx + rxOut * 0.56,
+    cx + rxOut * cX2,
     headCy - ryOut * 1.04,
-    cx + rxOut * 1.02,
-    headCy - ryOut * 0.86,
+    cx + rxOut * cX1,
+    headCy - ryOut * cY1,
     cx + rxOut,
     templeY
   );
@@ -278,40 +289,81 @@ export function renderAvatar2D(
   }
 
   const topY = headCy - ry;
+  const hairLen = clampNumber(r.hairLength, 0, 1);
   const hairDark = mixHexColors(r.hairColor, '#0b1019', 0.24);
   const hairMidDark = mixHexColors(r.hairColor, '#0b1019', 0.14);
+  const hairHighlight = mixHexColors(r.hairColor, '#ffffff', 0.14);
 
   // Back hair layers (drawn behind shoulders & head)
-  if (r.hair === 'bob' || r.hair === 'long') {
-    const drop = r.hair === 'long' ? ry * 1.48 : ry * 0.92;
+  if (r.hair === 'straight') {
+    const drop = ry * (0.86 + hairLen * 1.38);
     ctx.fillStyle = hairDark;
     drawRoundedRectPath(
       ctx,
-      cx - rx * 1.16,
+      cx - rx * (1.14 + hairLen * 0.06),
       headCy - ry * 0.72,
-      rx * 2.32,
+      rx * (2.28 + hairLen * 0.12),
       ry * 0.72 + drop,
       rx * 0.68
     );
     ctx.fill();
+  } else if (r.hair === 'wavy') {
+    // Flowing sinusoidal wavy back curtain (smooth S-waves along sides & scalloped bottom)
+    const drop = ry * (0.88 + hairLen * 1.38);
+    const waveSteps = Math.max(14, Math.round(14 + hairLen * 14));
+    const waveCycles = 1.25 + hairLen * 1.75;
+    const waveAmp = rx * (0.068 + hairLen * 0.045);
+    const startY = headCy - ry * 0.42;
+    const endY = headCy + drop;
+    ctx.fillStyle = hairDark;
+    ctx.beginPath();
+    ctx.moveTo(cx - rx * 1.05, startY);
+    for (let i = 1; i <= waveSteps; i++) {
+      const t = i / waveSteps;
+      const y = startY + (endY - startY) * t;
+      const env = Math.sin(Math.min(1, t * 1.6) * (Math.PI / 2));
+      const width = rx * (1.05 + t * 0.14) + Math.sin(t * Math.PI * 2 * waveCycles) * waveAmp * env;
+      ctx.lineTo(cx - width, y);
+    }
+    // Gentle wavy bottom hem
+    const hemSegs = 12;
+    for (let i = 1; i <= hemSegs; i++) {
+      const u = i / hemSegs;
+      const x = cx - rx * 1.15 + rx * 2.3 * u;
+      const y = endY + Math.sin(u * Math.PI * 4) * ry * 0.055;
+      ctx.lineTo(x, y);
+    }
+    for (let i = waveSteps; i >= 0; i--) {
+      const t = i / waveSteps;
+      const y = startY + (endY - startY) * t;
+      const env = Math.sin(Math.min(1, t * 1.6) * (Math.PI / 2));
+      const width = rx * (1.05 + t * 0.14) + Math.sin(t * Math.PI * 2 * waveCycles) * waveAmp * env;
+      ctx.lineTo(cx + width, y);
+    }
+    ctx.closePath();
+    ctx.fill();
   } else if (r.hair === 'ponytail') {
-    // Graceful swooping ponytail peeking cleanly behind the right side of the head/neck
+    // Graceful swooping ponytail peeking cleanly behind the right side of the head/neck,
+    // scaling smoothly with hairLength (0 = sporty short -> 0.5 = classic -> 1.0 = long flowing)
+    const lenScale = 0.58 + hairLen * 0.92;
+    const reachX = 1.24 + hairLen * 0.34;
+    const dropY = 0.72 + hairLen * 1.06;
     ctx.fillStyle = hairDark;
     ctx.beginPath();
     ctx.moveTo(cx + rx * 0.68, headCy - ry * 0.22);
     ctx.bezierCurveTo(
-      cx + rx * 1.42,
+      cx + rx * (1.28 + hairLen * 0.22),
       headCy - ry * 0.18,
-      cx + rx * 1.56,
-      headCy + ry * 0.62,
-      cx + rx * 1.24,
-      headCy + ry * 1.24
+      cx + rx * (reachX + 0.28),
+      headCy + ry * (dropY * 0.48),
+      cx + rx * reachX,
+      headCy + ry * dropY
     );
     ctx.bezierCurveTo(
-      cx + rx * 0.94,
-      headCy + ry * 1.02,
-      cx + rx * 0.98,
-      headCy + ry * 0.42,
+      cx + rx * (reachX - 0.32 * lenScale),
+      headCy + ry * (dropY * 0.84),
+      cx + rx * (0.95 + hairLen * 0.08),
+      headCy + ry * (dropY * 0.34),
       cx + rx * 0.66,
       headCy + ry * 0.12
     );
@@ -330,7 +382,7 @@ export function renderAvatar2D(
       Math.PI * 2
     );
     ctx.fill();
-  } else if (r.hair === 'curly' || r.hair === 'long_curly') {
+  } else if (r.hair === 'curly') {
     ctx.fillStyle = hairMidDark;
     const backPuffs: [number, number, number][] = [
       [-rx * 0.95, headCy + ry * 0.08, rx * 0.38],
@@ -341,17 +393,17 @@ export function renderAvatar2D(
       [rx * 0.68, headCy - ry * 0.78, rx * 0.44],
       [0, headCy - ry * 0.96, rx * 0.46],
     ];
-    if (r.hair === 'long_curly') {
+    const tiers = hairLen <= 0.08 ? 0 : Math.max(1, Math.round(hairLen * 5));
+    for (let t = 0; t < tiers; t++) {
+      const y = headCy + ry * (0.48 + t * 0.38);
+      const outX = rx * (0.98 + Math.min(0.14, t * 0.03));
+      const rad = rx * (0.38 - t * 0.012);
       backPuffs.push(
-        [-rx * 1.0, headCy + ry * 0.5, rx * 0.38],
-        [rx * 1.0, headCy + ry * 0.5, rx * 0.38],
-        [-rx * 0.98, headCy + ry * 0.94, rx * 0.36],
-        [rx * 0.98, headCy + ry * 0.94, rx * 0.36],
-        [-rx * 0.82, headCy + ry * 1.32, rx * 0.34],
-        [rx * 0.82, headCy + ry * 1.32, rx * 0.34],
-        [-rx * 0.42, headCy + ry * 1.24, rx * 0.36],
-        [rx * 0.42, headCy + ry * 1.24, rx * 0.36],
-        [0, headCy + ry * 1.2, rx * 0.38]
+        [-outX, y, rad],
+        [outX, y, rad],
+        [-rx * 0.5, y + ry * 0.06, rad * 0.96],
+        [rx * 0.5, y + ry * 0.06, rad * 0.96],
+        [0, y + ry * 0.08, rad]
       );
     }
     for (const [px, py, pr] of backPuffs) {
@@ -360,16 +412,17 @@ export function renderAvatar2D(
       ctx.fill();
     }
   } else if (r.hair === 'spiky') {
-    // Darker back layer of spikes behind the head silhouette for depth
+    // Darker back layer of evenly distributed smaller spikes around the upper arch for depth
     ctx.fillStyle = hairDark;
-    const backSpikes: [number, number, number, number, number][] = [
-      [-rx * 0.34, topY + ry * 0.06, -0.32, s * 0.085, s * 0.14],
-      [rx * 0.34, topY + ry * 0.06, 0.32, s * 0.085, s * 0.14],
-      [-rx * 0.78, headCy - ry * 0.44, -0.78, s * 0.075, s * 0.125],
-      [rx * 0.78, headCy - ry * 0.44, 0.78, s * 0.075, s * 0.125],
-      [0, topY + ry * 0.02, 0.08, s * 0.09, s * 0.15],
-    ];
-    for (const [sx, sy, rot, baseW, len] of backSpikes) {
+    const backCount = 13;
+    for (let i = 0; i < backCount; i++) {
+      const u = i / (backCount - 1); // 0..1 from left temple to right temple
+      const ang = Math.PI * (0.96 - u * 0.92); // PI..0 across top arch
+      const sx = Math.cos(ang) * rx * 1.02;
+      const sy = headCy - Math.sin(ang) * ry * 1.0;
+      const rot = Math.PI / 2 - ang + ((i % 2) * 2 - 1) * 0.08;
+      const baseW = s * 0.034;
+      const len = s * (0.072 + (i % 3) * 0.008);
       ctx.save();
       ctx.translate(cx + sx, sy);
       ctx.rotate(rot);
@@ -1010,24 +1063,123 @@ export function renderAvatar2D(
 
   // Front hair (hugging the head cleanly above the eyebrows!)
   if (r.hair !== 'none') {
+    const isSquare = r.headShape === 'square';
+    const crownX1 = isSquare ? 1.04 : 1.02;
+    const crownY1 = isSquare ? 1.02 : 0.88;
+    const crownX2 = isSquare ? 0.96 : 0.56;
     ctx.fillStyle = r.hairColor;
     if (r.hair === 'short') {
       drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
         foreheadYRatio: 0.5,
         templeDropRatio: 0.14,
         expand: 1.055,
+        headShape: r.headShape,
       });
+    } else if (r.hair === 'messy') {
+      // Short tousled hair: fitted scalp + smaller evenly distributed curved hair tufts across crown & hairline
+      drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
+        foreheadYRatio: 0.5,
+        templeDropRatio: 0.14,
+        expand: 1.055,
+        headShape: r.headShape,
+      });
+      ctx.fillStyle = r.hairColor;
+      const tuftCount = 15;
+      for (let i = 0; i < tuftCount; i++) {
+        const u = i / (tuftCount - 1); // 0..1 evenly across crown from left temple to right temple
+        const ang = Math.PI * (0.94 - u * 0.88);
+        const cornerPush =
+          r.headShape === 'square'
+            ? 1 + 0.08 * Math.pow(Math.sin(ang * 2), 2)
+            : 1;
+        const tx = Math.cos(ang) * rx * 1.01 * cornerPush;
+        const ty = headCy - Math.sin(ang) * ry * 1.01 * cornerPush;
+        const sway = ((i % 2 === 0 ? 1 : -1) * 0.42) + ((i % 3) - 1) * 0.14;
+        const rot = Math.PI / 2 - ang + sway;
+        const tw = s * (0.026 + (i % 3) * 0.004);
+        const tl = s * (0.055 + (i % 2) * 0.012);
+        const bend = (i % 2 === 0 ? 1 : -1) * tw * 1.1;
+        ctx.save();
+        ctx.translate(cx + tx, ty);
+        ctx.rotate(rot);
+        ctx.beginPath();
+        ctx.moveTo(-tw, tl * 0.25);
+        ctx.quadraticCurveTo(-tw * 0.5, -tl * 0.45, bend, -tl);
+        ctx.quadraticCurveTo(tw * 0.9, -tl * 0.38, tw, tl * 0.25);
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+      // Small delicate tousled fringe wisps along upper forehead hairline
+      const wispCount = 8;
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.82, headCy - ry * 0.48);
+      for (let i = 0; i < wispCount; i++) {
+        const x0 = cx - rx * 0.82 + (i / wispCount) * rx * 1.64;
+        const x1 = cx - rx * 0.82 + ((i + 1) / wispCount) * rx * 1.64;
+        const xm = (x0 + x1) * 0.5 + (i % 2 === 0 ? 1 : -1) * rx * 0.04;
+        const tipY = headCy - ry * (0.41 + (i % 3) * 0.028);
+        ctx.quadraticCurveTo(xm, tipY, x1, headCy - ry * 0.52);
+      }
+      ctx.lineTo(cx + rx * 0.82, headCy - ry * 0.78);
+      ctx.lineTo(cx - rx * 0.82, headCy - ry * 0.78);
+      ctx.closePath();
+      ctx.fill();
+    } else if (r.hair === 'swept') {
+      // Stylish side-swept quiff / wave crest rising clearly on the right with a crisp side part on the left
+      drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
+        foreheadYRatio: 0.52,
+        templeDropRatio: 0.14,
+        expand: 1.06,
+        headShape: r.headShape,
+      });
+      ctx.fillStyle = r.hairColor;
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.72, headCy - ry * 0.56);
+      ctx.bezierCurveTo(
+        cx - rx * 0.45,
+        topY - ry * 0.34,
+        cx + rx * 0.36,
+        topY - ry * 0.42,
+        cx + rx * 0.96,
+        headCy - ry * 0.58
+      );
+      ctx.quadraticCurveTo(
+        cx + rx * 1.08,
+        headCy - ry * 0.36,
+        cx + rx * 0.74,
+        headCy - ry * 0.42
+      );
+      ctx.bezierCurveTo(
+        cx + rx * 0.2,
+        headCy - ry * 0.52,
+        cx - rx * 0.32,
+        headCy - ry * 0.38,
+        cx - rx * 0.72,
+        headCy - ry * 0.56
+      );
+      ctx.closePath();
+      ctx.fill();
+      // Subtle crest highlight stroke
+      ctx.strokeStyle = hairHighlight;
+      ctx.lineWidth = Math.max(1.4, s * 0.013);
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.32, topY + ry * 0.02);
+      ctx.quadraticCurveTo(cx + rx * 0.18, topY - ry * 0.16, cx + rx * 0.68, topY + ry * 0.1);
+      ctx.stroke();
     } else if (r.hair === 'tuft') {
       ctx.beginPath();
       ctx.arc(cx - s * 0.02, topY + s * 0.005, s * 0.065, 0, Math.PI * 2);
       ctx.arc(cx + s * 0.05, topY + s * 0.016, s * 0.052, 0, Math.PI * 2);
       ctx.arc(cx + s * 0.008, topY - s * 0.038, s * 0.048, 0, Math.PI * 2);
       ctx.fill();
-    } else if (r.hair === 'curly' || r.hair === 'long_curly') {
+    } else if (r.hair === 'curly') {
       drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
         foreheadYRatio: 0.54,
         templeDropRatio: 0.18,
         expand: 1.04,
+        headShape: r.headShape,
       });
       const frontPuffs: [number, number, number][] = [
         [0, topY + ry * 0.06, s * 0.095],
@@ -1036,67 +1188,61 @@ export function renderAvatar2D(
         [-rx * 0.84, headCy - ry * 0.44, s * 0.082],
         [rx * 0.84, headCy - ry * 0.44, s * 0.082],
       ];
-      if (r.hair === 'long_curly') {
-        frontPuffs.push(
-          [-rx * 1.0, headCy + ry * 0.05, s * 0.075],
-          [rx * 1.0, headCy + ry * 0.05, s * 0.075],
-          [-rx * 1.04, headCy + ry * 0.48, s * 0.076],
-          [rx * 1.04, headCy + ry * 0.48, s * 0.076],
-          [-rx * 0.98, headCy + ry * 0.92, s * 0.074],
-          [rx * 0.98, headCy + ry * 0.92, s * 0.074],
-          [-rx * 0.86, headCy + ry * 1.28, s * 0.068],
-          [rx * 0.86, headCy + ry * 1.28, s * 0.068]
-        );
+      const tiers = hairLen <= 0.08 ? 0 : Math.max(1, Math.round(hairLen * 5));
+      for (let t = 0; t < tiers; t++) {
+        const py = headCy + ry * (0.04 + t * 0.42);
+        const sideX = rx * (0.98 + Math.min(0.1, t * 0.025));
+        const pr = s * (0.076 - t * 0.0025);
+        frontPuffs.push([-sideX, py, pr], [sideX, py, pr]);
       }
       for (const [px, py, pr] of frontPuffs) {
         ctx.beginPath();
         ctx.arc(cx + px, py, pr, 0, Math.PI * 2);
         ctx.fill();
       }
-    } else if (r.hair === 'bob' || r.hair === 'long') {
-      // Single continuous closed path for top scalp + both side drapes (ZERO gap at temples!)
-      const drop = r.hair === 'long' ? ry * 1.48 : ry * 0.86;
+    } else if (r.hair === 'straight') {
+      // Single continuous closed path for top scalp + both sleek side drapes (variable length!)
+      const drop = ry * (0.82 + hairLen * 1.38);
       const rxOut = rx * 1.09;
       const ryOut = ry * 1.1;
       const foreheadY = headCy - ry * 0.48;
+      const endOutX = rx * (0.84 + hairLen * 0.16);
 
       ctx.fillStyle = r.hairColor;
       ctx.beginPath();
-      // Left outer bottom -> up left outer side -> over top crown -> down right outer side -> right outer bottom
-      ctx.moveTo(cx - rx * 0.86, headCy + drop);
+      ctx.moveTo(cx - endOutX, headCy + drop);
       ctx.bezierCurveTo(
-        cx - rx * 1.14,
-        headCy + drop * 0.9,
+        cx - rx * 1.16,
+        headCy + drop * 0.88,
         cx - rx * 1.18,
-        headCy + drop * 0.35,
+        headCy + drop * 0.34,
         cx - rxOut,
         headCy - ry * 0.25
       );
       ctx.bezierCurveTo(
-        cx - rxOut * 1.02,
-        headCy - ryOut * 0.88,
-        cx - rxOut * 0.56,
+        cx - rxOut * crownX1,
+        headCy - ryOut * crownY1,
+        cx - rxOut * crownX2,
         headCy - ryOut * 1.04,
         cx,
         headCy - ryOut * 1.04
       );
       ctx.bezierCurveTo(
-        cx + rxOut * 0.56,
+        cx + rxOut * crownX2,
         headCy - ryOut * 1.04,
-        cx + rxOut * 1.02,
-        headCy - ryOut * 0.88,
+        cx + rxOut * crownX1,
+        headCy - ryOut * crownY1,
         cx + rxOut,
         headCy - ry * 0.25
       );
       ctx.bezierCurveTo(
         cx + rx * 1.18,
-        headCy + drop * 0.35,
-        cx + rx * 1.14,
-        headCy + drop * 0.9,
-        cx + rx * 0.86,
+        headCy + drop * 0.34,
+        cx + rx * 1.16,
+        headCy + drop * 0.88,
+        cx + endOutX,
         headCy + drop
       );
-      // Right inner drape sweeping smoothly up into the forehead hairline
       ctx.bezierCurveTo(
         cx + rx * 0.74,
         headCy + drop * 0.72,
@@ -1105,7 +1251,6 @@ export function renderAvatar2D(
         cx + rx * 0.84,
         foreheadY
       );
-      // Natural curved forehead hairline across to left inner temple
       ctx.bezierCurveTo(
         cx + rx * 0.44,
         foreheadY - ry * 0.14,
@@ -1122,22 +1267,136 @@ export function renderAvatar2D(
         cx - rx * 0.84,
         foreheadY
       );
-      // Left inner drape sweeping smoothly down to left outer bottom
       ctx.bezierCurveTo(
         cx - rx * 0.82,
         headCy + ry * 0.05,
         cx - rx * 0.74,
         headCy + drop * 0.72,
-        cx - rx * 0.86,
+        cx - endOutX,
         headCy + drop
       );
       ctx.closePath();
       ctx.fill();
+    } else if (r.hair === 'wavy') {
+      // Single continuous closed path for top scalp + both flowing S-wave side locks
+      // (zero temple gap or pinhole, smooth cheek framing matching 'straight'!)
+      const drop = ry * (0.84 + hairLen * 1.38);
+      const rxOut = rx * 1.09;
+      const ryOut = ry * 1.1;
+      const foreheadY = headCy - ry * 0.48;
+      const sideStartY = headCy - ry * 0.25;
+      const endY = headCy + drop;
+      const steps = Math.max(14, Math.round(14 + hairLen * 14));
+      const cycles = 1.25 + hairLen * 1.75;
+      const amp = rx * (0.068 + hairLen * 0.042);
+
+      const outerSideX = (side: -1 | 1, t: number): number => {
+        const env = Math.sin(Math.min(1, t * 1.65) * (Math.PI / 2));
+        const wave = Math.sin(t * Math.PI * 2 * cycles) * amp * env;
+        return cx + side * (rxOut + rx * t * 0.08 + wave);
+      };
+      const innerSideX = (side: -1 | 1, t: number): number => {
+        const env = Math.sin(Math.min(1, t * 1.65) * (Math.PI / 2));
+        const wave = Math.sin(t * Math.PI * 2 * cycles + 0.35) * amp * 0.6 * env;
+        // Gently hug the curved cheek near top (0.86*rx), then flow softly downward
+        const cheekBow = Math.sin(Math.min(1, t * 2.2) * Math.PI) * rx * 0.06;
+        const tipTaper = t > 0.84 ? ((t - 0.84) / 0.16) * rx * 0.14 : 0;
+        return cx + side * (rx * (0.84 - t * 0.02) + cheekBow + tipTaper + wave);
+      };
+
+      ctx.fillStyle = r.hairColor;
+      ctx.beginPath();
+      // Left outer wavy contour from tip up to left temple
+      ctx.moveTo(outerSideX(-1, 1), endY);
+      for (let i = steps - 1; i >= 0; i--) {
+        const t = i / steps;
+        ctx.lineTo(outerSideX(-1, t), sideStartY + (endY - sideStartY) * t);
+      }
+      // Smooth continuous scalp arch over the crown to right temple
+      ctx.bezierCurveTo(
+        cx - rxOut * crownX1,
+        headCy - ryOut * crownY1,
+        cx - rxOut * crownX2,
+        headCy - ryOut * 1.04,
+        cx,
+        headCy - ryOut * 1.04
+      );
+      ctx.bezierCurveTo(
+        cx + rxOut * crownX2,
+        headCy - ryOut * 1.04,
+        cx + rxOut * crownX1,
+        headCy - ryOut * crownY1,
+        cx + rxOut,
+        sideStartY
+      );
+      // Right outer wavy contour from right temple down to tip
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        ctx.lineTo(outerSideX(1, t), sideStartY + (endY - sideStartY) * t);
+      }
+      // Right inner wavy contour from tip up to right cheek/forehead corner
+      for (let i = steps; i >= 0; i--) {
+        const t = i / steps;
+        ctx.lineTo(innerSideX(1, t), sideStartY + (endY - sideStartY) * t);
+      }
+      // Smooth arch across right forehead -> center -> left forehead -> left cheek
+      ctx.quadraticCurveTo(
+        cx + rx * 0.86,
+        foreheadY + ry * 0.06,
+        cx + rx * 0.84,
+        foreheadY
+      );
+      ctx.bezierCurveTo(
+        cx + rx * 0.44,
+        foreheadY - ry * 0.14,
+        cx + rx * 0.12,
+        foreheadY - ry * 0.08,
+        cx,
+        foreheadY - ry * 0.1
+      );
+      ctx.bezierCurveTo(
+        cx - rx * 0.32,
+        foreheadY - ry * 0.15,
+        cx - rx * 0.64,
+        foreheadY - ry * 0.08,
+        cx - rx * 0.84,
+        foreheadY
+      );
+      ctx.quadraticCurveTo(
+        cx - rx * 0.86,
+        foreheadY + ry * 0.06,
+        innerSideX(-1, 0),
+        sideStartY
+      );
+      // Left inner wavy contour down to left tip
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps;
+        ctx.lineTo(innerSideX(-1, t), sideStartY + (endY - sideStartY) * t);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      // Subtle wave sheen stroke along each lock center for clear wavy texture in 2D
+      for (const side of [-1, 1] as const) {
+        ctx.strokeStyle = hairHighlight;
+        ctx.lineWidth = Math.max(1.2, s * 0.011);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        for (let i = 2; i <= steps - 1; i++) {
+          const t = i / steps;
+          const y = sideStartY + (endY - sideStartY) * t;
+          const midX = (outerSideX(side, t) + innerSideX(side, t)) * 0.5;
+          if (i === 2) ctx.moveTo(midX, y);
+          else ctx.lineTo(midX, y);
+        }
+        ctx.stroke();
+      }
     } else if (r.hair === 'ponytail') {
       drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
         foreheadYRatio: 0.48,
         templeDropRatio: 0.1,
         expand: 1.065,
+        headShape: r.headShape,
       });
     } else if (r.hair === 'mohawk') {
       drawRoundedRectPath(
@@ -1154,36 +1413,128 @@ export function renderAvatar2D(
         foreheadYRatio: 0.48,
         templeDropRatio: 0.1,
         expand: 1.065,
+        headShape: r.headShape,
       });
       ctx.beginPath();
       ctx.arc(cx, topY - s * 0.06, s * 0.086, 0, Math.PI * 2);
       ctx.fill();
     } else if (r.hair === 'spiky') {
-      // Fitted scalp band high above eyebrows + layered foreground spikes
+      // Fitted scalp band high above eyebrows + evenly spaced row of smaller foreground spikes
       drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
-        foreheadYRatio: 0.6,
-        templeDropRatio: 0.34,
-        expand: 1.04,
+        foreheadYRatio: 0.48,
+        templeDropRatio: 0.14,
+        expand: 1.055,
+        headShape: r.headShape,
       });
       ctx.fillStyle = r.hairColor;
-      const frontSpikes: [number, number, number, number, number][] = [
-        [0, topY + ry * 0.02, 0, s * 0.072, s * 0.14],
-        [-rx * 0.42, topY + ry * 0.1, -0.42, s * 0.066, s * 0.13],
-        [rx * 0.42, topY + ry * 0.1, 0.42, s * 0.066, s * 0.13],
-        [-rx * 0.74, headCy - ry * 0.54, -0.82, s * 0.056, s * 0.11],
-        [rx * 0.74, headCy - ry * 0.54, 0.82, s * 0.056, s * 0.11],
-      ];
-      for (const [sx, sy, rot, baseW, len] of frontSpikes) {
+      const frontCount = 12;
+      for (let i = 0; i < frontCount; i++) {
+        const u = (i + 0.5) / frontCount; // offset neatly between back spikes
+        const ang = Math.PI * (0.94 - u * 0.88);
+        const cornerPush =
+          r.headShape === 'square'
+            ? 1 + 0.08 * Math.pow(Math.sin(ang * 2), 2)
+            : 1;
+        const sx = Math.cos(ang) * rx * 1.0 * cornerPush;
+        const sy = headCy - Math.sin(ang) * ry * 0.99 * cornerPush;
+        const rot = Math.PI / 2 - ang;
+        const baseW = s * 0.032;
+        const len = s * (0.068 + (i % 2) * 0.01);
         ctx.save();
         ctx.translate(cx + sx, sy);
         ctx.rotate(rot);
         ctx.beginPath();
         ctx.moveTo(0, -len);
-        ctx.lineTo(baseW, len * 0.25);
-        ctx.lineTo(-baseW, len * 0.25);
+        ctx.lineTo(baseW, len * 0.35);
+        ctx.lineTo(-baseW, len * 0.35);
         ctx.closePath();
         ctx.fill();
         ctx.restore();
+      }
+    }
+
+    // Configurable forehead bangs (drawn cleanly above eyebrows for any hair style!)
+    if (r.bangs !== 'none') {
+      const browTopY = headCy - ry * 0.38;
+      const crownY = headCy - ry * 0.92;
+      ctx.fillStyle = r.hairColor;
+      if (r.bangs === 'straight') {
+        ctx.beginPath();
+        ctx.moveTo(cx - rx * 0.88, headCy - ry * 0.36);
+        ctx.quadraticCurveTo(cx - rx * 0.86, crownY, cx, crownY - ry * 0.06);
+        ctx.quadraticCurveTo(cx + rx * 0.86, crownY, cx + rx * 0.88, headCy - ry * 0.36);
+        ctx.quadraticCurveTo(cx, browTopY + ry * 0.03, cx - rx * 0.88, headCy - ry * 0.36);
+        ctx.closePath();
+        ctx.fill();
+      } else if (r.bangs === 'side') {
+        // Diagonal side-swept fringe starting higher on the right temple and swooping across to left
+        ctx.beginPath();
+        ctx.moveTo(cx - rx * 0.9, headCy - ry * 0.3);
+        ctx.quadraticCurveTo(cx - rx * 0.86, crownY, cx, crownY - ry * 0.06);
+        ctx.quadraticCurveTo(cx + rx * 0.84, crownY, cx + rx * 0.88, headCy - ry * 0.56);
+        ctx.bezierCurveTo(
+          cx + rx * 0.44,
+          headCy - ry * 0.46,
+          cx - rx * 0.16,
+          browTopY + ry * 0.08,
+          cx - rx * 0.9,
+          headCy - ry * 0.3
+        );
+        ctx.closePath();
+        ctx.fill();
+      } else if (r.bangs === 'curtain') {
+        // Center-parted curtain bangs rooted deep in the scalp (zero forehead/temple gap!)
+        for (const side of [-1, 1] as const) {
+          ctx.beginPath();
+          ctx.moveTo(cx, headCy - ry * 0.98);
+          ctx.quadraticCurveTo(
+            cx + side * rx * 0.96,
+            headCy - ry * 0.9,
+            cx + side * rx * 0.96,
+            headCy - ry * 0.16
+          );
+          ctx.quadraticCurveTo(
+            cx + side * rx * 0.68,
+            headCy - ry * 0.14,
+            cx + side * rx * 0.5,
+            headCy - ry * 0.34
+          );
+          ctx.quadraticCurveTo(
+            cx + side * rx * 0.22,
+            headCy - ry * 0.58,
+            cx,
+            headCy - ry * 0.72
+          );
+          ctx.closePath();
+          ctx.fill();
+        }
+      } else if (r.bangs === 'wispy') {
+        // Soft airy fringe with rounded feathery wisps across the forehead
+        ctx.beginPath();
+        ctx.moveTo(cx - rx * 0.86, headCy - ry * 0.42);
+        ctx.quadraticCurveTo(cx - rx * 0.84, crownY, cx, crownY - ry * 0.06);
+        ctx.quadraticCurveTo(cx + rx * 0.84, crownY, cx + rx * 0.86, headCy - ry * 0.42);
+        const wispCount = 6;
+        for (let i = wispCount - 1; i >= 0; i--) {
+          const xRight = cx - rx * 0.82 + ((i + 1) / wispCount) * rx * 1.64;
+          const xMid = cx - rx * 0.82 + ((i + 0.5) / wispCount) * rx * 1.64;
+          const xLeft = cx - rx * 0.82 + (i / wispCount) * rx * 1.64;
+          const tipDrop = i % 2 === 0 ? ry * 0.035 : -ry * 0.005;
+          ctx.quadraticCurveTo(
+            xRight - rx * 0.03,
+            browTopY - ry * 0.03,
+            xMid,
+            browTopY + tipDrop
+          );
+          ctx.quadraticCurveTo(
+            xLeft + rx * 0.03,
+            browTopY - ry * 0.03,
+            xLeft,
+            browTopY - ry * 0.085
+          );
+        }
+        ctx.closePath();
+        ctx.fill();
       }
     }
   }

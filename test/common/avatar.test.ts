@@ -9,10 +9,12 @@ import {
   PUPIL_BLACK_COLOR,
   resolveAvatar,
   validateAvatarConfig,
-  type AvatarPrimitiveShape,
 } from '../../src/common/avatar.ts';
 import { renderAvatar2D } from '../../src/common/avatar_2d.ts';
-import { createAvatarPrimitiveMesh } from '../../src/common/avatar_geometry.ts';
+import {
+  ALL_AVATAR_PRIMITIVE_SHAPES,
+  createAvatarPrimitiveMesh,
+} from '../../src/common/avatar_geometry.ts';
 import {
   createThreeAvatar,
   type ThreeBufferGeometryLike,
@@ -210,8 +212,26 @@ describe('parametric avatar model and builders', () => {
     expect(validateAvatarConfig({ eyes: 'visor' }).ok).toBe(false);
     expect(validateAvatarConfig({ glasses: 'visor' }).ok).toBe(false);
     expect(validateAvatarConfig({ shoulders: 'none' }).ok).toBe(false);
-    expect(validateAvatarConfig({ hair: 'ponytail' }).ok).toBe(true);
-    expect(validateAvatarConfig({ hair: 'long_curly' }).ok).toBe(true);
+    expect(validateAvatarConfig({ hair: 'ponytail', hairLength: 0.9 }).ok).toBe(true);
+    expect(validateAvatarConfig({ hair: 'wavy', hairLength: 0.8, bangs: 'curtain' }).ok).toBe(true);
+    expect(validateAvatarConfig({ hair: 'straight', bangs: 'side' }).ok).toBe(true);
+    expect(validateAvatarConfig({ hair: 'messy', headShape: 'square' }).ok).toBe(true);
+    expect(validateAvatarConfig({ hair: 'swept', headShape: 'capsule' }).ok).toBe(true);
+    expect(validateAvatarConfig({ hairLength: 1.5 }).ok).toBe(false);
+    expect(validateAvatarConfig({ bangs: 'mullet' }).ok).toBe(false);
+    // Legacy hair styles migrate transparently to variable-length canonical styles
+    const legacyLongCurly = validateAvatarConfig({ hair: 'long_curly' });
+    expect(legacyLongCurly.ok).toBe(true);
+    expect(legacyLongCurly.value?.hair).toBe('curly');
+    expect(legacyLongCurly.value?.hairLength).toBeGreaterThan(0.5);
+    const legacyBob = validateAvatarConfig({ hair: 'bob' });
+    expect(legacyBob.ok).toBe(true);
+    expect(legacyBob.value?.hair).toBe('straight');
+    expect(legacyBob.value?.hairLength).toBeLessThan(0.4);
+    const legacyLong = validateAvatarConfig({ hair: 'long' });
+    expect(legacyLong.ok).toBe(true);
+    expect(legacyLong.value?.hair).toBe('straight');
+    expect(legacyLong.value?.hairLength).toBeGreaterThan(0.5);
     expect(validateAvatarConfig({ moustache: 'handlebar', beard: 'full' }).ok).toBe(true);
     expect(validateAvatarConfig({ moustache: 'connected', beard: 'short' }).ok).toBe(true);
     expect(validateAvatarConfig({ moustache: 'walrus' }).ok).toBe(false);
@@ -247,12 +267,78 @@ describe('parametric avatar model and builders', () => {
       PUPIL_BLACK_COLOR
     );
 
-    // Long curly hair includes cascading curls without protruding flat caps
-    const longCurlyParts = buildAvatarParts(
-      { ...createDefaultAvatar(), hair: 'long_curly', hairColor: '#1e2430' },
+    // Variable-length curly hair uses a single merged sculpted shell mesh scaling cleanly with hairLength
+    const shortCurlyParts = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'curly', hairLength: 0, hairColor: '#1e2430' },
       '#f6d7c3'
     );
-    expect(longCurlyParts.some((p) => p.id === 'hair-lcurly-drop-0')).toBe(true);
+    const longCurlyParts = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'curly', hairLength: 1, hairColor: '#1e2430' },
+      '#f6d7c3'
+    );
+    const shortCurlyShell = shortCurlyParts.find((p) => p.id === 'hair-curly-shell')!;
+    const longCurlyShell = longCurlyParts.find((p) => p.id === 'hair-curly-shell')!;
+    expect(shortCurlyShell.shape).toBe('hair_curly');
+    expect(longCurlyShell.shape).toBe('hair_curly');
+    expect(shortCurlyShell.geometry).toBeDefined();
+    expect(longCurlyShell.geometry).toBeDefined();
+    const minY = (pos: Float32Array) => {
+      let m = Infinity;
+      for (let i = 1; i < pos.length; i += 3) if (pos[i] < m) m = pos[i];
+      return m;
+    };
+    expect(minY(longCurlyShell.geometry!.positions)).toBeLessThan(
+      minY(shortCurlyShell.geometry!.positions) - 0.8
+    );
+
+    // Wavy hair + bangs merge into ONE single seamless shell mesh (1 draw call!)
+    const wavyNoBangs = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'wavy', hairLength: 0, bangs: 'none' },
+      '#f6d7c3'
+    );
+    const wavyShort = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'wavy', hairLength: 0, bangs: 'curtain' },
+      '#f6d7c3'
+    );
+    const wavyLong = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'wavy', hairLength: 1, bangs: 'wispy' },
+      '#f6d7c3'
+    );
+    const wavyNoBangsShell = wavyNoBangs.find((p) => p.id === 'hair-wavy-shell')!;
+    const wavyShortShell = wavyShort.find((p) => p.id === 'hair-wavy-shell')!;
+    const wavyLongShell = wavyLong.find((p) => p.id === 'hair-wavy-shell')!;
+    expect(wavyShortShell.shape).toBe('hair_drape_wavy');
+    expect(wavyShortShell.geometry).toBeDefined();
+    expect(wavyLongShell.geometry).toBeDefined();
+    expect(minY(wavyLongShell.geometry!.positions)).toBeLessThan(
+      minY(wavyShortShell.geometry!.positions) - 0.8
+    );
+    // Bangs are merged into the hair shell mesh rather than emitting a separate draw call
+    expect(wavyShort.some((p) => p.id === 'hair-bangs-curtain')).toBe(false);
+    expect(wavyShortShell.geometry!.indices.length).toBeGreaterThan(
+      wavyNoBangsShell.geometry!.indices.length
+    );
+
+    // Sculpted square & capsule heads + unified single-mesh messy, swept, and spiky hair
+    const squareMessy = buildAvatarParts(
+      { ...createDefaultAvatar(), headShape: 'square', hair: 'messy' },
+      '#f6d7c3'
+    );
+    expect(squareMessy[0].shape).toBe('head_square');
+    expect(squareMessy.find((p) => p.id === 'hair-messy-shell')?.shape).toBe('hair_messy');
+
+    const capsuleSwept = buildAvatarParts(
+      { ...createDefaultAvatar(), headShape: 'capsule', hair: 'swept' },
+      '#f6d7c3'
+    );
+    expect(capsuleSwept[0].shape).toBe('head_capsule');
+    expect(capsuleSwept.find((p) => p.id === 'hair-swept-shell')?.shape).toBe('hair_swept');
+
+    const spikyParts = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'spiky' },
+      '#f6d7c3'
+    );
+    expect(spikyParts.find((p) => p.id === 'hair-spiky-shell')?.shape).toBe('hair_spiky');
 
     // Mohawk stays high on the forehead and sweeps back toward the nape
     const mohawkParts = buildAvatarParts(
@@ -313,7 +399,7 @@ describe('parametric avatar model and builders', () => {
     expect(curvedParts.find((p) => p.id === 'eye-happy-l')?.shape).toBe('arc');
     expect(curvedParts.find((p) => p.id === 'brow-l')?.shape).toBe('arc');
     expect(curvedParts.find((p) => p.id === 'hat-hp-band')?.shape).toBe('arch');
-    expect(curvedParts.some((p) => p.id === 'hair-pony-seg-0')).toBe(true);
+    expect(curvedParts.find((p) => p.id === 'hair-pony-tail')?.shape).toBe('ponytail');
 
     // Hollow ring crown with front-only peaks
     const crownAvatar = validateAvatarConfig({ hat: 'crown' });
@@ -337,9 +423,9 @@ describe('parametric avatar model and builders', () => {
     });
     expect(richAvatar.ok).toBe(true);
     const richParts = buildAvatarParts(richAvatar.value, '#3b82f6');
-    expect(richParts.length).toBeGreaterThan(20);
+    expect(richParts.length).toBeGreaterThan(15);
     expect(richParts.some((p) => p.id === 'torso')).toBe(true);
-    expect(richParts.some((p) => p.id === 'hair-curly-core')).toBe(true);
+    expect(richParts.some((p) => p.id === 'hair-curly-shell')).toBe(true);
     expect(richParts.some((p) => p.id === 'glasses-lens-l')).toBe(true);
   });
 
@@ -453,22 +539,7 @@ describe('parametric avatar model and builders', () => {
   });
 
   test('createAvatarPrimitiveMesh generates valid sculpted meshes with forehead-clearing haircap and front-only beard', () => {
-    const allShapes: AvatarPrimitiveShape[] = [
-      'sphere',
-      'box',
-      'cylinder',
-      'cone',
-      'capsule',
-      'torus',
-      'dome',
-      'arc',
-      'arch',
-      'ring',
-      'bust',
-      'haircap',
-      'beard',
-    ];
-    for (const shape of allShapes) {
+    for (const shape of ALL_AVATAR_PRIMITIVE_SHAPES) {
       const data = createAvatarPrimitiveMesh(shape);
       expect(data.positions.length).toBeGreaterThan(0);
       expect(data.positions.length).toBe(data.normals.length);
