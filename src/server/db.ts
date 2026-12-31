@@ -387,6 +387,19 @@ export const migrations: Migration[] = [
       );
     },
   },
+  {
+    version: 15,
+    description:
+      'Add preferred_color and avatar JSONB columns on users for player appearance',
+    up: async (client: PGInterface) => {
+      await client.query(
+        `ALTER TABLE users ADD COLUMN preferred_color VARCHAR(7) NULL;`
+      );
+      await client.query(
+        `ALTER TABLE users ADD COLUMN avatar JSONB NULL;`
+      );
+    },
+  },
 ];
 
 export async function cleanupDatabase(client: PGInterface) {

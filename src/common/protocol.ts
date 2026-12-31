@@ -1,3 +1,4 @@
+import type { AvatarConfig } from './avatar.ts';
 import type {
   ApprovalLevel,
   RoomEventRecord,
@@ -36,6 +37,8 @@ export interface WelcomePayload {
   userId: number;
   username: string;
   alias: string;
+  preferredColor?: string | null;
+  avatar?: AvatarConfig | null;
   baseUrl: string | null;
   iceServers?: RTCIceServer[];
 }
@@ -71,6 +74,8 @@ export interface PeerDirectoryEntry {
   userId: number;
   username: string;
   alias: string;
+  preferredColor?: string | null;
+  avatar?: AvatarConfig | null;
   publicKeys: UserPublicKey[];
 }
 

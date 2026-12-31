@@ -47,6 +47,7 @@ import {
   WS_CLOSE_UNAUTHORIZED,
   WS_CLOSE_UNSUPPORTED_VERSION,
 } from '../common/protocol.ts';
+import type { AvatarConfig } from '../common/avatar.ts';
 import type {
   AdminOnlineRoomEntry,
   KeyAlgorithm,
@@ -132,6 +133,8 @@ interface ConnectedClient {
   userId: number;
   username: string;
   alias: string;
+  preferredColor: string | null;
+  avatar: AvatarConfig | null;
   publicKeys: UserPublicKey[];
   rooms: Set<number>;
   detachedRooms: Set<number>;
@@ -1767,9 +1770,12 @@ export class SignalingHandler {
       id: number;
       username: string;
       alias: string;
-    }>(`SELECT id, username, alias FROM users WHERE id = $1;`, [
-      session.user_id,
-    ]);
+      preferred_color: string | null;
+      avatar: AvatarConfig | null;
+    }>(
+      `SELECT id, username, alias, preferred_color, avatar FROM users WHERE id = $1;`,
+      [session.user_id]
+    );
     if (userRes.rows.length === 0) {
       socket.close(WS_CLOSE_UNAUTHORIZED, 'Unauthorized: User not found');
       return;
@@ -1829,6 +1835,8 @@ export class SignalingHandler {
       userId: userRes.rows[0].id,
       username: userRes.rows[0].username,
       alias: userRes.rows[0].alias,
+      preferredColor: userRes.rows[0].preferred_color ?? null,
+      avatar: userRes.rows[0].avatar ?? null,
       publicKeys,
       rooms: new Set(),
       detachedRooms: new Set(),
@@ -1857,6 +1865,8 @@ export class SignalingHandler {
         userId: client.userId,
         username: client.username,
         alias: client.alias,
+        preferredColor: client.preferredColor,
+        avatar: client.avatar,
         baseUrl: session.url ?? null,
         ...(this.#config.iceServers && this.#config.iceServers.length > 0
           ? { iceServers: this.#config.iceServers }
@@ -1875,8 +1885,32 @@ export class SignalingHandler {
       userId: client.userId,
       username: client.username,
       alias: client.alias,
+      preferredColor: client.preferredColor,
+      avatar: client.avatar,
       publicKeys: client.publicKeys,
     };
+  }
+
+  updateConnectedUserProfile(
+    userId: number,
+    profile: {
+      alias?: string;
+      preferredColor?: string | null;
+      avatar?: AvatarConfig | null;
+    }
+  ): void {
+    for (const client of this.#clients.values()) {
+      if (client.userId !== userId) continue;
+      if (profile.alias !== undefined) {
+        client.alias = profile.alias;
+      }
+      if (profile.preferredColor !== undefined) {
+        client.preferredColor = profile.preferredColor;
+      }
+      if (profile.avatar !== undefined) {
+        client.avatar = profile.avatar;
+      }
+    }
   }
 
   async #loadRoomBootstrap(

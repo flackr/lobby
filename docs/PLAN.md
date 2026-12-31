@@ -203,3 +203,12 @@ Cross-server federation is under consideration so players with an account on one
 ### External Identity Providers (OIDC) & Lighter Guest Onboarding
 - **Pluggable OIDC Login:** Allow self-hosted Lobby servers to optionally configure external OIDC providers (e.g., Google, GitHub, Discord, or custom OIDC issuers) alongside native Lobby accounts and guest sessions.
 - **Lower-Friction Guest Flow:** Explore direct/one-click guest session creation for games that want instant jump-in play without a redirect/popup round-trip, while preserving the option to upgrade to a full account later.
+
+### Avatars, VR Hand/Finger Tracking & VRM Extensions
+The built-in parametric avatar system (`users.avatar` JSONB with `{ type: 'parametric', version: 1, ... }`) and `ThreeAvatarController` (`group`, `headGroup`, `bodyGroup`, `setExpression`, `setAudioLevel`, `update`, `dispose`) are structured for future 3D/VR extensions without breaking existing games:
+
+- **VR Controller Hands & Articulated Finger Tracking (`XRHand`):**
+  - Extend `createThreeAvatar(THREE, avatar, { hands: 'simple' | 'articulated' })` with optional `leftHandGroup` / `rightHandGroup` inheriting the avatar's `headColor` and `shirtColor` (cuffs/gloves), plus `setHandPose(side, { position, quaternion, trigger, grip })` for lightweight controller-driven hands and `setHandJoints(side, joints)` for full 25-joint WebXR finger tracking.
+  - Provide optional compact finger-curl quantization helpers (~20–30 bytes per hand) so head + both hands + all 10 fingers stream cleanly over Lobby's `transient` WebRTC channel at 30–60 Hz.
+- **Optional `.vrm` Avatar Uploads / External VRM Support:**
+  - Extend the `AvatarConfig` discriminated union with `{ type: 'vrm', version: 1, url: ... }` and an async `loadThreeAvatar(THREE, avatar, options)` helper returning the same `ThreeAvatarController` interface (mapping `headGroup` to the VRM head bone, `setAudioLevel()` to VRM `aa`/`oh` blendshapes, and `setHandPose`/`setHandJoints` to VRM humanoid hand/finger bones), automatically falling back to the low-poly parametric avatar while loading or on low-power devices.

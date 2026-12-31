@@ -1,4 +1,16 @@
+import {
+  DEFAULT_PREFERRED_COLOR,
+  normalizeHexColor,
+  PREFERRED_COLOR_PRESETS,
+  type AvatarConfig,
+} from '../common/avatar.ts';
+import { renderAvatar2D } from '../common/avatar_2d.ts';
 import type { FriendEntry, Session, UserInfo } from '../common/types.ts';
+import {
+  mountAvatarEditor,
+  type AvatarEditorInstance,
+  type AvatarEditorState,
+} from './avatar_editor.ts';
 
 interface PendingAuthRequest {
   redirectUri: string;
@@ -34,8 +46,15 @@ function formatAppLabel(request: PendingAuthRequest): string {
   }
 }
 
+const RECENT_SESSIONS_LIMIT = 3;
+const LOCAL_AVATAR_STORAGE_KEY = 'lobby_local_avatar_preview_v1';
+
 let pendingAuthRequest: PendingAuthRequest | null = null;
 let pendingVerificationEmail: string | null = null;
+let cachedUserInfo: UserInfo | null = null;
+let sessionFilter: 'all' | 'apps' | 'lobby' = 'all';
+let avatarEditorInstance: AvatarEditorInstance | null = null;
+let profileColorSaveTimer: number | null = null;
 
 function parseAuthParams(): PendingAuthRequest | null {
   const hashParts = window.location.hash.split('?');
@@ -103,11 +122,135 @@ async function readErrorMessage(
 }
 
 async function fetchCurrentUser(): Promise<UserInfo | null> {
-  const response = await fetch('/api/userinfo');
-  if (!response.ok) {
+  try {
+    const response = await fetch('/api/userinfo');
+    if (!response.ok) {
+      return null;
+    }
+    const data = (await response.json()) as UserInfo;
+    cachedUserInfo = data;
+    return data;
+  } catch {
     return null;
   }
-  return (await response.json()) as UserInfo;
+}
+
+function renderProfileAvatarPreview(
+  avatar: AvatarConfig | null | undefined,
+  preferredColor: string | null | undefined
+) {
+  const canvas = document.getElementById(
+    'profile-avatar-canvas'
+  ) as HTMLCanvasElement | null;
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  renderAvatar2D(ctx, avatar ?? null, {
+    preferredColor: preferredColor ?? null,
+    circular: true,
+    background: 'auto',
+  });
+}
+
+const profileColorButtons: Array<{ hex: string; btn: HTMLButtonElement }> = [];
+let profileCustomColorInput: HTMLInputElement | null = null;
+let profileHexBadge: HTMLSpanElement | null = null;
+
+function syncProfileColorSelection(colorHex: string) {
+  const normalized = normalizeHexColor(colorHex) ?? DEFAULT_PREFERRED_COLOR;
+  for (const item of profileColorButtons) {
+    item.btn.classList.toggle('active', item.hex === normalized);
+  }
+  if (profileCustomColorInput) {
+    profileCustomColorInput.value = normalized;
+  }
+  if (profileHexBadge) {
+    profileHexBadge.textContent = normalized;
+  }
+}
+
+async function savePreferredColor(hex: string) {
+  const normalized = normalizeHexColor(hex);
+  if (!normalized) return;
+  const statusEl = document.getElementById('profile-color-status');
+  syncProfileColorSelection(normalized);
+  if (cachedUserInfo) {
+    cachedUserInfo.user.preferred_color = normalized;
+    renderProfileAvatarPreview(cachedUserInfo.user.avatar, normalized);
+  }
+  if (statusEl) {
+    statusEl.textContent = 'Saving…';
+    statusEl.classList.remove('error');
+  }
+  const resp = await fetch('/api/user/profile', {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preferredColor: normalized }),
+  });
+  if (!resp.ok) {
+    if (statusEl) {
+      statusEl.textContent = await readErrorMessage(resp, 'Failed to save.');
+      statusEl.classList.add('error');
+    }
+    return;
+  }
+  if (statusEl) {
+    statusEl.textContent = 'Saved';
+    statusEl.classList.remove('error');
+    if (profileColorSaveTimer !== null) {
+      window.clearTimeout(profileColorSaveTimer);
+    }
+    profileColorSaveTimer = window.setTimeout(() => {
+      if (statusEl.textContent === 'Saved') {
+        statusEl.textContent = '';
+      }
+      profileColorSaveTimer = null;
+    }, 1800);
+  }
+}
+
+function initProfileColorPicker() {
+  const container = document.getElementById('profile-color-swatches');
+  if (!container || profileColorButtons.length > 0) return;
+
+  for (const hex of PREFERRED_COLOR_PRESETS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'color-swatch-btn';
+    btn.style.backgroundColor = hex;
+    btn.title = hex;
+    btn.setAttribute('aria-label', `Preferred colour ${hex}`);
+    btn.addEventListener('click', () => {
+      void savePreferredColor(hex);
+    });
+    profileColorButtons.push({ hex: hex.toLowerCase(), btn });
+    container.appendChild(btn);
+  }
+
+  const customWrap = document.createElement('label');
+  customWrap.className = 'color-custom-wrap';
+  customWrap.title = 'Custom preferred colour';
+  const input = document.createElement('input');
+  input.type = 'color';
+  input.className = 'color-custom-input';
+  input.value = DEFAULT_PREFERRED_COLOR;
+  input.addEventListener('change', () => {
+    void savePreferredColor(input.value);
+  });
+  input.addEventListener('input', () => {
+    const normalized = normalizeHexColor(input.value) ?? DEFAULT_PREFERRED_COLOR;
+    syncProfileColorSelection(normalized);
+    if (cachedUserInfo) {
+      renderProfileAvatarPreview(cachedUserInfo.user.avatar, normalized);
+    }
+  });
+  const badge = document.createElement('span');
+  badge.className = 'color-hex-badge';
+  badge.textContent = DEFAULT_PREFERRED_COLOR;
+  customWrap.append(input, badge);
+  container.appendChild(customWrap);
+  profileCustomColorInput = input;
+  profileHexBadge = badge;
 }
 
 async function renderProfileScreen() {
@@ -116,9 +259,13 @@ async function renderProfileScreen() {
     window.location.hash = '#login';
     return;
   }
+  const displayHeading = document.getElementById('profile-display-heading');
   const nameEl = document.getElementById('profile-name');
   const emailEl = document.getElementById('profile-email');
   const idEl = document.getElementById('profile-user-id');
+  if (displayHeading) {
+    displayHeading.textContent = userInfo.user.alias;
+  }
   if (nameEl) {
     nameEl.textContent = userInfo.isGuest
       ? `${userInfo.user.alias} (Guest)`
@@ -134,6 +281,12 @@ async function renderProfileScreen() {
   if (idEl) {
     idEl.textContent = String(userInfo.user.id);
   }
+
+  const effectiveColor =
+    normalizeHexColor(userInfo.user.preferred_color) ?? DEFAULT_PREFERRED_COLOR;
+  syncProfileColorSelection(effectiveColor);
+  renderProfileAvatarPreview(userInfo.user.avatar, effectiveColor);
+
   const upgradeSection = document.getElementById('upgrade-account-section');
   const upgradeAliasInput = document.getElementById(
     'upgrade-alias'
@@ -163,7 +316,156 @@ async function renderProfileScreen() {
     verifyMessage.textContent = '';
     verifyMessage.classList.remove('error');
   }
-  renderSessions(userInfo.sessions);
+
+  const countPill = document.getElementById('profile-sessions-count');
+  if (countPill) {
+    countPill.textContent = `${userInfo.sessions.length} active`;
+  }
+  const manageBtn = document.getElementById('manage-sessions-btn');
+  if (manageBtn) {
+    manageBtn.textContent =
+      userInfo.sessions.length > RECENT_SESSIONS_LIMIT
+        ? `Manage All ${userInfo.sessions.length} Sessions`
+        : 'Manage Sessions';
+  }
+  renderSessionList(
+    document.getElementById('session-list'),
+    userInfo.sessions.slice(0, RECENT_SESSIONS_LIMIT),
+    userInfo.currentSessionId,
+    async () => {
+      await renderProfileScreen();
+    }
+  );
+}
+
+async function renderSessionsScreen() {
+  const userInfo = await fetchCurrentUser();
+  if (!userInfo) {
+    window.location.hash = '#login';
+    return;
+  }
+  const totalEl = document.getElementById('sessions-total-label');
+  const revokeOthersBtn = document.getElementById(
+    'revoke-other-sessions-btn'
+  ) as HTMLButtonElement | null;
+  const otherCount = userInfo.sessions.filter(
+    (s) => s.id !== userInfo.currentSessionId
+  ).length;
+  if (totalEl) {
+    totalEl.textContent = `${userInfo.sessions.length} active ${
+      userInfo.sessions.length === 1 ? 'session' : 'sessions'
+    }`;
+  }
+  if (revokeOthersBtn) {
+    revokeOthersBtn.disabled = otherCount === 0;
+  }
+
+  const filtered = userInfo.sessions.filter((s) => {
+    if (sessionFilter === 'apps') return Boolean(s.url);
+    if (sessionFilter === 'lobby') return !s.url;
+    return true;
+  });
+
+  renderSessionList(
+    document.getElementById('all-sessions-list'),
+    filtered,
+    userInfo.currentSessionId,
+    async () => {
+      await renderSessionsScreen();
+    }
+  );
+}
+
+async function renderAvatarScreen() {
+  const rootEl = document.getElementById('avatar-editor-root');
+  if (!rootEl) return;
+
+  const isPreview =
+    window.location.hash.includes('preview=1') ||
+    window.location.search.includes('preview=1');
+
+  let avatar: AvatarConfig | null = null;
+  let preferredColor: string | null = null;
+  const standaloneMode = isPreview;
+
+  if (!isPreview) {
+    const userInfo = await fetchCurrentUser();
+    if (!userInfo) {
+      window.location.hash = '#login';
+      return;
+    }
+    avatar = userInfo.user.avatar ?? null;
+    preferredColor = userInfo.user.preferred_color ?? null;
+  } else {
+    const local = loadLocalAvatarPreview();
+    avatar = local.avatar;
+    preferredColor = local.preferredColor;
+  }
+
+  if (avatarEditorInstance) {
+    avatarEditorInstance.destroy();
+    avatarEditorInstance = null;
+  }
+
+  avatarEditorInstance = mountAvatarEditor(rootEl, {
+    avatar,
+    preferredColor,
+    standalone: standaloneMode,
+    onCancel: standaloneMode
+      ? undefined
+      : () => {
+          window.location.hash = '#profile';
+        },
+    onSave: async (next: AvatarEditorState) => {
+      if (standaloneMode) {
+        saveLocalAvatarPreview(next);
+        return;
+      }
+      const resp = await fetch('/api/user/profile', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          preferredColor: next.preferredColor,
+          avatar: next.avatar,
+        }),
+      });
+      if (!resp.ok) {
+        throw new Error(await readErrorMessage(resp, 'Failed to save avatar.'));
+      }
+      window.location.hash = '#profile';
+    },
+  });
+}
+
+function loadLocalAvatarPreview(): {
+  avatar: AvatarConfig | null;
+  preferredColor: string | null;
+} {
+  try {
+    const raw = window.localStorage.getItem(LOCAL_AVATAR_STORAGE_KEY);
+    if (!raw) return { avatar: null, preferredColor: null };
+    const parsed = JSON.parse(raw) as {
+      avatar?: AvatarConfig | null;
+      preferredColor?: string | null;
+    };
+    return {
+      avatar: parsed.avatar ?? null,
+      preferredColor: parsed.preferredColor ?? null,
+    };
+  } catch {
+    return { avatar: null, preferredColor: null };
+  }
+}
+
+function saveLocalAvatarPreview(state: AvatarEditorState): void {
+  try {
+    window.localStorage.setItem(
+      LOCAL_AVATAR_STORAGE_KEY,
+      JSON.stringify(state)
+    );
+  } catch {
+    // Ignore storage quota errors in standalone preview
+  }
 }
 
 function formatLastActive(value: Date | string | null | undefined): {
@@ -195,12 +497,26 @@ function formatLastActive(value: Date | string | null | undefined): {
   };
 }
 
-function renderSessions(sessions: Session[]) {
-  const listEl = document.getElementById('session-list');
+function renderSessionList(
+  listEl: HTMLElement | null,
+  sessions: Session[],
+  currentSessionId: number | undefined,
+  onRevoked: () => Promise<void>
+) {
   if (!listEl) return;
   listEl.innerHTML = '';
 
+  if (sessions.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'session-item session-empty';
+    empty.textContent = 'No sessions match this view.';
+    listEl.appendChild(empty);
+    return;
+  }
+
   for (const session of sessions) {
+    const isCurrent =
+      currentSessionId !== undefined && session.id === currentSessionId;
     const li = document.createElement('li');
     li.className = 'session-item';
     const scopeLabel =
@@ -208,16 +524,27 @@ function renderSessions(sessions: Session[]) {
         ? ` (${session.scopes.join(', ')})`
         : '';
     const titleText = session.url
-      ? `App Session: ${session.url}${scopeLabel}`
+      ? `App: ${session.url}${scopeLabel}`
       : 'Lobby Account Session';
 
     const content = document.createElement('div');
     content.className = 'session-content';
 
     const info = document.createElement('div');
+    info.className = 'session-info';
+    const titleRow = document.createElement('div');
+    titleRow.className = 'session-title-row';
     const title = document.createElement('p');
     title.className = 'title';
     title.textContent = titleText;
+    titleRow.appendChild(title);
+    if (isCurrent) {
+      const badge = document.createElement('span');
+      badge.className = 'session-current-badge';
+      badge.textContent = 'Current';
+      titleRow.appendChild(badge);
+    }
+
     const subtitle = document.createElement('p');
     subtitle.className = 'subtitle';
     const lastActive = formatLastActive(session.updated_at || session.created_at);
@@ -225,12 +552,13 @@ function renderSessions(sessions: Session[]) {
     if (lastActive.tooltip) {
       subtitle.title = lastActive.tooltip;
     }
-    info.appendChild(title);
+    info.appendChild(titleRow);
     info.appendChild(subtitle);
 
     const revokeBtn = document.createElement('button');
+    revokeBtn.type = 'button';
     revokeBtn.className = 'session-revoke';
-    revokeBtn.textContent = 'Revoke';
+    revokeBtn.textContent = isCurrent ? 'Sign Out' : 'Revoke';
     revokeBtn.addEventListener('click', async () => {
       const formData = new FormData();
       formData.set('sessionid', String(session.id));
@@ -239,7 +567,11 @@ function renderSessions(sessions: Session[]) {
         body: formData,
       });
       if (resp.ok) {
-        await renderProfileScreen();
+        if (isCurrent) {
+          window.location.hash = '#login';
+        } else {
+          await onRevoked();
+        }
       }
     });
 
@@ -398,6 +730,10 @@ function navigateAfterAuth() {
 function hashChangeHandler() {
   const rawHash = window.location.hash.substring(1);
   const hash = rawHash.split('?')[0];
+  if (hash !== 'avatar' && avatarEditorInstance) {
+    avatarEditorInstance.destroy();
+    avatarEditorInstance = null;
+  }
   switch (hash) {
     case 'register':
       showView('register-screen');
@@ -405,6 +741,14 @@ function hashChangeHandler() {
     case 'profile':
       showView('profile-screen');
       void renderProfileScreen();
+      break;
+    case 'sessions':
+      showView('sessions-screen');
+      void renderSessionsScreen();
+      break;
+    case 'avatar':
+      showView('avatar-screen');
+      void renderAvatarScreen();
       break;
     case 'friends':
       showView('friends-screen');
@@ -427,7 +771,27 @@ function hashChangeHandler() {
   }
 }
 
+function initializeStandaloneAvatarEditor(container: HTMLElement) {
+  const saved = loadLocalAvatarPreview();
+  mountAvatarEditor(container, {
+    avatar: saved.avatar,
+    preferredColor: saved.preferredColor,
+    standalone: true,
+    onSave: (state) => {
+      saveLocalAvatarPreview(state);
+    },
+  });
+}
+
 function initializeUI() {
+  const standaloneRoot = document.getElementById('standalone-avatar-editor');
+  if (standaloneRoot) {
+    initializeStandaloneAvatarEditor(standaloneRoot);
+    return;
+  }
+
+  initProfileColorPicker();
+
   const initialAuth = parseAuthParams();
   if (initialAuth) {
     pendingAuthRequest = initialAuth;
@@ -542,6 +906,88 @@ function initializeUI() {
     event.preventDefault();
     window.location.hash = '#friends';
   });
+  document.querySelector('#show-sessions')?.addEventListener('click', (event) => {
+    event.preventDefault();
+    window.location.hash = '#sessions';
+  });
+  document
+    .querySelector('#manage-sessions-btn')
+    ?.addEventListener('click', (event) => {
+      event.preventDefault();
+      window.location.hash = '#sessions';
+    });
+  document
+    .querySelector('#sessions-back-btn')
+    ?.addEventListener('click', (event) => {
+      event.preventDefault();
+      window.location.hash = '#profile';
+    });
+  document
+    .querySelector('#edit-avatar-btn')
+    ?.addEventListener('click', (event) => {
+      event.preventDefault();
+      window.location.hash = '#avatar';
+    });
+  document
+    .querySelector('#avatar-back-btn')
+    ?.addEventListener('click', (event) => {
+      event.preventDefault();
+      window.location.hash = '#profile';
+    });
+  document.querySelectorAll('.sessions-filter-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const filter = (btn as HTMLElement).dataset.filter as
+        | 'all'
+        | 'apps'
+        | 'lobby'
+        | undefined;
+      if (!filter) return;
+      sessionFilter = filter;
+      document.querySelectorAll('.sessions-filter-btn').forEach((other) => {
+        other.classList.toggle('active', other === btn);
+      });
+      void renderSessionsScreen();
+    });
+  });
+  document
+    .querySelector('#revoke-other-sessions-btn')
+    ?.addEventListener('click', async () => {
+      const btn = document.getElementById(
+        'revoke-other-sessions-btn'
+      ) as HTMLButtonElement | null;
+      const msgEl = document.getElementById('sessions-message');
+      if (btn) btn.disabled = true;
+      if (msgEl) {
+        msgEl.textContent = '';
+        msgEl.classList.remove('error');
+      }
+      try {
+        const resp = await fetch('/api/sessions/revoke-others', {
+          method: 'POST',
+        });
+        if (!resp.ok) {
+          if (msgEl) {
+            msgEl.textContent = await readErrorMessage(
+              resp,
+              'Could not revoke other sessions.'
+            );
+            msgEl.classList.add('error');
+          }
+          return;
+        }
+        const data = (await resp.json()) as { revokedCount?: number };
+        if (msgEl) {
+          const count = data.revokedCount ?? 0;
+          msgEl.textContent =
+            count > 0
+              ? `Revoked ${count} other ${count === 1 ? 'session' : 'sessions'}.`
+              : 'No other sessions to revoke.';
+        }
+        await renderSessionsScreen();
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
   document
     .querySelector('#authorize-test')
     ?.addEventListener('click', (event) => {

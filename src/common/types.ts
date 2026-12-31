@@ -1,3 +1,5 @@
+import type { AvatarConfig } from './avatar.ts';
+
 export type KeyAlgorithm = 'ECDSA-P256' | 'Ed25519';
 
 export const VALID_KEY_ALGORITHMS: readonly KeyAlgorithm[] = [
@@ -75,6 +77,8 @@ export interface User {
   username: string;
   hashed_password: string | null;
   alias: string;
+  preferred_color?: string | null;
+  avatar?: AvatarConfig | null;
   verification_email: string | null;
   access_level?: UserAccessLevel;
   banned_at?: Date | string | null;
@@ -117,6 +121,7 @@ export interface UserKeyBundle {
 export type UserInfo = {
   user: User;
   isGuest?: boolean;
+  currentSessionId?: number;
   sessions: Session[];
   activeKey: UserKeyBundle | null;
   baseUrl?: string | null;
@@ -128,7 +133,7 @@ export interface AuthTokenResponse {
   tokenType: 'Bearer';
   baseUrl: string;
   scopes: AuthScope[];
-  user: Pick<User, 'id' | 'username' | 'alias'>;
+  user: Pick<User, 'id' | 'username' | 'alias' | 'preferred_color' | 'avatar'>;
   key: UserKeyBundle | null;
   serverTime: number;
 }
@@ -144,6 +149,8 @@ export interface FriendEntry {
   user_id: number;
   username: string;
   alias: string;
+  preferred_color?: string | null;
+  avatar?: AvatarConfig | null;
   created_at: Date;
 }
 
@@ -173,6 +180,8 @@ export interface RoomMember {
   user_id: number;
   username: string;
   alias: string;
+  preferred_color?: string | null;
+  avatar?: AvatarConfig | null;
   joined_at: Date;
   left_at: Date | null;
 }

@@ -256,7 +256,83 @@ room.voice.disconnect();
 
 ---
 
-## 6. Broadcaster Failover, Leaving & Scaling Options
+## 6. Player Preferred Colour & Avatars (2D & 3D)
+
+Players can configure a **preferred colour** (validated `#rrggbb` hex) and a lightweight **parametric avatar** on their Lobby profile page (`#profile` -> **Edit Avatar**). Lobby automatically delivers both `preferredColor` and `avatar` to games for the local player and all room members:
+
+```js
+// Local player (after login / restoreSession):
+const myColor = client.session.user.preferred_color || lobby.DEFAULT_PREFERRED_COLOR;
+const myAvatar = client.session.user.avatar; // null renders the neutral default using myColor
+
+// Room members (active, offline, or departed):
+const member = room.getMember(userId);
+const playerColor = member?.preferredColor || lobby.DEFAULT_PREFERRED_COLOR;
+```
+
+### 2D Games: Drawing into Your Own Canvas, Portraits, or Talking Heads
+
+Draw any player's avatar directly into a sub-rectangle of your game's existing `CanvasRenderingContext2D` without clearing the rest of the canvas:
+
+```js
+// Inside your main 2D game render loop:
+lobby.renderAvatar2D(ctx, member.avatar, {
+  preferredColor: member.preferredColor,
+  x: player.x - 24,
+  y: player.y - 24,
+  size: 48, // or width / height
+  circular: true,
+  background: 'transparent', // or 'auto' for a subtle badge backdrop
+  expression: { mouthOpen: player.voiceLevel },
+});
+```
+
+Or use the convenience helpers for standalone UI elements:
+
+```js
+// Static PNG data URL for <img> tags / scoreboards:
+img.src = lobby.renderAvatarToDataUrl(member.avatar, {
+  preferredColor: member.preferredColor,
+  size: 128,
+  circular: true,
+});
+
+// Standalone voice-reactive <canvas> talking head:
+const head = lobby.createTalkingHead(canvas, member.avatar, {
+  preferredColor: member.preferredColor,
+  circular: true,
+});
+head.setAudioLevel(voiceLevel); // 0..1
+```
+
+### 3D Games (Three.js & WebXR)
+
+Pass your game's existing `THREE` module to `lobby.createThreeAvatar` (so `lobby.min.js` stays zero-dependency and shares cached low-poly unit geometries across all players):
+
+```js
+const avatarCtrl = lobby.createThreeAvatar(THREE, member.avatar, {
+  preferredColor: member.preferredColor,
+  lowPowerMaterial: true, // Uses MeshLambertMaterial for Quest / mobile WebXR
+  scale: 0.35,
+});
+
+playerNode.add(avatarCtrl.group);
+
+// Rotate head independently of shoulders/body (e.g. from VR headset pose):
+avatarCtrl.headGroup.quaternion.copy(remoteHeadQuat);
+
+// Animate mouth & moustache live from voice chat (updates face meshes only):
+avatarCtrl.setAudioLevel(voiceLevel);
+
+// Clean up materials when the player leaves:
+avatarCtrl.dispose();
+```
+
+For non-Three.js engines (Babylon, PlayCanvas, custom WebGL), call `lobby.buildAvatarParts(avatar, preferredColor, { mouthOpen, blink })` to receive the flat array of low-poly primitives (`shape`, `group`, `position`, `rotation`, `scale`, `color`, `roughness`). The stored `avatar` schema is versioned (`{ type: 'parametric', version: 1, ... }`) and the controller interface (`group`, `headGroup`, `bodyGroup`, `setExpression`, `setAudioLevel`, `update`, `dispose`) is designed so future formats such as `.vrm` can plug into the same API.
+
+---
+
+## 7. Broadcaster Failover, Leaving & Scaling Options
 
 - **Automatic Broadcaster Failover:** If the current broadcaster disconnects, Lobby promotes another connected peer (`epoch + 1`) and retries in-flight ordered mutations transparently. Listen to `room.onBroadcasterChange((clientId, epoch) => ...)` if you want to display host status.
 - **Leaving Cleanly:** Call `await room.leave()` when the player exits to close WebRTC connections and notify peers.
@@ -284,7 +360,7 @@ room.voice.disconnect();
 
 ---
 
-## 7. Running the Chat Example
+## 8. Running the Chat Example
 
 The chat example in `examples/chat/` loads the SDK from `https://lobby.serializer.ca/lobby.min.js` and defaults to `https://lobby.serializer.ca`, so it works standalone without building or running a local Lobby server:
 
@@ -298,6 +374,6 @@ The chat example in `examples/chat/` loads the SDK from `https://lobby.serialize
 
 ---
 
-## 8. Testing Your Game Deterministically
+## 9. Testing Your Game Deterministically
 
 `LobbyClient` accepts injected `fetch`, `WebSocket`, `RTCPeerConnection`, `clock`, `crypto`, `getUserMedia`, and `createAudioContext` implementations, so you can test multi-player game logic and voice chat deterministically in a single Jest test with `MockEnvironment` and `MockClock`—no real browser, microphone, sockets, or timers required. See [`test/library/helpers.test.ts`](../test/library/helpers.test.ts), [`test/library/lobby.test.ts`](../test/library/lobby.test.ts), and [`test/library/voice.test.ts`](../test/library/voice.test.ts) for examples.

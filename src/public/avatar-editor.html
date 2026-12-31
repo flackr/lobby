@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark light">
+    <title>Lobby Avatar Editor (Local Preview)</title>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="css/style.css" />
+    <script src="bundle.min.js" defer></script>
+  </head>
+  <body class="min-h-screen flex items-center justify-center p-4" style="align-items: flex-start;">
+    <div id="app-container">
+      <header class="dashboard-header" style="margin-bottom: 1.5rem;">
+        <div>
+          <h1 style="margin: 0;">Avatar Editor</h1>
+          <p class="text-sm" style="color: var(--color-secondary-text); margin: 0.35rem 0 0 0;">
+            Standalone preview mode — customize your parametric 3D &amp; 2D talking-head avatar locally. Changes save to <code>localStorage</code>.
+          </p>
+        </div>
+        <nav class="dashboard-nav">
+          <a href="index.html#profile" class="btn btn-small btn-secondary" style="text-decoration: none;">
+            Lobby Dashboard
+          </a>
+        </nav>
+      </header>
+      <div id="standalone-avatar-editor"></div>
+    </div>
+  </body>
+</html>

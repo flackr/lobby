@@ -21,7 +21,7 @@ export class FriendsHandler {
 
   async listFriends(session: Session): Promise<FriendEntry[]> {
     const result = await this.#db.query<FriendEntry>(
-      `SELECT u.id AS user_id, u.username, u.alias, uf.created_at
+      `SELECT u.id AS user_id, u.username, u.alias, u.preferred_color, u.avatar, uf.created_at
        FROM user_friends uf
        JOIN users u ON u.id = uf.friend_user_id
        WHERE uf.user_id = $1
@@ -85,7 +85,7 @@ export class FriendsHandler {
     );
 
     const entryRes = await this.#db.query<FriendEntry>(
-      `SELECT u.id AS user_id, u.username, u.alias, uf.created_at
+      `SELECT u.id AS user_id, u.username, u.alias, u.preferred_color, u.avatar, uf.created_at
        FROM user_friends uf
        JOIN users u ON u.id = uf.friend_user_id
        WHERE uf.user_id = $1 AND uf.friend_user_id = $2;`,

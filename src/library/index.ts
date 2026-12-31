@@ -1,4 +1,58 @@
 import {
+  ACCESSORY_COLOR_PRESETS,
+  buildAvatarParts,
+  createDefaultAvatar,
+  DEFAULT_PREFERRED_COLOR,
+  EYE_IRIS_COLOR_PRESETS,
+  HAIR_COLOR_PRESETS,
+  isValidHexColor,
+  normalizeHexColor,
+  PREFERRED_COLOR_PRESETS,
+  resolveAvatar,
+  SKIN_AND_HEAD_COLOR_PRESETS,
+  VALID_AVATAR_BEARD_STYLES,
+  VALID_AVATAR_EYE_STYLES,
+  VALID_AVATAR_EYEBROW_STYLES,
+  VALID_AVATAR_GLASSES_STYLES,
+  VALID_AVATAR_HAIR_STYLES,
+  VALID_AVATAR_HAT_STYLES,
+  VALID_AVATAR_HEAD_SHAPES,
+  VALID_AVATAR_MOUSTACHE_STYLES,
+  VALID_AVATAR_MOUTH_STYLES,
+  VALID_AVATAR_SHOULDERS_STYLES,
+  validateAvatarConfig,
+  type AvatarBeardStyle,
+  type AvatarConfig,
+  type AvatarExpression,
+  type AvatarEyebrowStyle,
+  type AvatarEyeStyle,
+  type AvatarGlassesStyle,
+  type AvatarHairStyle,
+  type AvatarHatStyle,
+  type AvatarHeadShape,
+  type AvatarMeshPart,
+  type AvatarMoustacheStyle,
+  type AvatarMouthStyle,
+  type AvatarPartGroup,
+  type AvatarPrimitiveShape,
+  type AvatarShouldersStyle,
+  type ParametricAvatarConfig,
+  type ResolvedParametricAvatar,
+} from '../common/avatar.ts';
+import {
+  createTalkingHead,
+  renderAvatar2D,
+  renderAvatarToDataUrl,
+  type RenderAvatar2DOptions,
+  type TalkingHeadController,
+} from '../common/avatar_2d.ts';
+import {
+  createThreeAvatar,
+  type CreateThreeAvatarOptions,
+  type ThreeAvatarController,
+  type ThreeNamespaceLike,
+} from '../common/avatar_three.ts';
+import {
   DEFAULT_BROADCASTER_MIN_ABSOLUTE_RTT_IMPROVEMENT_MS,
   DEFAULT_BROADCASTER_MIN_RELATIVE_RTT_IMPROVEMENT,
   evaluateBroadcasterElection,
@@ -169,8 +223,56 @@ export {
   VideoChat,
   supportsCamera,
   supportsScreenShare,
+  DEFAULT_PREFERRED_COLOR,
+  PREFERRED_COLOR_PRESETS,
+  SKIN_AND_HEAD_COLOR_PRESETS,
+  EYE_IRIS_COLOR_PRESETS,
+  HAIR_COLOR_PRESETS,
+  ACCESSORY_COLOR_PRESETS,
+  VALID_AVATAR_HEAD_SHAPES,
+  VALID_AVATAR_MOUTH_STYLES,
+  VALID_AVATAR_EYE_STYLES,
+  VALID_AVATAR_EYEBROW_STYLES,
+  VALID_AVATAR_MOUSTACHE_STYLES,
+  VALID_AVATAR_BEARD_STYLES,
+  VALID_AVATAR_HAIR_STYLES,
+  VALID_AVATAR_GLASSES_STYLES,
+  VALID_AVATAR_HAT_STYLES,
+  VALID_AVATAR_SHOULDERS_STYLES,
+  isValidHexColor,
+  normalizeHexColor,
+  createDefaultAvatar,
+  validateAvatarConfig,
+  resolveAvatar,
+  buildAvatarParts,
+  renderAvatar2D,
+  renderAvatarToDataUrl,
+  createTalkingHead,
+  createThreeAvatar,
 };
 export type {
+  AvatarConfig,
+  ParametricAvatarConfig,
+  ResolvedParametricAvatar,
+  AvatarExpression,
+  AvatarHeadShape,
+  AvatarMouthStyle,
+  AvatarEyeStyle,
+  AvatarEyebrowStyle,
+  AvatarMoustacheStyle,
+  AvatarBeardStyle,
+  AvatarHairStyle,
+  AvatarGlassesStyle,
+  AvatarHatStyle,
+  AvatarShouldersStyle,
+  AvatarPrimitiveShape,
+  AvatarPartGroup,
+  AvatarMeshPart,
+  RenderAvatar2DOptions,
+  TalkingHeadController,
+  ThreeNamespaceLike,
+  CreateThreeAvatarOptions,
+  ThreeAvatarController,
   HlcTimestamp,
   ConsistencyMode,
   MutationOptions,
@@ -240,6 +342,8 @@ export interface RoomMemberEntry {
   userId: number;
   username: string;
   alias: string;
+  preferredColor: string | null;
+  avatar: AvatarConfig | null;
   joinedAt: string;
   /** ISO timestamp when this member explicitly left the room, or `null` if still a member. */
   leftAt: string | null;
@@ -731,6 +835,8 @@ export class LobbyRoom {
       userId: number;
       username: string;
       alias: string;
+      preferredColor: string | null;
+      avatar: AvatarConfig | null;
       joinedAt: string;
       leftAt: string | null;
     }
@@ -1809,6 +1915,8 @@ export class LobbyRoom {
         userId: member.userId,
         username: member.username,
         alias: member.alias,
+        preferredColor: member.preferredColor,
+        avatar: member.avatar,
         joinedAt: member.joinedAt,
         leftAt: member.leftAt,
         active: member.leftAt === null,
@@ -1838,6 +1946,8 @@ export class LobbyRoom {
       userId: member.userId,
       username: member.username,
       alias: member.alias,
+      preferredColor: member.preferredColor,
+      avatar: member.avatar,
       joinedAt: member.joinedAt,
       leftAt: member.leftAt,
       active: member.leftAt === null,
@@ -1884,10 +1994,19 @@ export class LobbyRoom {
 
     if (serverMembers) {
       for (const m of serverMembers) {
+        const existing = this.#members.get(m.user_id);
         this.#members.set(m.user_id, {
           userId: m.user_id,
           username: m.username,
           alias: m.alias,
+          preferredColor:
+            m.preferred_color !== undefined
+              ? (m.preferred_color ?? null)
+              : (existing?.preferredColor ?? null),
+          avatar:
+            m.avatar !== undefined
+              ? (m.avatar ?? null)
+              : (existing?.avatar ?? null),
           joinedAt: toIso(m.joined_at) ?? nowIso,
           leftAt: toIso(m.left_at),
         });
@@ -1899,6 +2018,14 @@ export class LobbyRoom {
         userId: peer.userId,
         username: peer.username,
         alias: peer.alias,
+        preferredColor:
+          peer.preferredColor !== undefined
+            ? (peer.preferredColor ?? null)
+            : (existing?.preferredColor ?? null),
+        avatar:
+          peer.avatar !== undefined
+            ? (peer.avatar ?? null)
+            : (existing?.avatar ?? null),
         joinedAt: existing?.joinedAt ?? nowIso,
         leftAt: null,
       });
@@ -4106,6 +4233,14 @@ export class LobbyRoom {
           userId: peer.userId,
           username: peer.username,
           alias: peer.alias,
+          preferredColor:
+            peer.preferredColor !== undefined
+              ? (peer.preferredColor ?? null)
+              : (existing?.preferredColor ?? null),
+          avatar:
+            peer.avatar !== undefined
+              ? (peer.avatar ?? null)
+              : (existing?.avatar ?? null),
           joinedAt: existing?.joinedAt ?? new Date(this.#timeSync.now()).toISOString(),
           leftAt: null,
         });
@@ -4909,7 +5044,15 @@ export class LobbyClient {
           id?: number;
           username?: string;
           alias?: string;
-          user?: { id?: number; username?: string; alias?: string };
+          preferred_color?: string | null;
+          avatar?: AvatarConfig | null;
+          user?: {
+            id?: number;
+            username?: string;
+            alias?: string;
+            preferred_color?: string | null;
+            avatar?: AvatarConfig | null;
+          };
         } | null;
         const infoUser = userInfo?.user ?? userInfo;
         if (infoUser && typeof infoUser.id === 'number') {
@@ -4919,6 +5062,14 @@ export class LobbyClient {
               id: infoUser.id,
               username: infoUser.username ?? saved.user.username,
               alias: infoUser.alias ?? saved.user.alias,
+              preferred_color:
+                infoUser.preferred_color !== undefined
+                  ? (infoUser.preferred_color ?? null)
+                  : (saved.user.preferred_color ?? null),
+              avatar:
+                infoUser.avatar !== undefined
+                  ? (infoUser.avatar ?? null)
+                  : (saved.user.avatar ?? null),
             },
           };
         }

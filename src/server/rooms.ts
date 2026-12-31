@@ -735,7 +735,8 @@ export class RoomsHandler {
     );
 
     const membersRes = await this.#config.db.query<RoomMember>(
-      `SELECT ru.room_id, ru.user_id, u.username, ru.alias, ru.joined_at, ru.left_at
+      `SELECT ru.room_id, ru.user_id, u.username, ru.alias,
+              u.preferred_color, u.avatar, ru.joined_at, ru.left_at
        FROM room_users ru
        JOIN users u ON u.id = ru.user_id
        WHERE ru.room_id = $1

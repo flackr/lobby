@@ -24,6 +24,7 @@ import {
 } from './server_stats_page.ts';
 import { renderAdminUsersPage } from './admin_users_page.ts';
 import { MaintenanceHandler } from './maintenance.ts';
+import type { AvatarConfig } from '../common/avatar.ts';
 import {
   DEFAULT_TURN_POLICY,
   VALID_APPROVAL_LEVELS,
@@ -372,6 +373,28 @@ export class Server {
       }
     }
     return result;
+  }
+
+  async #parseRawJsonBody(
+    req: http.IncomingMessage
+  ): Promise<Record<string, unknown>> {
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        return {};
+      }
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Expected JSON object');
+      }
+      return parsed as Record<string, unknown>;
+    }
+    return await this.#parseBody(req);
   }
 
   #corsHeaders(req: http.IncomingMessage): { [key: string]: number | string } {
@@ -1185,6 +1208,115 @@ export class Server {
             firstParty: isFirstPartySession(session),
             baseUrl: session.url ?? null,
             scopes: session.scopes ?? null,
+          })
+        );
+        return;
+      } else if (
+        req.url == '/api/user/profile' &&
+        (req.method == 'PATCH' || req.method == 'POST')
+      ) {
+        let body: Record<string, unknown>;
+        try {
+          body = await this.#parseRawJsonBody(req);
+        } catch (err) {
+          console.error(err);
+          res.writeHead(400, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(JSON.stringify({ message: 'Invalid request body' }));
+          return;
+        }
+        const rawColor =
+          'preferredColor' in body
+            ? body.preferredColor
+            : 'preferred_color' in body
+              ? body.preferred_color
+              : undefined;
+        let parsedAvatar: AvatarConfig | null | undefined = undefined;
+        if ('avatar' in body) {
+          if (body.avatar === null || body.avatar === '') {
+            parsedAvatar = null;
+          } else if (typeof body.avatar === 'string') {
+            try {
+              parsedAvatar = JSON.parse(body.avatar) as AvatarConfig;
+            } catch {
+              res.writeHead(400, {
+                ...headers,
+                'Content-Type': 'application/json',
+              });
+              res.end(JSON.stringify({ message: 'Invalid avatar JSON' }));
+              return;
+            }
+          } else {
+            parsedAvatar = body.avatar as AvatarConfig;
+          }
+        }
+        const result = await this.#authHandler.updateUserProfile(session, {
+          alias:
+            'alias' in body
+              ? typeof body.alias === 'string'
+                ? body.alias
+                : ''
+              : undefined,
+          preferredColor:
+            rawColor === undefined
+              ? undefined
+              : rawColor === null
+                ? null
+                : String(rawColor),
+          avatar: parsedAvatar,
+        });
+        if (result.resultCode === 200 && result.user) {
+          this.#signalingHandler.updateConnectedUserProfile(session.user_id, {
+            alias: result.user.alias,
+            preferredColor: result.user.preferred_color ?? null,
+            avatar: result.user.avatar ?? null,
+          });
+        }
+        res.writeHead(result.resultCode, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify(
+            result.user
+              ? { message: result.message, user: result.user }
+              : { message: result.message }
+          )
+        );
+        return;
+      } else if (
+        req.url == '/api/sessions/revoke-others' &&
+        req.method == 'POST'
+      ) {
+        const result = await this.#authHandler.logoutOtherSessions(session);
+        if (!result.allowed) {
+          res.writeHead(403, {
+            ...headers,
+            'Content-Type': 'application/json',
+          });
+          res.end(
+            JSON.stringify({
+              message: 'Forbidden: First-party session required',
+            })
+          );
+          return;
+        }
+        for (const revokedId of result.revokedSessionIds) {
+          this.#signalingHandler.disconnectSession(
+            revokedId,
+            'Session logged out'
+          );
+        }
+        res.writeHead(200, {
+          ...headers,
+          'Content-Type': 'application/json',
+        });
+        res.end(
+          JSON.stringify({
+            result: 'ok',
+            revokedCount: result.revokedSessionIds.length,
           })
         );
         return;

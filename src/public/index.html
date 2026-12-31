@@ -111,7 +111,7 @@
       </section>
 
       <!-- ==============================
-        PROFILE & SESSIONS SCREEN
+        PROFILE & APPEARANCE SCREEN
         ============================== -->
       <section id="profile-screen" class="screen hidden" style="width: 100%;">
         <div style="width: 100%; max-width: 1000px;">
@@ -120,6 +120,9 @@
             <nav class="dashboard-nav">
               <button id="show-friends" class="btn btn-small" style="background-color: var(--color-primary); color: var(--text-white);">
                 Friends List
+              </button>
+              <button id="show-sessions" class="btn btn-small btn-secondary">
+                Sessions
               </button>
               <button id="authorize-test" class="btn btn-small" style="background-color: var(--color-secondary); color: var(--text-white);">
                 Simulate OAuth
@@ -131,12 +134,35 @@
           </header>
 
           <div class="profile-grid">
-            <!-- Profile Information Card -->
+            <!-- Profile & Appearance Card -->
             <div class="card profile-card" style="max-width: none;">
               <h2>
                 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 text-primary mr-2"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>
-                Profile Details
+                Profile &amp; Appearance
               </h2>
+
+              <div class="profile-avatar-row">
+                <canvas id="profile-avatar-canvas" class="profile-avatar-canvas" width="160" height="160" aria-label="Your avatar"></canvas>
+                <div class="profile-avatar-meta">
+                  <div id="profile-display-heading" class="profile-display-heading">-</div>
+                  <p class="profile-avatar-hint">Used across 3D and 2D Lobby games.</p>
+                  <button type="button" id="edit-avatar-btn" class="btn btn-primary btn-small">
+                    Edit Avatar
+                  </button>
+                </div>
+              </div>
+
+              <div class="profile-color-section">
+                <div class="profile-color-header">
+                  <span class="profile-color-title">Preferred Colour</span>
+                  <span id="profile-color-status" class="profile-color-status"></span>
+                </div>
+                <p class="profile-color-hint">
+                  Used as your default player colour in games and on the neutral default avatar.
+                </p>
+                <div id="profile-color-swatches" class="color-swatch-row"></div>
+              </div>
+
               <dl class="detail-list">
                 <div class="detail-item">
                   <dt>Name</dt>
@@ -205,17 +231,81 @@
               </div>
             </div>
 
-            <!-- Active Sessions Card -->
+            <!-- Recent Sessions Card -->
             <div class="card profile-card" style="max-width: none;">
-              <h2>
-                <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 text-primary mr-2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="2" y1="21" x2="22" y2="21"/><line x1="6" y1="17" x2="6" y2="21"/><line x1="18" y1="17" x2="18" y2="21"/></svg>
-                Authenticated Sessions
-              </h2>
+              <div class="card-header-row">
+                <h2 style="margin-bottom: 0;">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5 text-primary mr-2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="2" y1="21" x2="22" y2="21"/><line x1="6" y1="17" x2="6" y2="21"/><line x1="18" y1="17" x2="18" y2="21"/></svg>
+                  Recent Sessions
+                </h2>
+                <span id="profile-sessions-count" class="count-pill">0</span>
+              </div>
+              <p class="sessions-summary-note">
+                Showing your most recently active sessions.
+              </p>
               <ul id="session-list" class="session-list">
-                <!-- Sessions rendered dynamically -->
+                <!-- Recent sessions rendered dynamically -->
               </ul>
+              <div class="sessions-card-footer">
+                <button type="button" id="manage-sessions-btn" class="btn btn-secondary btn-small">
+                  Manage All Sessions
+                </button>
+              </div>
             </div>
           </div>
+        </div>
+      </section>
+
+      <!-- ==============================
+        SESSIONS MANAGEMENT SCREEN
+        ============================== -->
+      <section id="sessions-screen" class="screen hidden" style="width: 100%;">
+        <div style="width: 100%; max-width: 820px;">
+          <header class="dashboard-header">
+            <h1 style="font-size: 2.25rem; font-weight: 700; color: var(--color-text-header);">Authenticated Sessions</h1>
+            <nav class="dashboard-nav">
+              <button id="sessions-back-btn" class="btn btn-small btn-secondary">
+                Back to Dashboard
+              </button>
+            </nav>
+          </header>
+
+          <div class="card" style="max-width: none;">
+            <div class="sessions-toolbar">
+              <div class="sessions-toolbar-left">
+                <span id="sessions-total-label" class="sessions-total-label">0 active sessions</span>
+                <div class="sessions-filter-tabs" role="tablist">
+                  <button type="button" class="sessions-filter-btn active" data-filter="all">All</button>
+                  <button type="button" class="sessions-filter-btn" data-filter="apps">Apps</button>
+                  <button type="button" class="sessions-filter-btn" data-filter="lobby">Lobby</button>
+                </div>
+              </div>
+              <button type="button" id="revoke-other-sessions-btn" class="btn btn-small btn-danger-outline">
+                Revoke All Other Sessions
+              </button>
+            </div>
+            <p id="sessions-message" class="text-sm message" style="margin: 0.75rem 0 0 0;"></p>
+            <ul id="all-sessions-list" class="session-list">
+              <!-- All sessions rendered dynamically -->
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==============================
+        AVATAR EDITOR SCREEN
+        ============================== -->
+      <section id="avatar-screen" class="screen hidden" style="width: 100%;">
+        <div style="width: 100%; max-width: 1000px;">
+          <header class="dashboard-header">
+            <h1 style="font-size: 2.25rem; font-weight: 700; color: var(--color-text-header);">Edit Avatar</h1>
+            <nav class="dashboard-nav">
+              <button id="avatar-back-btn" class="btn btn-small btn-secondary">
+                Back to Dashboard
+              </button>
+            </nav>
+          </header>
+          <div id="avatar-editor-root"></div>
         </div>
       </section>
 

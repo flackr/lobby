@@ -33,6 +33,11 @@ import {
   type DeletedRoomStatsInfo,
 } from './maintenance.ts';
 import {
+  normalizeHexColor,
+  validateAvatarConfig,
+  type AvatarConfig,
+} from '../common/avatar.ts';
+import {
   bytesToBase64Url,
   DEFAULT_KEY_ALGORITHM,
   inferKeyAlgorithmFromJwk,
@@ -103,6 +108,19 @@ export type RegisterKeyResult = {
   resultCode: number;
   message: string;
   key?: UserKeyBundle;
+};
+export type UpdateProfileData = {
+  alias?: string;
+  preferredColor?: string | null;
+  avatar?: AvatarConfig | null;
+};
+export type UpdateProfileResult = {
+  resultCode: number;
+  message: string;
+  user?: Pick<
+    User,
+    'id' | 'username' | 'alias' | 'preferred_color' | 'avatar'
+  >;
 };
 
 export type AuthenticationHandlerConfig = {
@@ -1242,9 +1260,18 @@ Enjoy!`;
     }
 
     const userResult = await this.#config.db.query<
-      Pick<User, 'id' | 'username' | 'alias' | 'banned_at' | 'ban_reason'>
+      Pick<
+        User,
+        | 'id'
+        | 'username'
+        | 'alias'
+        | 'preferred_color'
+        | 'avatar'
+        | 'banned_at'
+        | 'ban_reason'
+      >
     >(
-      `SELECT id, username, alias, banned_at, ban_reason FROM users WHERE id = $1;`,
+      `SELECT id, username, alias, preferred_color, avatar, banned_at, ban_reason FROM users WHERE id = $1;`,
       [authCode.user_id]
     );
     if (userResult.rows.length === 0) {
@@ -1316,6 +1343,8 @@ Enjoy!`;
           id: userResult.rows[0].id,
           username: userResult.rows[0].username,
           alias: userResult.rows[0].alias,
+          preferred_color: userResult.rows[0].preferred_color ?? null,
+          avatar: userResult.rows[0].avatar ?? null,
         },
         key,
         serverTime: Number(authCode.server_time),
@@ -1340,9 +1369,142 @@ Enjoy!`;
     return true;
   }
 
+  async logoutOtherSessions(
+    session: Session
+  ): Promise<{ allowed: boolean; revokedSessionIds: number[] }> {
+    if (!isFirstPartySession(session)) {
+      return { allowed: false, revokedSessionIds: [] };
+    }
+    await this.#config.db.query(
+      `UPDATE user_keys
+       SET retired_at = COALESCE(retired_at, now())
+       WHERE user_id = $1 AND session_id IS NOT NULL AND session_id <> $2;`,
+      [session.user_id, session.id]
+    );
+    const deleted = await this.#config.db.query<{ id: number }>(
+      `DELETE FROM sessions
+       WHERE user_id = $1 AND id <> $2
+       RETURNING id;`,
+      [session.user_id, session.id]
+    );
+    return {
+      allowed: true,
+      revokedSessionIds: deleted.rows.map((r) => r.id),
+    };
+  }
+
+  async updateUserProfile(
+    session: Session,
+    data: UpdateProfileData
+  ): Promise<UpdateProfileResult> {
+    if (!isFirstPartySession(session)) {
+      return {
+        resultCode: 403,
+        message: 'Forbidden: First-party session required',
+      };
+    }
+
+    const updates: string[] = [];
+    const params: unknown[] = [];
+
+    if (data.alias !== undefined) {
+      const alias = typeof data.alias === 'string' ? data.alias.trim() : '';
+      if (alias.length < 2 || alias.length > 50) {
+        return {
+          resultCode: 400,
+          message: 'Invalid alias',
+        };
+      }
+      if (this.#config.safeNames && alias.toLowerCase() !== 'guest') {
+        const safeNameCheck = await this.#config.db.query(
+          `SELECT 1 FROM safe_names WHERE name = $1;`,
+          [alias.toLowerCase()]
+        );
+        if (safeNameCheck.rows.length === 0) {
+          return {
+            resultCode: 400,
+            message: 'Alias is not allowed',
+          };
+        }
+      }
+      params.push(alias);
+      updates.push(`alias = $${params.length}`);
+    }
+
+    if (data.preferredColor !== undefined) {
+      if (data.preferredColor === null || data.preferredColor === '') {
+        params.push(null);
+        updates.push(`preferred_color = $${params.length}`);
+      } else {
+        const normalized = normalizeHexColor(data.preferredColor);
+        if (!normalized) {
+          return {
+            resultCode: 400,
+            message: 'Invalid preferredColor: expected #rrggbb hex color',
+          };
+        }
+        params.push(normalized);
+        updates.push(`preferred_color = $${params.length}`);
+      }
+    }
+
+    if (data.avatar !== undefined) {
+      if (data.avatar === null) {
+        params.push(null);
+        updates.push(`avatar = $${params.length}::jsonb`);
+      } else {
+        const validated = validateAvatarConfig(data.avatar);
+        if (!validated.ok) {
+          return {
+            resultCode: 400,
+            message: validated.message ?? 'Invalid avatar',
+          };
+        }
+        params.push(JSON.stringify(validated.value));
+        updates.push(`avatar = $${params.length}::jsonb`);
+      }
+    }
+
+    if (updates.length === 0) {
+      return {
+        resultCode: 400,
+        message: 'No profile fields provided to update',
+      };
+    }
+
+    updates.push('active_at = now()');
+    params.push(session.user_id);
+
+    const updated = await this.#config.db.query<
+      Pick<User, 'id' | 'username' | 'alias' | 'preferred_color' | 'avatar'>
+    >(
+      `UPDATE users
+       SET ${updates.join(', ')}
+       WHERE id = $${params.length}
+       RETURNING id, username, alias, preferred_color, avatar;`,
+      params
+    );
+    if (updated.rows.length === 0) {
+      return {
+        resultCode: 404,
+        message: 'User not found',
+      };
+    }
+    return {
+      resultCode: 200,
+      message: 'Profile updated.',
+      user: {
+        ...updated.rows[0],
+        preferred_color: updated.rows[0].preferred_color ?? null,
+        avatar: updated.rows[0].avatar ?? null,
+      },
+    };
+  }
+
   async getUserInfo(session: Session): Promise<UserInfo> {
     const userData = await this.#config.db.query<User & { is_guest: boolean }>(
-      `SELECT id, email, username, alias, verification_email, created_ip_address, created_at, active_at,
+      `SELECT id, email, username, alias, preferred_color, avatar, verification_email,
+              created_ip_address, created_at, active_at,
               (hashed_password IS NULL) AS is_guest
       FROM users WHERE id = $1;`,
       [session.user_id]
@@ -1358,6 +1520,7 @@ Enjoy!`;
       return {
         user: userRow,
         isGuest: Boolean(isGuest),
+        currentSessionId: session.id,
         sessions: [],
         activeKey,
         baseUrl: session.url ?? null,
@@ -1376,6 +1539,7 @@ Enjoy!`;
     return {
       user: userRow,
       isGuest: Boolean(isGuest),
+      currentSessionId: session.id,
       sessions: sessions.rows,
       activeKey,
       baseUrl: null,
