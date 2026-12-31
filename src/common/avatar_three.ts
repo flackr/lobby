@@ -8,16 +8,21 @@ import {
   type AvatarMeshPart,
   type AvatarPrimitiveShape,
 } from './avatar.ts';
+import { createAvatarPrimitiveMesh } from './avatar_geometry.ts';
 
 /**
  * Minimal structural subset of `three` required by `createThreeAvatar`, allowing
  * games to pass their own Three.js module without bundling Three.js into
  * `lobby.min.js`.
  */
+export type ThreeEulerOrder = 'XYZ' | 'YXZ' | 'ZXY' | 'ZYX' | 'YZX' | 'XZY';
+
 export interface ThreeObject3DLike {
   name: string;
   position: { set(x: number, y: number, z: number): unknown };
-  rotation: { set(x: number, y: number, z: number): unknown };
+  rotation: {
+    set(x: number, y: number, z: number, order?: ThreeEulerOrder): unknown;
+  };
   scale: { set(x: number, y: number, z: number): unknown };
   add(child: ThreeObject3DLike): unknown;
   remove(child: ThreeObject3DLike): unknown;
@@ -30,6 +35,12 @@ export interface ThreeDisposableLike {
   rotateZ?: (rad: number) => unknown;
 }
 
+export interface ThreeBufferGeometryLike extends ThreeDisposableLike {
+  setAttribute(name: string, attribute: unknown): unknown;
+  setIndex(index: unknown): unknown;
+  computeBoundingSphere?: () => unknown;
+}
+
 export interface ThreeMeshLike extends ThreeObject3DLike {
   geometry: ThreeDisposableLike;
   material: ThreeDisposableLike & {
@@ -40,6 +51,11 @@ export interface ThreeMeshLike extends ThreeObject3DLike {
 export interface ThreeNamespaceLike {
   Group: new () => ThreeObject3DLike;
   Mesh: new (geometry: ThreeDisposableLike, material: ThreeDisposableLike) => ThreeMeshLike;
+  BufferGeometry?: new () => ThreeBufferGeometryLike;
+  BufferAttribute?: new (
+    array: Float32Array | Uint16Array,
+    itemSize: number
+  ) => unknown;
   SphereGeometry: new (
     radius?: number,
     widthSegments?: number,
@@ -124,6 +140,10 @@ const geometryCache = new WeakMap<
   Map<AvatarPrimitiveShape, ThreeDisposableLike>
 >();
 
+function usesSharedProceduralGeometry(THREE: ThreeNamespaceLike): boolean {
+  return Boolean(THREE.BufferGeometry && THREE.BufferAttribute);
+}
+
 function getUnitGeometry(
   THREE: ThreeNamespaceLike,
   shape: AvatarPrimitiveShape
@@ -135,6 +155,17 @@ function getUnitGeometry(
   }
   const existing = cache.get(shape);
   if (existing) return existing;
+
+  if (THREE.BufferGeometry && THREE.BufferAttribute) {
+    const data = createAvatarPrimitiveMesh(shape);
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+    geo.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+    geo.setIndex(new THREE.BufferAttribute(data.indices, 1));
+    geo.computeBoundingSphere?.();
+    cache.set(shape, geo);
+    return geo;
+  }
 
   let geo: ThreeDisposableLike;
   switch (shape) {
@@ -305,15 +336,25 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
       part.position[1] - yOffset,
       part.position[2]
     );
-    mesh.rotation.set(part.rotation[0], part.rotation[1], part.rotation[2]);
-    const shapeScaleY =
-      part.shape === 'capsule' && THREE.CapsuleGeometry
+    mesh.rotation.set(
+      part.rotation[0],
+      part.rotation[1],
+      part.rotation[2],
+      'ZYX'
+    );
+    const sharedGeo = usesSharedProceduralGeometry(THREE);
+    const shapeScaleY = sharedGeo
+      ? 1
+      : part.shape === 'capsule' && THREE.CapsuleGeometry
         ? 2 / 2.76
         : part.shape === 'ring'
           ? 1 / 0.17
           : 1;
-    const shapeScaleZ =
-      part.shape === 'bust' && THREE.LatheGeometry ? 0.58 : 1;
+    const shapeScaleZ = sharedGeo
+      ? 1
+      : part.shape === 'bust' && THREE.LatheGeometry
+        ? 0.58
+        : 1;
     mesh.scale.set(
       part.scale[0],
       part.scale[1] * shapeScaleY,

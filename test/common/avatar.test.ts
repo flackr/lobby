@@ -9,11 +9,15 @@ import {
   PUPIL_BLACK_COLOR,
   resolveAvatar,
   validateAvatarConfig,
+  type AvatarPrimitiveShape,
 } from '../../src/common/avatar.ts';
 import { renderAvatar2D } from '../../src/common/avatar_2d.ts';
+import { createAvatarPrimitiveMesh } from '../../src/common/avatar_geometry.ts';
 import {
   createThreeAvatar,
+  type ThreeBufferGeometryLike,
   type ThreeDisposableLike,
+  type ThreeEulerOrder,
   type ThreeMeshLike,
   type ThreeNamespaceLike,
   type ThreeObject3DLike,
@@ -446,5 +450,175 @@ describe('parametric avatar model and builders', () => {
     renderAvatar2D(mockCtx, null, { preferredColor: '#3b82f6' });
     expect(calls.filter((c) => c.op === 'clearRect')).toHaveLength(1);
     expect(calls.find((c) => c.op === 'clearRect')?.args).toEqual([0, 0, 800, 600]);
+  });
+
+  test('createAvatarPrimitiveMesh generates valid sculpted meshes with forehead-clearing haircap and front-only beard', () => {
+    const allShapes: AvatarPrimitiveShape[] = [
+      'sphere',
+      'box',
+      'cylinder',
+      'cone',
+      'capsule',
+      'torus',
+      'dome',
+      'arc',
+      'arch',
+      'ring',
+      'bust',
+      'haircap',
+      'beard',
+    ];
+    for (const shape of allShapes) {
+      const data = createAvatarPrimitiveMesh(shape);
+      expect(data.positions.length).toBeGreaterThan(0);
+      expect(data.positions.length).toBe(data.normals.length);
+      expect(data.positions.length % 3).toBe(0);
+      expect(data.indices.length).toBeGreaterThan(0);
+      expect(data.indices.length % 3).toBe(0);
+      const vertexCount = data.positions.length / 3;
+      for (let i = 0; i < data.indices.length; i++) {
+        expect(data.indices[i]).toBeLessThan(vertexCount);
+      }
+    }
+
+    // Haircap: front (+Z) hairline stays high above the eyebrows (y > 0.45),
+    // while the back (-Z) wraps lower down toward the nape (y < -0.5).
+    const haircap = createAvatarPrimitiveMesh('haircap');
+    let minFrontY = Infinity;
+    let minBackY = Infinity;
+    for (let i = 0; i < haircap.positions.length; i += 3) {
+      const x = haircap.positions[i];
+      const y = haircap.positions[i + 1];
+      const z = haircap.positions[i + 2];
+      if (Math.abs(x) < 0.15 && z > 0.5) {
+        minFrontY = Math.min(minFrontY, y);
+      }
+      if (Math.abs(x) < 0.15 && z < -0.5) {
+        minBackY = Math.min(minBackY, y);
+      }
+    }
+    expect(minFrontY).toBeGreaterThan(0.45);
+    expect(minBackY).toBeLessThan(-0.5);
+
+    // Beard: confined to the lower half of the head (y <= 0.05) and never wraps behind the neck
+    const beard = createAvatarPrimitiveMesh('beard');
+    let maxBeardY = -Infinity;
+    let minBeardZ = Infinity;
+    for (let i = 0; i < beard.positions.length; i += 3) {
+      maxBeardY = Math.max(maxBeardY, beard.positions[i + 1]);
+      minBeardZ = Math.min(minBeardZ, beard.positions[i + 2]);
+    }
+    expect(maxBeardY).toBeLessThan(0.05);
+    expect(minBeardZ).toBeGreaterThan(-0.2);
+  });
+
+  test('createThreeAvatar uses shared BufferGeometry and ZYX rotation order when BufferGeometry is available', () => {
+    const { THREE: baseThree } = createMockThree();
+    const createdBuffers: Array<{
+      attributes: Record<string, { array: Float32Array | Uint16Array; itemSize: number }>;
+      index: { array: Float32Array | Uint16Array; itemSize: number } | null;
+      boundingSphereComputed: boolean;
+    }> = [];
+    const rotationOrders: Array<{ name: string; order?: ThreeEulerOrder }> = [];
+
+    class MockBufferAttribute {
+      array: Float32Array | Uint16Array;
+      itemSize: number;
+      constructor(array: Float32Array | Uint16Array, itemSize: number) {
+        this.array = array;
+        this.itemSize = itemSize;
+      }
+    }
+
+    class MockBufferGeometry implements ThreeBufferGeometryLike {
+      attributes: Record<string, MockBufferAttribute> = {};
+      index: MockBufferAttribute | null = null;
+      boundingSphereComputed = false;
+      constructor() {
+        createdBuffers.push(this);
+      }
+      setAttribute(name: string, attribute: unknown) {
+        this.attributes[name] = attribute as MockBufferAttribute;
+      }
+      setIndex(index: unknown) {
+        this.index = index as MockBufferAttribute;
+      }
+      computeBoundingSphere() {
+        this.boundingSphereComputed = true;
+      }
+      dispose() {}
+    }
+
+    class TrackedMesh extends baseThree.Mesh {
+      constructor(geo: ThreeDisposableLike, mat: ThreeDisposableLike) {
+        super(geo, mat);
+        const origSet = this.rotation.set.bind(this.rotation);
+        this.rotation.set = (
+          x: number,
+          y: number,
+          z: number,
+          order?: ThreeEulerOrder
+        ) => {
+          rotationOrders.push({ name: this.name, order });
+          return origSet(x, y, z, order);
+        };
+      }
+    }
+
+    const THREE: ThreeNamespaceLike = {
+      ...baseThree,
+      Mesh: TrackedMesh,
+      BufferGeometry: MockBufferGeometry,
+      BufferAttribute: MockBufferAttribute,
+    };
+
+    const avatar = {
+      ...createDefaultAvatar(),
+      hair: 'short' as const,
+      beard: 'short' as const,
+      hat: 'crown' as const,
+      mouth: 'smile' as const,
+    };
+    const ctrl = createThreeAvatar(THREE, avatar, { preferredColor: '#3b82f6' });
+
+    const findMesh = (obj: ThreeObject3DLike, id: string): ThreeMeshLike | null => {
+      if (obj.name === id) return obj as ThreeMeshLike;
+      for (const child of obj.children) {
+        const found = findMesh(child, id);
+        if (found) return found;
+      }
+      return null;
+    };
+
+    // hair-cap uses the exact sculpted haircap BufferGeometry (not a flat hemisphere)
+    const hairMesh = findMesh(ctrl.headGroup, 'hair-cap');
+    expect(hairMesh).not.toBeNull();
+    const hairGeo = hairMesh!.geometry as unknown as MockBufferGeometry;
+    const expectedHair = createAvatarPrimitiveMesh('haircap');
+    expect(hairGeo.attributes.position.array).toEqual(expectedHair.positions);
+    expect(hairGeo.attributes.normal.array).toEqual(expectedHair.normals);
+    expect(hairGeo.index?.array).toEqual(expectedHair.indices);
+    expect(hairGeo.boundingSphereComputed).toBe(true);
+
+    // Every mesh applies ZYX Euler order matching avatar_webgl.ts (Rz * Ry * Rx)
+    expect(rotationOrders.length).toBeGreaterThan(5);
+    expect(rotationOrders.every((r) => r.order === 'ZYX')).toBe(true);
+
+    // Bust and ring keep exact part scales (no legacy Lathe/Torus distortion multipliers)
+    const parts = buildAvatarParts(avatar, '#3b82f6');
+    const torsoPart = parts.find((p) => p.id === 'torso')!;
+    const torsoMesh = findMesh(ctrl.bodyGroup, 'torso')!;
+    const torsoScale = torsoMesh.scale as unknown as { x: number; y: number; z: number };
+    expect(torsoScale.x).toBeCloseTo(torsoPart.scale[0]);
+    expect(torsoScale.y).toBeCloseTo(torsoPart.scale[1]);
+    expect(torsoScale.z).toBeCloseTo(torsoPart.scale[2]);
+
+    const crownPart = parts.find((p) => p.id === 'hat-crown-band')!;
+    const crownMesh = findMesh(ctrl.headGroup, 'hat-crown-band')!;
+    const crownScale = crownMesh.scale as unknown as { x: number; y: number; z: number };
+    expect(crownScale.y).toBeCloseTo(crownPart.scale[1]);
+
+    expect(createdBuffers.length).toBeGreaterThan(0);
+    ctrl.dispose();
   });
 });
