@@ -1,7 +1,12 @@
 import { beforeAll, describe, expect, test } from '@jest/globals';
 
 import { generateUserKeyPair } from '../../src/common/crypto.ts';
-import { createPatch, LobbyClient } from '../../src/library/index.ts';
+import {
+  createPatch,
+  LobbyClient,
+  RoomDisconnectedError,
+  StateConflictError,
+} from '../../src/library/index.ts';
 import { MockClock } from '../mock/clock.ts';
 import { MockEnvironment } from '../mock/environment.ts';
 import { clock, createLobbyServer, lobbyDb } from '../mock/lobby.ts';
@@ -217,7 +222,9 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     // Bob hasn't received O2 yet (still at lastSeq === 1)!
     expect(bobRoom.state.lastSeq).toBe(1);
     await bobRoom.state.transient.player.pos.set({ x: 5, y: 5 });
-    await bobRoom.state.player.pos.set({ x: 7, y: 7 });
+    await expect(
+      bobRoom.state.player.pos.set({ x: 7, y: 7 })
+    ).rejects.toThrow(StateConflictError);
     await o2Promise;
 
     await clock.advanceUntilIdle();
@@ -326,7 +333,9 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     // and a stale transient set on `scores.bob` — both with baseSeq=1!
     const resetPromise = aliceRoom.state.ordered.scores.set({});
     expect(bobRoom.state.lastSeq).toBe(1);
-    await bobRoom.state.scores.alice.add(100);
+    await expect(bobRoom.state.scores.alice.add(100)).rejects.toThrow(
+      StateConflictError
+    );
     await bobRoom.state.transient.scores.bob.set(999);
     await resetPromise;
 
@@ -347,9 +356,11 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
 
     // Descendant ordered update (O3 on `scores.alice`) blocks stale ancestor clobber (`scores.set({})` at baseSeq=2)!
     const o3Promise = aliceRoom.state.ordered.scores.alice.set(50);
-    expect(bobRoom.state.lastSeq).toBe(2);
-    await bobRoom.state.scores.set({ alice: 0 });
     await o3Promise;
+    expect(bobRoom.state.lastSeq).toBe(2);
+    await expect(bobRoom.state.scores.set({ alice: 0 })).rejects.toThrow(
+      StateConflictError
+    );
 
     await clock.advanceUntilIdle();
     await Promise.all([aliceRoom.state.flush(), bobRoom.state.flush()]);
@@ -1397,6 +1408,274 @@ describe('SharedState dictionary + Proxy API & unified (seq, hlc) causal consist
     });
 
     await Promise.all([aliceRoom.leave(), bobRoom.leave(), carolRoom.leave()]);
+    await server.close();
+  });
+
+  test('rejects stale ordered and eventual child writes when parent object is replaced or deleted, while allowing concurrent sibling writes and converging across 3-peer arrival orders', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://state-parent-guard.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'pg-alice',
+      'Alice',
+      100
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'pg-bob',
+      'Bob',
+      100
+    );
+    const carol = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'pg-carol',
+      'Cathy',
+      100
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Parent Guard Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const carolRoom = await carol.sdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId, carolRoom.clientId];
+    await Promise.all([
+      aliceRoom.waitForMesh(ids),
+      bobRoom.waitForMesh(ids),
+      carolRoom.waitForMesh(ids),
+    ]);
+    await Promise.all([
+      aliceRoom.state.ready,
+      bobRoom.state.ready,
+      carolRoom.state.ready,
+    ]);
+
+    // 1. Initialize match and scores objects at seq=1.
+    await aliceRoom.state.ordered.transaction((tx) => {
+      tx.at('match').set({ hole: 1, par: 3 });
+      tx.at('scores').set({ alice: 0, bob: 0 });
+    });
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceRoom.state.flush(),
+      bobRoom.state.flush(),
+      carolRoom.state.flush(),
+    ]);
+
+    // 2. Concurrent sibling ordered writes on the SAME unchanged parent MUST succeed!
+    const sibA = aliceRoom.state.ordered.at('scores').at('alice').set(10);
+    const sibB = bobRoom.state.ordered.at('scores').at('bob').set(20);
+    await Promise.all([sibA, sibB]);
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceRoom.state.flush(), bobRoom.state.flush()]);
+    expect(aliceRoom.state.at('scores').get()).toEqual({ alice: 10, bob: 20 });
+    expect(bobRoom.state.at('scores').get()).toEqual({ alice: 10, bob: 20 });
+
+    // 3. Ordered parent replacement rejects a concurrent ordered child write on the OLD object!
+    const preReplaceSeq = bobRoom.state.lastSeq;
+    await aliceRoom.state.ordered.at('match').set({ hole: 2, par: 4 });
+    // Bob proposes concurrently from the pre-replacement seq before Alice's seq arrives (100ms latency).
+    expect(bobRoom.state.lastSeq).toBe(preReplaceSeq);
+    let caughtOrderedErr: unknown = null;
+    try {
+      await bobRoom.state.ordered.at('match').at('par').set(99);
+    } catch (err) {
+      caughtOrderedErr = err;
+    }
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceRoom.state.flush(),
+      bobRoom.state.flush(),
+      carolRoom.state.flush(),
+    ]);
+    expect(caughtOrderedErr).toBeInstanceOf(StateConflictError);
+    expect((caughtOrderedErr as StateConflictError).code).toBe(
+      'ANCESTOR_MODIFIED'
+    );
+    expect(aliceRoom.state.at('match').get()).toEqual({ hole: 2, par: 4 });
+    expect(bobRoom.state.at('match').get()).toEqual({ hole: 2, par: 4 });
+    expect(carolRoom.state.at('match').get()).toEqual({ hole: 2, par: 4 });
+
+    // 4. Deleting a parent object rejects a concurrent ordered child write (does NOT resurrect parent!).
+    const preDeleteSeq = bobRoom.state.lastSeq;
+    await aliceRoom.state.ordered.at('match').delete();
+    expect(bobRoom.state.lastSeq).toBe(preDeleteSeq);
+    let deleteChildErr: unknown = null;
+    try {
+      await bobRoom.state.ordered.at('match').at('par').set(77);
+    } catch (err) {
+      deleteChildErr = err;
+    }
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceRoom.state.flush(), bobRoom.state.flush()]);
+    expect(deleteChildErr).toBeInstanceOf(StateConflictError);
+    expect((deleteChildErr as StateConflictError).code).toBe(
+      'ANCESTOR_MODIFIED'
+    );
+    expect(aliceRoom.state.at('match').get()).toBeUndefined();
+    expect(bobRoom.state.at('match').get()).toBeUndefined();
+
+    // 5. Replacing a parent AND writing its child inside the SAME transaction succeeds atomically!
+    await bobRoom.state.ordered.transaction((tx) => {
+      tx.at('match').set({ hole: 3, par: 5 });
+      tx.at('match').at('par').set(6);
+    });
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceRoom.state.flush(),
+      bobRoom.state.flush(),
+      carolRoom.state.flush(),
+    ]);
+    expect(aliceRoom.state.at('match').get()).toEqual({ hole: 3, par: 6 });
+    expect(bobRoom.state.at('match').get()).toEqual({ hole: 3, par: 6 });
+    expect(carolRoom.state.at('match').get()).toEqual({ hole: 3, par: 6 });
+
+    // 6. Eventual parent replacement rejects a concurrent eventual child write (even with a higher HLC!)
+    //    AND converges identically on Carol regardless of message arrival order!
+    //    Advance Bob's clock slightly so Bob's child write has a higher HLC than Alice's parent replacement.
+    await clock.advanceBy(20);
+    await aliceRoom.state.eventual.at('match').set({ hole: 4, par: 3 });
+    // Before Alice's eventual replacement arrives at Bob (100ms latency), Bob writes match.par=88!
+    // Bob sees local optimistic update immediately, while the promise stays pending until broadcaster acks/rejects!
+    const bobChildEv = bobRoom.state.eventual.at('match').at('par').set(88);
+    expect(bobRoom.state.at('match').at('par').get()).toBe(88);
+
+    let eventualConflictErr: unknown = null;
+    try {
+      await bobChildEv;
+    } catch (err) {
+      eventualConflictErr = err;
+    }
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceRoom.state.flush(),
+      bobRoom.state.flush(),
+      carolRoom.state.flush(),
+    ]);
+
+    expect(eventualConflictErr).toBeInstanceOf(StateConflictError);
+    expect((eventualConflictErr as StateConflictError).code).toBe(
+      'ANCESTOR_MODIFIED'
+    );
+    // All 3 peers converge cleanly to Alice's new match object without Bob's stale par=88!
+    expect(aliceRoom.state.at('match').get()).toEqual({ hole: 4, par: 3 });
+    expect(bobRoom.state.at('match').get()).toEqual({ hole: 4, par: 3 });
+    expect(carolRoom.state.at('match').get()).toEqual({ hole: 4, par: 3 });
+
+    // 7. Also verify reverse arrival order (child op arrives BEFORE parent replacement) converges cleanly!
+    //    Set up a fresh object, then deliver a stale child op directly before the replacing parent op.
+    await aliceRoom.state.ordered.at('roundObj').set({ a: 1, b: 2 });
+    await clock.advanceUntilIdle();
+    await Promise.all([aliceRoom.state.flush(), carolRoom.state.flush()]);
+
+    // Set latency so Bob -> Carol is 10ms while Alice -> Carol is 200ms.
+    bob.netClient.setLatencyTo(carol.netClient, 10);
+    alice.netClient.setLatencyTo(carol.netClient, 200);
+
+    await aliceRoom.state.eventual.at('roundObj').set({ a: 10, b: 20 });
+    // Advance 5ms so Bob's child write has a strictly higher HLC than Alice's parent replacement!
+    await clock.advanceBy(5);
+    const bobStaleChild = bobRoom.state.eventual
+      .at('roundObj')
+      .at('b')
+      .set(999);
+    await expect(bobStaleChild).rejects.toThrow(StateConflictError);
+    await clock.advanceUntilIdle();
+    await Promise.all([
+      aliceRoom.state.flush(),
+      bobRoom.state.flush(),
+      carolRoom.state.flush(),
+    ]);
+
+    expect(aliceRoom.state.at('roundObj').get()).toEqual({ a: 10, b: 20 });
+    expect(bobRoom.state.at('roundObj').get()).toEqual({ a: 10, b: 20 });
+    expect(carolRoom.state.at('roundObj').get()).toEqual({ a: 10, b: 20 });
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave(), carolRoom.leave()]);
+    await server.close();
+  });
+
+  test('eventual write updates local state immediately while promise stays pending until broadcaster acknowledges', async () => {
+    const world = new MockEnvironment(clock);
+    const { server } = createLobbyServer(world, {
+      defaultBaseUrlApproval: 'p2p_only',
+      limits: { maxCreatedUsersPerIPPerHour: 100 },
+    });
+    const address = await server.listen();
+    const baseUrl = 'https://state-eventual-ack.example';
+
+    const alice = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'ev-ack-alice',
+      'Alice',
+      150
+    );
+    const bob = await createAuthedSdk(
+      world,
+      address,
+      baseUrl,
+      'ev-ack-bob',
+      'Bob',
+      150
+    );
+
+    const created = await alice.sdk.createRoom({
+      name: 'Eventual Ack Room',
+      visibility: 'public',
+      persistenceMode: 'p2p_only',
+    });
+    const aliceRoom = await alice.sdk.joinRoom({ roomId: created.id });
+    const bobRoom = await bob.sdk.joinRoom({ roomId: created.id });
+    const ids = [aliceRoom.clientId, bobRoom.clientId];
+    await Promise.all([
+      aliceRoom.waitForMesh(ids),
+      bobRoom.waitForMesh(ids),
+    ]);
+    await Promise.all([aliceRoom.state.ready, bobRoom.state.ready]);
+
+    let resolved = false;
+    const bobWrite = bobRoom.state.eventual.at('status').set('ready').then(() => {
+      resolved = true;
+    });
+
+    // Local state updates synchronously right away, BEFORE broadcaster receives it.
+    expect(bobRoom.state.at('status').get()).toBe('ready');
+    expect(aliceRoom.state.at('status').get()).toBeUndefined();
+    expect(resolved).toBe(false);
+
+    // Once broadcaster receives and acknowledges, promise resolves and Alice has the update.
+    await bobWrite;
+    expect(resolved).toBe(true);
+    expect(aliceRoom.state.at('status').get()).toBe('ready');
+
+    // Broadcaster's own eventual writes resolve without waiting on other peers.
+    await aliceRoom.state.eventual.at('hostNote').set('hello');
+    expect(aliceRoom.state.at('hostNote').get()).toBe('hello');
+    await clock.advanceUntilIdle();
+    await bobRoom.state.flush();
+    expect(bobRoom.state.at('hostNote').get()).toBe('hello');
+
+    // Ensure RoomDisconnectedError is exported cleanly alongside StateConflictError.
+    expect(new RoomDisconnectedError('test')).toBeInstanceOf(Error);
+
+    await Promise.all([aliceRoom.leave(), bobRoom.leave()]);
     await server.close();
   });
 });

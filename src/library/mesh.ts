@@ -737,6 +737,36 @@ export class PeerMesh {
   }
 
   /**
+   * Forcibly tears down an existing (possibly half-open / silently black-holed)
+   * peer connection record without emitting `onPeerDisconnected` or immediately
+   * initiating a new offer, while preserving any queued outbound messages.
+   * Callers (such as `LobbyRoom` stall recovery) follow up with recovery/reconnect.
+   */
+  forceDisconnectPeer(clientId: string): boolean {
+    if (this.#closed || clientId === this.#config.localClientId) {
+      return false;
+    }
+    const existing = this.#peers.get(clientId);
+    if (!existing) {
+      return false;
+    }
+    this.#clearDisconnectGraceTimer(existing);
+    this.#clearRelayUpgradeTimer(existing);
+    existing.ready = false;
+    this.#saveOutboundQueue(clientId, existing.outboundQueue);
+    this.#peers.delete(clientId);
+    if (!existing.closed) {
+      existing.closed = true;
+      try {
+        existing.pc.close();
+      } catch {
+        // Ignore close errors on stalled peer connection.
+      }
+    }
+    return true;
+  }
+
+  /**
    * Tears down any existing WebRTC connection to `clientId` and initiates a fresh
    * offer/answer + Web Crypto auth handshake while preserving queued outbound messages.
    */

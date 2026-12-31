@@ -2528,7 +2528,11 @@ export class SignalingHandler {
       }
     }
 
-    const wasAlreadyInRoom = roomState.peers.has(client.clientId);
+    const existingPeer = roomState.peers.get(client.clientId);
+    const wasAlreadyInRoom = Boolean(existingPeer);
+    const replacedSocket = Boolean(
+      existingPeer && existingPeer.socket !== client.socket
+    );
     roomState.peers.set(client.clientId, client);
     roomState.reportedPeerCount = Math.max(
       roomState.reportedPeerCount,
@@ -2623,8 +2627,9 @@ export class SignalingHandler {
       },
     });
 
-    // Notify other active peers in the room when a newly joined or returning peer arrives.
-    if (!wasAlreadyInRoom) {
+    // Notify other active peers in the room when a newly joined or returning peer arrives
+    // (including when a reconnecting client replaces a stale half-open socket).
+    if (!wasAlreadyInRoom || replacedSocket) {
       const selfEntry = this.#toPeerDirectoryEntry(client);
       for (const [peerClientId, peer] of roomState.peers) {
         if (peerClientId === client.clientId) continue;

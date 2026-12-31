@@ -24,6 +24,53 @@ import type { MeshChannelName, PeerMesh } from './mesh.ts';
 
 export type ConsistencyMode = 'ordered' | 'eventual' | 'transient';
 
+export type RoomDisconnectErrorCode =
+  | 'ROOM_DISCONNECTED'
+  | 'ROOM_LEFT'
+  | 'ROOM_DESTROYED';
+
+/**
+ * Thrown when a pending or newly submitted `ordered` or `eventual` state
+ * mutation cannot complete because the room disconnected, closed, or was left.
+ */
+export class RoomDisconnectedError extends Error {
+  readonly code: RoomDisconnectErrorCode;
+
+  constructor(
+    message: string,
+    code: RoomDisconnectErrorCode = 'ROOM_DISCONNECTED'
+  ) {
+    super(message);
+    this.name = 'RoomDisconnectedError';
+    this.code = code;
+  }
+}
+
+export type StateConflictErrorCode =
+  | 'VERSION_CONFLICT'
+  | 'ANCESTOR_MODIFIED'
+  | 'ORDERED_SUPERSEDED'
+  | 'STATE_DIVERGED';
+
+/**
+ * Thrown when an `ordered` or `eventual` state mutation is rejected because
+ * the underlying target or ancestor state changed before the write could apply
+ * (e.g. `{ ifUnmodified: true }` mismatch, parent object replaced/deleted,
+ * newer ordered write superseded an eventual op, or split-brain divergence).
+ */
+export class StateConflictError extends Error {
+  readonly code: StateConflictErrorCode;
+
+  constructor(
+    message: string,
+    code: StateConflictErrorCode = 'VERSION_CONFLICT'
+  ) {
+    super(message);
+    this.name = 'StateConflictError';
+    this.code = code;
+  }
+}
+
 export interface MutationOptions {
   consistency?: ConsistencyMode;
   /**
@@ -131,6 +178,7 @@ export interface PushOpRecord {
 export interface SerializedTreeNode {
   orderedSeq: number;
   writeStamp: VersionStamp | null;
+  parentStamp?: VersionStamp | null;
   lastModStamp?: VersionStamp | null;
   kind: 'empty' | 'deleted' | 'object' | 'primitive' | 'list' | 'set';
   children?: Record<string, SerializedTreeNode>;
@@ -162,6 +210,7 @@ interface StateTreeNode {
   orderedSeq: number;
   maxOrderedSeq: number;
   writeStamp: VersionStamp | null;
+  parentStamp?: VersionStamp | null;
   lastModStamp: VersionStamp | null;
   kind: 'empty' | 'deleted' | 'object' | 'primitive' | 'list' | 'set';
   children?: Map<string, StateTreeNode>;
@@ -196,6 +245,12 @@ export interface StateOpPayload {
   observedByKey?: Record<string, string[]>;
   ops?: StateOpPayload[];
   expectedVersion?: ExpectedNodeVersion;
+  /**
+   * Max `writeStamp` observed across strict ancestors of `path` at call time
+   * (`null` if no ancestor had an explicit write stamp). Used to prevent stale
+   * child mutations from applying onto a concurrently replaced/deleted parent.
+   */
+  parentStamp?: VersionStamp | null;
   baseSeq: number;
   hlc: HlcTimestamp;
 }
@@ -223,11 +278,35 @@ interface OrderedRejectedWire {
   kind: 'ordered.rejected';
   opId: string;
   reason: string;
+  code?: StateConflictErrorCode;
+}
+
+interface OrderedAlreadyCommittedWire {
+  kind: 'ordered.already_committed';
+  opId: string;
+  seq: number;
+  persistedSeq: number;
 }
 
 interface EventualOpWire {
   kind: 'eventual.op';
   envelope: SignedEnvelope<StateOpPayload>;
+  evSeq?: number;
+  minPendingEvSeq?: number;
+}
+
+interface EventualAckRejection {
+  opId: string;
+  status: 'conflict' | 'type_error' | 'rejected';
+  reason?: string;
+  code?: StateConflictErrorCode;
+}
+
+interface EventualAckWire {
+  kind: 'eventual.ack';
+  upToSeq: number;
+  rejected?: EventualAckRejection[];
+  lastSeq?: number;
 }
 
 interface TransientOpWire {
@@ -262,7 +341,9 @@ type SyncWireMessage =
   | OrderedProposeWire
   | OrderedPersistedWire
   | OrderedRejectedWire
+  | OrderedAlreadyCommittedWire
   | EventualOpWire
+  | EventualAckWire
   | TransientOpWire
   | CrdtSyncWire
   | SnapshotRequestWire
@@ -274,8 +355,34 @@ interface PendingOrderedConfirmation {
   envelope: SignedEnvelope<StateOpPayload>;
   appliedSeq: number | null;
   appliedResult: unknown;
+  sentAt: number;
   resolve: (value?: unknown) => void;
   reject: (err: Error) => void;
+}
+
+interface PendingEventualConfirmation {
+  opId: string;
+  evSeq: number;
+  wire: EventualOpWire;
+  needsBroadcast: boolean;
+  sentAt: number;
+  resolve: () => void;
+  reject: (err: Error) => void;
+}
+
+interface SenderEventualAckState {
+  contiguousSeq: number;
+  lastSentUpToSeq: number;
+  completedAhead: Set<number>;
+  pendingRejections: EventualAckRejection[];
+  flushScheduled: boolean;
+  flushTimerId: number | null;
+}
+
+interface ValidationFailure {
+  kind: 'conflict' | 'type';
+  code?: StateConflictErrorCode;
+  message: string;
 }
 
 export interface SharedStateHost {
@@ -307,6 +414,15 @@ export interface SharedStateHost {
   ) => Promise<{ epoch: number; lastSeq: number }>;
   isServerWsConnected?: () => boolean;
   onPersistenceDesync?: () => void;
+  /**
+   * Called when one or more pending ordered/eventual confirmations remain
+   * unacknowledged past `confirmationStallTimeoutMs` while supposedly connected,
+   * allowing the room layer to tear down a stalled half-open link or trigger
+   * broadcaster recovery/failover without spamming the same reliable channel.
+   */
+  onBroadcasterStalled?: (broadcasterClientId: string | null) => void;
+  confirmationStallTimeoutMs?: number;
+  eventualAckCoalesceMs?: number;
   maxUnpersistedEvents?: number;
   maxFutureEventualOps?: number;
   snapshotIntervalMs?: number;
@@ -490,6 +606,70 @@ function stampsEqual(
   if (!a && !b) return true;
   if (!a || !b) return false;
   return compareVersion(a, b) === 0;
+}
+
+function cloneStamp(
+  stamp: VersionStamp | null | undefined
+): VersionStamp | null {
+  if (!stamp) return null;
+  return { seq: stamp.seq, hlc: { ...stamp.hlc } };
+}
+
+/**
+ * Returns true if `node` (an existing child/descendant) was written against an
+ * ancestor version at least as new as `ancestorStamp`, so an out-of-order
+ * ancestor object replacement at `ancestorStamp` may preserve it.
+ */
+function isNodeCompatibleWithAncestorStamp(
+  node: StateTreeNode,
+  ancestorStamp: VersionStamp
+): boolean {
+  if (node.parentStamp === undefined) {
+    // Legacy nodes without parentStamp fall back to comparing writeStamp/lastModStamp.
+    return true;
+  }
+  return (
+    node.parentStamp !== null &&
+    compareVersion(node.parentStamp, ancestorStamp) >= 0
+  );
+}
+
+/**
+ * Prunes any child/descendant nodes that predate or targeted an older parent
+ * version than `ancestorStamp`, returning true if anything in `node` should
+ * survive an object replacement at `ancestorStamp`.
+ */
+function pruneIncompatibleSubtree(
+  node: StateTreeNode,
+  ancestorStamp: VersionStamp
+): boolean {
+  const hasNewerDirectWrite =
+    node.writeStamp !== null &&
+    compareVersion(node.writeStamp, ancestorStamp) > 0 &&
+    isNodeCompatibleWithAncestorStamp(node, ancestorStamp);
+  if (hasNewerDirectWrite) {
+    return true;
+  }
+  if (
+    node.kind === 'object' &&
+    node.children &&
+    node.lastModStamp !== null &&
+    compareVersion(node.lastModStamp, ancestorStamp) > 0
+  ) {
+    let anyKept = false;
+    for (const [k, child] of Array.from(node.children.entries())) {
+      if (pruneIncompatibleSubtree(child, ancestorStamp)) {
+        anyKept = true;
+      } else {
+        node.children.delete(k);
+      }
+    }
+    if (anyKept) {
+      recomputeNodeTracking(node);
+      return true;
+    }
+  }
+  return false;
 }
 
 function isSet(value: unknown): value is Set<unknown> {
@@ -896,6 +1076,9 @@ function serializeTreeNode(node: StateTreeNode): SerializedTreeNode {
     writeStamp: node.writeStamp
       ? { seq: node.writeStamp.seq, hlc: { ...node.writeStamp.hlc } }
       : null,
+    ...(node.parentStamp !== undefined
+      ? { parentStamp: cloneStamp(node.parentStamp) }
+      : {}),
     ...(node.lastModStamp
       ? {
           lastModStamp: {
@@ -954,6 +1137,9 @@ function deserializeTreeNode(raw: SerializedTreeNode): StateTreeNode {
     orderedSeq: raw.orderedSeq || 0,
     maxOrderedSeq: raw.orderedSeq || 0,
     writeStamp,
+    ...(raw.parentStamp !== undefined
+      ? { parentStamp: cloneStamp(raw.parentStamp) }
+      : {}),
     lastModStamp,
     kind: raw.kind || 'empty',
   };
@@ -1065,6 +1251,9 @@ function clearTransientSubtree(
 const MAX_FUTURE_EVENTUAL_OPS = 2_000;
 const MAX_FUTURE_TRANSIENT_OPS = 500;
 const FUTURE_OP_STALL_TIMEOUT_MS = 1_000;
+const DEFAULT_CONFIRMATION_STALL_TIMEOUT_MS = 4_000;
+const DEFAULT_EVENTUAL_ACK_COALESCE_MS = 16;
+const MAX_PROCESSED_EVENTUAL_ACKS = 2_000;
 
 interface FutureTransientBucket {
   latestByPath: Map<string, { op: StateOpPayload; meta: StateChangeMeta }>;
@@ -1110,7 +1299,12 @@ export class SharedState {
   #appliedEventualOps: Set<string> = new Set();
   #futureEventualOps: Map<
     number,
-    Array<{ op: StateOpPayload; meta: StateChangeMeta }>
+    Array<{
+      op: StateOpPayload;
+      meta: StateChangeMeta;
+      evSeq?: number;
+      minPendingEvSeq?: number;
+    }>
   > = new Map();
   #futureEventualOpIds: Set<string> = new Set();
   #futureEventualOpCount: number = 0;
@@ -1120,8 +1314,24 @@ export class SharedState {
   #futureOpStallTimerId: number | null = null;
   #futureOpFallbackPeerId: string | null = null;
   #pendingConfirmations: Map<string, PendingOrderedConfirmation> = new Map();
-  #pendingEventualOps: EventualOpWire[] = [];
+  #pendingEventualConfirmations: Map<string, PendingEventualConfirmation> =
+    new Map();
+  #eventualSeqCounter: number = 0;
+  #senderEventualAckStates: Map<string, SenderEventualAckState> = new Map();
+  #processedEventualAcks: Map<
+    string,
+    {
+      status: 'ok' | EventualAckRejection['status'];
+      reason?: string;
+      code?: StateConflictErrorCode;
+    }
+  > = new Map();
+  #confirmationStallTimeoutMs: number = DEFAULT_CONFIRMATION_STALL_TIMEOUT_MS;
+  #eventualAckCoalesceMs: number = DEFAULT_EVENTUAL_ACK_COALESCE_MS;
+  #confirmationWatchdogTimerId: number | null = null;
+  #lastStallEscalationAt: number = -Infinity;
   #reconnecting: boolean = false;
+  #disconnected: boolean = false;
   #outboundQueue: Promise<void> = Promise.resolve();
   #broadcasterProposalChain: Promise<void> = Promise.resolve();
   #broadcasterCommitChain: Promise<void> = Promise.resolve();
@@ -1156,6 +1366,14 @@ export class SharedState {
       1,
       host.maxFutureEventualOps ?? MAX_FUTURE_EVENTUAL_OPS
     );
+    this.#confirmationStallTimeoutMs =
+      host.confirmationStallTimeoutMs === undefined
+        ? DEFAULT_CONFIRMATION_STALL_TIMEOUT_MS
+        : Math.max(0, host.confirmationStallTimeoutMs);
+    this.#eventualAckCoalesceMs =
+      host.eventualAckCoalesceMs === undefined
+        ? DEFAULT_EVENTUAL_ACK_COALESCE_MS
+        : Math.max(0, host.eventualAckCoalesceMs);
     this.#root.kind = 'object';
     this.#root.children = new Map();
     if (defaults) {
@@ -1177,6 +1395,9 @@ export class SharedState {
       }),
       host.mesh.onPeerReady((peer) => {
         this.#handlePeerReady(peer);
+      }),
+      host.mesh.onPeerLeft((leftClientId) => {
+        this.#clearSenderEventualAckState(leftClientId);
       })
     );
 
@@ -1510,6 +1731,8 @@ export class SharedState {
   ): StateOpPayload {
     const opId = this.#nextOpId();
     const hlc = this.#host.hlc.tick();
+    const parentInfo =
+      path.length > 0 ? this.#inspectStrictAncestors(path) : null;
     return {
       opId,
       op,
@@ -1518,6 +1741,7 @@ export class SharedState {
       ...(options?.ifUnmodified
         ? { expectedVersion: this.#captureExpectedVersion(path) }
         : {}),
+      ...(parentInfo ? { parentStamp: parentInfo.ancestorWriteStamp } : {}),
       baseSeq: this.#lastSeq,
       hlc,
     };
@@ -1529,12 +1753,23 @@ export class SharedState {
     options?: MutationOptions
   ): Promise<R> {
     if (this.#destroyed) {
-      return Promise.reject(new Error('SharedState has been destroyed'));
+      return Promise.reject(
+        new RoomDisconnectedError(
+          'SharedState has been destroyed',
+          'ROOM_DESTROYED'
+        )
+      );
     }
 
     if (this.#activeTransactionOps) {
       this.#activeTransactionOps.push(stateOp);
       return Promise.resolve(undefined as R);
+    }
+
+    if (this.#disconnected) {
+      return Promise.reject(
+        new RoomDisconnectedError('Room is disconnected', 'ROOM_DISCONNECTED')
+      );
     }
 
     if (options?.ifUnmodified && consistency !== 'ordered') {
@@ -1577,7 +1812,9 @@ export class SharedState {
     }
 
     // Eventual consistency: validate & apply locally synchronously so un-awaited
-    // chained calls see the updated structure immediately.
+    // chained calls see the updated structure immediately, while the returned
+    // promise stays pending until at least the active broadcaster receives and
+    // accepts the op (or rejects on conflict / terminal disconnect).
     const typeErr = this.#validateOp(stateOp, false);
     if (typeErr) {
       return Promise.reject(new TypeError(typeErr));
@@ -1595,32 +1832,100 @@ export class SharedState {
         : {}),
     });
 
-    const sendTask = this.#outboundQueue.then(async () => {
-      if (this.#destroyed) return;
-      const envelope: SignedEnvelope<StateOpPayload> = this.#shouldSign(
-        'eventual'
-      )
-        ? await signEnvelope(
-            this.#host.localUserId,
-            this.#host.localKid,
-            stateOp,
-            this.#host.localPrivateKey,
-            this.#host.crypto.subtle
-          )
-        : {
-            senderId: this.#host.localUserId,
-            payload: stateOp,
-          };
-      if (this.#destroyed) return;
-      const wire: EventualOpWire = { kind: 'eventual.op', envelope };
-      if (this.#reconnecting) {
-        this.#pendingEventualOps.push(wire);
-        return;
-      }
-      this.#host.mesh.broadcast('eventual', wire);
+    return new Promise<R>((resolve, reject) => {
+      const sendTask = this.#outboundQueue.then(async () => {
+        if (this.#destroyed) {
+          reject(
+            new RoomDisconnectedError(
+              'SharedState has been destroyed',
+              'ROOM_DESTROYED'
+            )
+          );
+          return;
+        }
+        if (this.#disconnected) {
+          reject(
+            new RoomDisconnectedError(
+              'Room is disconnected',
+              'ROOM_DISCONNECTED'
+            )
+          );
+          return;
+        }
+        const envelope: SignedEnvelope<StateOpPayload> = this.#shouldSign(
+          'eventual'
+        )
+          ? await signEnvelope(
+              this.#host.localUserId,
+              this.#host.localKid,
+              stateOp,
+              this.#host.localPrivateKey,
+              this.#host.crypto.subtle
+            )
+          : {
+              senderId: this.#host.localUserId,
+              payload: stateOp,
+            };
+        if (this.#destroyed) {
+          reject(
+            new RoomDisconnectedError(
+              'SharedState has been destroyed',
+              'ROOM_DESTROYED'
+            )
+          );
+          return;
+        }
+        if (this.#disconnected) {
+          reject(
+            new RoomDisconnectedError(
+              'Room is disconnected',
+              'ROOM_DISCONNECTED'
+            )
+          );
+          return;
+        }
+        const broadcasterId = this.#host.getBroadcasterClientId();
+        const isLocalBroadcaster =
+          broadcasterId === this.#host.localClientId &&
+          !this.#reconnecting &&
+          this.#transferTargetClientId === null &&
+          this.#awaitingHandoffSeq === null;
+        if (isLocalBroadcaster) {
+          const wire: EventualOpWire = { kind: 'eventual.op', envelope };
+          this.#host.mesh.broadcast('eventual', wire);
+          resolve(undefined as R);
+          return;
+        }
+        const evSeq = ++this.#eventualSeqCounter;
+        const minPendingEvSeq = this.#minPendingEventualSeq(evSeq);
+        const wire: EventualOpWire = {
+          kind: 'eventual.op',
+          envelope,
+          evSeq,
+          minPendingEvSeq,
+        };
+        const needsBroadcast =
+          this.#reconnecting ||
+          !broadcasterId ||
+          this.#transferTargetClientId !== null;
+        this.#pendingEventualConfirmations.set(stateOp.opId, {
+          opId: stateOp.opId,
+          evSeq,
+          wire,
+          needsBroadcast,
+          sentAt: this.#host.clock.performance.now(),
+          resolve: () => resolve(undefined as R),
+          reject,
+        });
+        if (!needsBroadcast) {
+          this.#host.mesh.broadcast('eventual', wire);
+        }
+        this.#ensureConfirmationWatchdog();
+      });
+      this.#outboundQueue = sendTask.catch((err) => {
+        reject(err instanceof Error ? err : new Error(String(err)));
+      });
     });
-    this.#outboundQueue = sendTask.catch(() => {});
-    return sendTask as Promise<R>;
   }
 
   mutate(
@@ -2411,7 +2716,17 @@ export class SharedState {
 
   transaction(fn: (tx: StateNode<Record<string, unknown>>) => void): Promise<void> {
     if (this.#destroyed) {
-      return Promise.reject(new Error('SharedState has been destroyed'));
+      return Promise.reject(
+        new RoomDisconnectedError(
+          'SharedState has been destroyed',
+          'ROOM_DESTROYED'
+        )
+      );
+    }
+    if (this.#disconnected) {
+      return Promise.reject(
+        new RoomDisconnectedError('Room is disconnected', 'ROOM_DISCONNECTED')
+      );
     }
     if (this.#activeTransactionOps) {
       return Promise.reject(new Error('Nested transactions are not supported'));
@@ -2478,8 +2793,38 @@ export class SharedState {
   setReconnecting(reconnecting: boolean): void {
     if (this.#destroyed) return;
     this.#reconnecting = reconnecting;
-    if (!reconnecting) {
-      this.#flushPendingEventualOps();
+    if (reconnecting) {
+      this.#clearConfirmationWatchdog();
+      return;
+    }
+    if (!this.#disconnected) {
+      this.#flushPendingConfirmations();
+    }
+  }
+
+  /**
+   * Marks the room terminally disconnected (or clears that state when manual
+   * reconnection starts). Transitioning to disconnected immediately rejects all
+   * pending `ordered` and `eventual` confirmation promises with
+   * `RoomDisconnectedError` so caller `finally` blocks always execute.
+   */
+  setDisconnected(disconnected: boolean, reason?: string): void {
+    if (this.#destroyed) return;
+    this.#disconnected = disconnected;
+    if (!disconnected) {
+      return;
+    }
+    this.#clearConfirmationWatchdog();
+    const message = reason || 'Room disconnected';
+    for (const pending of Array.from(this.#pendingConfirmations.values())) {
+      this.#pendingConfirmations.delete(pending.opId);
+      pending.reject(new RoomDisconnectedError(message, 'ROOM_DISCONNECTED'));
+    }
+    for (const pending of Array.from(
+      this.#pendingEventualConfirmations.values()
+    )) {
+      this.#pendingEventualConfirmations.delete(pending.opId);
+      pending.reject(new RoomDisconnectedError(message, 'ROOM_DISCONNECTED'));
     }
   }
 
@@ -2602,8 +2947,9 @@ export class SharedState {
         } else if (!this.#appliedOrderedOps.has(opId)) {
           this.#pendingConfirmations.delete(opId);
           pending.reject(
-            new Error(
-              'State diverged during disconnect; server has newer committed events'
+            new StateConflictError(
+              'State diverged during disconnect; server has newer committed events',
+              'STATE_DIVERGED'
             )
           );
         }
@@ -2678,10 +3024,336 @@ export class SharedState {
     return true;
   }
 
-  #flushPendingEventualOps(): void {
-    const queued = this.#pendingEventualOps.splice(0);
-    for (const wire of queued) {
-      this.#host.mesh.broadcast('eventual', wire);
+  #minPendingEventualSeq(candidate: number): number {
+    let min = candidate;
+    for (const pending of this.#pendingEventualConfirmations.values()) {
+      if (pending.evSeq < min) {
+        min = pending.evSeq;
+      }
+    }
+    return min;
+  }
+
+  #clearSenderEventualAckState(clientId: string): void {
+    const state = this.#senderEventualAckStates.get(clientId);
+    if (!state) return;
+    if (state.flushTimerId !== null) {
+      this.#host.clock.clearTimeout(state.flushTimerId);
+      state.flushTimerId = null;
+    }
+    state.flushScheduled = false;
+    this.#senderEventualAckStates.delete(clientId);
+  }
+
+  #clearAllSenderEventualAckStates(): void {
+    for (const clientId of Array.from(this.#senderEventualAckStates.keys())) {
+      this.#clearSenderEventualAckState(clientId);
+    }
+  }
+
+  #recordBroadcasterEventualAck(
+    fromClientId: string,
+    evSeq: number | undefined,
+    minPendingEvSeq: number | undefined,
+    rejection?: EventualAckRejection
+  ): void {
+    if (evSeq === undefined) {
+      return;
+    }
+    let state = this.#senderEventualAckStates.get(fromClientId);
+    if (!state) {
+      state = {
+        contiguousSeq: Math.max(0, (minPendingEvSeq ?? evSeq) - 1),
+        lastSentUpToSeq: 0,
+        completedAhead: new Set(),
+        pendingRejections: [],
+        flushScheduled: false,
+        flushTimerId: null,
+      };
+      this.#senderEventualAckStates.set(fromClientId, state);
+    } else if (
+      minPendingEvSeq !== undefined &&
+      minPendingEvSeq - 1 > state.contiguousSeq
+    ) {
+      state.contiguousSeq = minPendingEvSeq - 1;
+      for (const s of Array.from(state.completedAhead)) {
+        if (s <= state.contiguousSeq) {
+          state.completedAhead.delete(s);
+        }
+      }
+    }
+
+    if (evSeq === state.contiguousSeq + 1) {
+      state.contiguousSeq = evSeq;
+      while (state.completedAhead.delete(state.contiguousSeq + 1)) {
+        state.contiguousSeq += 1;
+      }
+    } else if (evSeq > state.contiguousSeq + 1) {
+      state.completedAhead.add(evSeq);
+    } else {
+      // Duplicate op re-sent on a new transport/broadcaster: ensure we re-send
+      // our current cumulative watermark so the sender settles immediately.
+      state.lastSentUpToSeq = Math.min(state.lastSentUpToSeq, evSeq - 1);
+    }
+
+    if (rejection) {
+      state.pendingRejections.push(rejection);
+    }
+
+    this.#scheduleSenderEventualAckFlush(fromClientId, state);
+  }
+
+  #scheduleSenderEventualAckFlush(
+    clientId: string,
+    state: SenderEventualAckState
+  ): void {
+    if (this.#destroyed || state.flushScheduled) {
+      return;
+    }
+    state.flushScheduled = true;
+    if (this.#eventualAckCoalesceMs > 0) {
+      state.flushTimerId = this.#host.clock.setTimeout(() => {
+        state.flushTimerId = null;
+        state.flushScheduled = false;
+        this.#flushSenderEventualAck(clientId);
+      }, this.#eventualAckCoalesceMs);
+      return;
+    }
+    Promise.resolve().then(() => {
+      state.flushScheduled = false;
+      this.#flushSenderEventualAck(clientId);
+    });
+  }
+
+  #flushSenderEventualAck(clientId: string): void {
+    if (
+      this.#destroyed ||
+      this.#host.getBroadcasterClientId() !== this.#host.localClientId
+    ) {
+      return;
+    }
+    const state = this.#senderEventualAckStates.get(clientId);
+    if (!state) return;
+
+    const hasAdvance = state.contiguousSeq > state.lastSentUpToSeq;
+    const hasRejections = state.pendingRejections.length > 0;
+    if (!hasAdvance && !hasRejections) {
+      return;
+    }
+
+    const rejections = hasRejections
+      ? state.pendingRejections.splice(0)
+      : undefined;
+    state.lastSentUpToSeq = Math.max(state.lastSentUpToSeq, state.contiguousSeq);
+    const ack: EventualAckWire = {
+      kind: 'eventual.ack',
+      upToSeq: state.contiguousSeq,
+      ...(rejections ? { rejected: rejections } : {}),
+      lastSeq: this.#lastSeq,
+    };
+    this.#host.mesh.sendTo(clientId, 'eventual', ack);
+  }
+
+  #clearConfirmationWatchdog(): void {
+    if (this.#confirmationWatchdogTimerId !== null) {
+      this.#host.clock.clearTimeout(this.#confirmationWatchdogTimerId);
+      this.#confirmationWatchdogTimerId = null;
+    }
+  }
+
+  #ensureConfirmationWatchdog(): void {
+    if (
+      this.#destroyed ||
+      this.#disconnected ||
+      this.#reconnecting ||
+      this.#confirmationStallTimeoutMs <= 0 ||
+      this.#confirmationWatchdogTimerId !== null ||
+      (this.#pendingConfirmations.size === 0 &&
+        this.#pendingEventualConfirmations.size === 0)
+    ) {
+      return;
+    }
+    const now = this.#host.clock.performance.now();
+    let oldestSentAt = now;
+    for (const pending of this.#pendingConfirmations.values()) {
+      if (pending.sentAt < oldestSentAt) oldestSentAt = pending.sentAt;
+    }
+    for (const pending of this.#pendingEventualConfirmations.values()) {
+      if (pending.sentAt < oldestSentAt) oldestSentAt = pending.sentAt;
+    }
+    const remainingMs = Math.max(
+      1,
+      this.#confirmationStallTimeoutMs - (now - oldestSentAt)
+    );
+    this.#confirmationWatchdogTimerId = this.#host.clock.setTimeout(() => {
+      this.#confirmationWatchdogTimerId = null;
+      this.#onConfirmationWatchdogTick();
+    }, remainingMs);
+  }
+
+  #onConfirmationWatchdogTick(): void {
+    if (
+      this.#destroyed ||
+      this.#disconnected ||
+      this.#reconnecting ||
+      (this.#pendingConfirmations.size === 0 &&
+        this.#pendingEventualConfirmations.size === 0)
+    ) {
+      return;
+    }
+    if (this.#transferTargetClientId !== null) {
+      this.#ensureConfirmationWatchdog();
+      return;
+    }
+
+    const now = this.#host.clock.performance.now();
+    const broadcasterId = this.#host.getBroadcasterClientId();
+
+    if (broadcasterId === this.#host.localClientId) {
+      if (this.#awaitingHandoffSeq === null) {
+        this.#flushPendingConfirmations();
+      }
+      const hasUnapplied = Array.from(this.#pendingConfirmations.values()).some(
+        (p) => p.appliedSeq === null
+      );
+      const canPersistNow =
+        this.#host.persistenceMode === 'persisted' &&
+        !this.#persistenceBlocked &&
+        (this.#host.isServerWsConnected?.() ?? true);
+      if (hasUnapplied || canPersistNow) {
+        this.#ensureConfirmationWatchdog();
+      }
+      return;
+    }
+
+    let oldestSentAt = Infinity;
+    for (const pending of this.#pendingConfirmations.values()) {
+      if (pending.sentAt < oldestSentAt) oldestSentAt = pending.sentAt;
+    }
+    for (const pending of this.#pendingEventualConfirmations.values()) {
+      if (pending.sentAt < oldestSentAt) oldestSentAt = pending.sentAt;
+    }
+
+    if (now - oldestSentAt < this.#confirmationStallTimeoutMs) {
+      this.#ensureConfirmationWatchdog();
+      return;
+    }
+
+    // Do NOT re-send duplicate payloads onto the same reliable channel.
+    // Escalate to room-level stall recovery so a half-open/black-holed WebRTC
+    // link is torn down and replaced (or an unresponsive broadcaster is probed).
+    for (const pending of this.#pendingConfirmations.values()) {
+      pending.sentAt = now;
+    }
+    for (const pending of this.#pendingEventualConfirmations.values()) {
+      pending.sentAt = now;
+    }
+    if (now - this.#lastStallEscalationAt >= this.#confirmationStallTimeoutMs) {
+      this.#lastStallEscalationAt = now;
+      this.#host.onBroadcasterStalled?.(broadcasterId);
+    }
+
+    this.#ensureConfirmationWatchdog();
+  }
+
+  #flushPendingConfirmations(): void {
+    if (
+      this.#destroyed ||
+      this.#disconnected ||
+      this.#reconnecting ||
+      this.#transferTargetClientId !== null
+    ) {
+      return;
+    }
+
+    const broadcasterId = this.#host.getBroadcasterClientId();
+    const now = this.#host.clock.performance.now();
+
+    if (broadcasterId === this.#host.localClientId) {
+      if (this.#awaitingHandoffSeq !== null) {
+        return;
+      }
+      for (const pending of Array.from(
+        this.#pendingEventualConfirmations.values()
+      )) {
+        this.#pendingEventualConfirmations.delete(pending.opId);
+        if (pending.needsBroadcast) {
+          this.#host.mesh.broadcast('eventual', pending.wire);
+        }
+        pending.resolve();
+      }
+      let hasUnpersisted = false;
+      for (const pending of Array.from(this.#pendingConfirmations.values())) {
+        if (pending.appliedSeq !== null) {
+          if (this.#host.persistenceMode === 'p2p_only') {
+            this.#pendingConfirmations.delete(pending.opId);
+            pending.resolve(pending.appliedResult);
+          } else {
+            hasUnpersisted = true;
+          }
+          continue;
+        }
+        pending.sentAt = now;
+        this.#enqueueBroadcasterProposal(
+          pending.envelope,
+          this.#host.localClientId
+        );
+      }
+      if (
+        hasUnpersisted &&
+        this.#host.persistenceMode === 'persisted' &&
+        this.#lastSeq > this.#persistedSeq
+      ) {
+        this.#schedulePersistenceFlush();
+      }
+    } else if (broadcasterId) {
+      let minPendingEvSeq = Infinity;
+      for (const pending of this.#pendingEventualConfirmations.values()) {
+        if (pending.evSeq < minPendingEvSeq) {
+          minPendingEvSeq = pending.evSeq;
+        }
+      }
+      for (const pending of this.#pendingEventualConfirmations.values()) {
+        pending.sentAt = now;
+        const wire: EventualOpWire = {
+          ...pending.wire,
+          evSeq: pending.evSeq,
+          minPendingEvSeq,
+        };
+        pending.wire = wire;
+        if (pending.needsBroadcast) {
+          pending.needsBroadcast = false;
+          this.#host.mesh.broadcast('eventual', wire);
+        } else {
+          this.#host.mesh.sendTo(broadcasterId, 'eventual', wire);
+        }
+      }
+      for (const pending of Array.from(this.#pendingConfirmations.values())) {
+        if (pending.appliedSeq !== null) {
+          if (this.#host.persistenceMode === 'p2p_only') {
+            this.#pendingConfirmations.delete(pending.opId);
+            pending.resolve(pending.appliedResult);
+          } else {
+            pending.sentAt = now;
+          }
+          continue;
+        }
+        pending.sentAt = now;
+        const msg: OrderedProposeWire = {
+          kind: 'ordered.propose',
+          envelope: pending.envelope,
+        };
+        this.#host.mesh.sendTo(broadcasterId, 'ordered', msg);
+      }
+    }
+
+    if (
+      this.#pendingConfirmations.size === 0 &&
+      this.#pendingEventualConfirmations.size === 0
+    ) {
+      this.#clearConfirmationWatchdog();
+    } else {
+      this.#ensureConfirmationWatchdog();
     }
   }
 
@@ -2727,15 +3399,8 @@ export class SharedState {
     for (const item of deferred) {
       this.#enqueueBroadcasterProposal(item.envelope, item.proposerClientId);
     }
-    if (!this.#reconnecting) {
-      for (const pending of this.#pendingConfirmations.values()) {
-        if (pending.appliedSeq === null) {
-          this.#enqueueBroadcasterProposal(
-            pending.envelope,
-            this.#host.localClientId
-          );
-        }
-      }
+    if (!this.#reconnecting && !this.#disconnected) {
+      this.#flushPendingConfirmations();
     }
     if (
       this.#host.persistenceMode === 'persisted' &&
@@ -2764,15 +3429,8 @@ export class SharedState {
     for (const item of deferred) {
       this.#enqueueBroadcasterProposal(item.envelope, item.proposerClientId);
     }
-    if (!this.#reconnecting) {
-      for (const pending of this.#pendingConfirmations.values()) {
-        if (pending.appliedSeq === null) {
-          this.#enqueueBroadcasterProposal(
-            pending.envelope,
-            this.#host.localClientId
-          );
-        }
-      }
+    if (!this.#reconnecting && !this.#disconnected) {
+      this.#flushPendingConfirmations();
     }
   }
 
@@ -2856,11 +3514,10 @@ export class SharedState {
       this.#host.mesh.sendTo(newBroadcasterClientId, 'ordered', req);
     }
 
-    if (this.#reconnecting) {
+    if (this.#reconnecting || this.#disconnected) {
       return;
     }
 
-    this.#flushPendingEventualOps();
     if (options.resync) {
       const syncMsg: CrdtSyncWire = {
         kind: 'crdt.sync',
@@ -2879,46 +3536,34 @@ export class SharedState {
       }
     }
 
-    for (const pending of this.#pendingConfirmations.values()) {
-      if (pending.appliedSeq !== null) {
-        if (this.#host.persistenceMode === 'p2p_only') {
-          this.#pendingConfirmations.delete(pending.opId);
-          pending.resolve(pending.appliedResult);
-        }
-        continue;
-      }
-      if (
-        !newBroadcasterClientId ||
-        newBroadcasterClientId === this.#host.localClientId
-      ) {
-        this.#enqueueBroadcasterProposal(
-          pending.envelope,
-          this.#host.localClientId
-        );
-      } else {
-        const msg: OrderedProposeWire = {
-          kind: 'ordered.propose',
-          envelope: pending.envelope,
-        };
-        this.#host.mesh.sendTo(newBroadcasterClientId, 'ordered', msg);
-      }
-    }
+    this.#flushPendingConfirmations();
   }
 
   destroy(): void {
     if (this.#destroyed) return;
     this.#clearHandoffWait();
+    this.#clearConfirmationWatchdog();
+    this.#clearAllSenderEventualAckStates();
     this.#destroyed = true;
+    this.#disconnected = true;
     this.#stopSnapshotTimer();
     for (const unsub of this.#unsubMesh) {
       unsub();
     }
     this.#unsubMesh = [];
     for (const pending of this.#pendingConfirmations.values()) {
-      pending.reject(new Error('SharedState destroyed'));
+      pending.reject(
+        new RoomDisconnectedError('SharedState destroyed', 'ROOM_LEFT')
+      );
     }
     this.#pendingConfirmations.clear();
-    this.#pendingEventualOps = [];
+    for (const pending of this.#pendingEventualConfirmations.values()) {
+      pending.reject(
+        new RoomDisconnectedError('SharedState destroyed', 'ROOM_LEFT')
+      );
+    }
+    this.#pendingEventualConfirmations.clear();
+    this.#processedEventualAcks.clear();
     this.#futureEventualOps.clear();
     this.#futureEventualOpIds.clear();
     this.#futureEventualOpCount = 0;
@@ -3301,6 +3946,152 @@ export class SharedState {
     };
   }
 
+  #inspectStrictAncestors(path: readonly string[]): {
+    ancestorOrderedSeq: number;
+    ancestorWriteStamp: VersionStamp | null;
+  } {
+    if (path.length === 0) {
+      return { ancestorOrderedSeq: 0, ancestorWriteStamp: null };
+    }
+    let cursor: StateTreeNode | undefined = this.#root;
+    let ancestorOrderedSeq = this.#root.orderedSeq;
+    let ancestorWriteStamp = cloneStamp(this.#root.writeStamp);
+
+    for (let i = 0; i < path.length - 1; i++) {
+      const seg = path[i];
+      if (!cursor || cursor.kind !== 'object' || !cursor.children) {
+        break;
+      }
+      cursor = cursor.children.get(seg);
+      if (!cursor) {
+        break;
+      }
+      if (cursor.orderedSeq > ancestorOrderedSeq) {
+        ancestorOrderedSeq = cursor.orderedSeq;
+      }
+      if (
+        cursor.writeStamp &&
+        (!ancestorWriteStamp ||
+          compareVersion(cursor.writeStamp, ancestorWriteStamp) > 0)
+      ) {
+        ancestorWriteStamp = cloneStamp(cursor.writeStamp);
+      }
+    }
+
+    return { ancestorOrderedSeq, ancestorWriteStamp };
+  }
+
+  #checkParentConflict(
+    op: StateOpPayload,
+    inFlightBatchStamp?: VersionStamp
+  ): { code: StateConflictErrorCode; message: string } | null {
+    if (op.path.length === 0) {
+      return null;
+    }
+    const { ancestorOrderedSeq, ancestorWriteStamp } =
+      this.#inspectStrictAncestors(op.path);
+    if (
+      ancestorOrderedSeq > op.baseSeq &&
+      !(inFlightBatchStamp && ancestorOrderedSeq === inFlightBatchStamp.seq)
+    ) {
+      return {
+        code: 'ANCESTOR_MODIFIED',
+        message: `Conflict: ancestor of path "${op.path.join('.')}" was modified at a newer sequence`,
+      };
+    }
+    if (
+      op.parentStamp !== undefined &&
+      ancestorWriteStamp !== null &&
+      !(inFlightBatchStamp && stampsEqual(ancestorWriteStamp, inFlightBatchStamp)) &&
+      (!op.parentStamp ||
+        compareVersion(ancestorWriteStamp, op.parentStamp) > 0)
+    ) {
+      return {
+        code: 'ANCESTOR_MODIFIED',
+        message: `Conflict: ancestor of path "${op.path.join('.')}" was replaced`,
+      };
+    }
+    return null;
+  }
+
+  #checkEventualAcceptance(
+    op: StateOpPayload
+  ): {
+    status: 'conflict' | 'type_error';
+    code?: StateConflictErrorCode;
+    reason: string;
+  } | null {
+    if (op.op === 'batch') {
+      const parentErr = this.#checkParentConflict(op);
+      if (parentErr) {
+        return {
+          status: 'conflict',
+          code: parentErr.code,
+          reason: parentErr.message,
+        };
+      }
+      for (const sub of op.ops ?? []) {
+        const subErr = this.#checkEventualAcceptance(sub);
+        if (subErr) {
+          return subErr;
+        }
+      }
+      return null;
+    }
+
+    const parentErr = this.#checkParentConflict(op);
+    if (parentErr) {
+      return {
+        status: 'conflict',
+        code: parentErr.code,
+        reason: parentErr.message,
+      };
+    }
+
+    const { effectiveOrderedSeq, existingNode } = this.#inspectAncestors(
+      op.path
+    );
+    if (op.baseSeq < effectiveOrderedSeq) {
+      return {
+        status: 'conflict',
+        code: 'ORDERED_SUPERSEDED',
+        reason: `Conflict: path "${op.path.join('.')}" was modified by a newer ordered write`,
+      };
+    }
+    if (
+      (op.op === 'set' || op.op === 'delete') &&
+      existingNode &&
+      op.baseSeq < existingNode.maxOrderedSeq
+    ) {
+      return {
+        status: 'conflict',
+        code: 'ORDERED_SUPERSEDED',
+        reason: `Conflict: descendant of path "${op.path.join('.')}" was modified by a newer ordered write`,
+      };
+    }
+
+    const typeErr = this.#validateOp({ ...op, expectedVersion: undefined }, false);
+    if (typeErr) {
+      return { status: 'type_error', reason: typeErr };
+    }
+    return null;
+  }
+
+  #applyNodeParentStamp(
+    node: StateTreeNode,
+    op: StateOpPayload,
+    overwrite: boolean
+  ): void {
+    if (op.path.length === 0 || op.parentStamp === undefined) {
+      return;
+    }
+    if (overwrite || node.parentStamp === undefined) {
+      node.parentStamp = cloneStamp(op.parentStamp);
+    } else if (op.parentStamp !== null) {
+      node.parentStamp = maxStamp(node.parentStamp, op.parentStamp);
+    }
+  }
+
   #inspectAncestors(path: readonly string[]): {
     effectiveOrderedSeq: number;
     effectiveWriteStamp: VersionStamp | null;
@@ -3441,11 +4232,15 @@ export class SharedState {
     rawValue: unknown,
     stamp: VersionStamp,
     isOrdered: boolean,
-    opId: string
+    opId: string,
+    parentStamp?: VersionStamp | null
   ): void {
     const value = decodeWireValue(rawValue);
     clearTransientSubtree(node, stamp, isOrdered ? stamp.seq : undefined);
     node.writeStamp = stamp;
+    if (parentStamp !== undefined) {
+      node.parentStamp = cloneStamp(parentStamp);
+    }
     node.lastModStamp = maxStamp(node.lastModStamp, stamp);
     if (isOrdered && stamp.seq > node.orderedSeq) {
       node.orderedSeq = stamp.seq;
@@ -3477,10 +4272,7 @@ export class SharedState {
       const nextChildren = new Map<string, StateTreeNode>();
 
       for (const [k, existingChild] of existingChildren) {
-        if (
-          existingChild.writeStamp &&
-          compareVersion(existingChild.writeStamp, stamp) > 0
-        ) {
+        if (pruneIncompatibleSubtree(existingChild, stamp)) {
           nextChildren.set(k, existingChild);
         }
       }
@@ -3490,12 +4282,20 @@ export class SharedState {
         if (
           existingChild &&
           existingChild.writeStamp &&
-          compareVersion(existingChild.writeStamp, stamp) > 0
+          compareVersion(existingChild.writeStamp, stamp) > 0 &&
+          isNodeCompatibleWithAncestorStamp(existingChild, stamp)
         ) {
           continue;
         }
         const child = createEmptyNode();
-        this.#populateNodeFromValue(child, v, stamp, isOrdered, `${opId}.${k}`);
+        this.#populateNodeFromValue(
+          child,
+          v,
+          stamp,
+          isOrdered,
+          `${opId}.${k}`,
+          stamp
+        );
         nextChildren.set(k, child);
       }
 
@@ -3686,6 +4486,9 @@ export class SharedState {
       this.#inspectAncestors(op.path);
 
     if (!isOrdered) {
+      if (this.#checkParentConflict(op) !== null) {
+        return { applied: false };
+      }
       if (stamp.seq < effectiveOrderedSeq) {
         return { applied: false };
       }
@@ -3746,7 +4549,14 @@ export class SharedState {
       }
       const chain = this.#ensurePathNodes(op.path);
       const node = chain[chain.length - 1];
-      this.#populateNodeFromValue(node, op.value, stamp, isOrdered, op.opId);
+      this.#populateNodeFromValue(
+        node,
+        op.value,
+        stamp,
+        isOrdered,
+        op.opId,
+        op.path.length > 0 ? op.parentStamp : undefined
+      );
       this.#updateTrackingUp(chain, stamp);
       return emitOrCollect(op.path, meta, true);
     }
@@ -3778,6 +4588,7 @@ export class SharedState {
       clearNodePayload(node);
       node.kind = 'deleted';
       node.writeStamp = stamp;
+      this.#applyNodeParentStamp(node, op, true);
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
@@ -3812,6 +4623,7 @@ export class SharedState {
         node.baseValue = next;
         node.writeStamp = stamp;
         if (stamp.seq > node.orderedSeq) node.orderedSeq = stamp.seq;
+        this.#applyNodeParentStamp(node, op, true);
         this.#updateTrackingUp(chain, stamp);
         return emitOrCollect(op.path, { ...meta, value: next }, false);
       }
@@ -3829,6 +4641,7 @@ export class SharedState {
         node.adds = {};
       }
       node.adds[op.opId] = { delta, stamp };
+      this.#applyNodeParentStamp(node, op, false);
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
@@ -3869,6 +4682,7 @@ export class SharedState {
           node.boundMin = { value: val, stamp };
         }
       }
+      this.#applyNodeParentStamp(node, op, false);
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
@@ -3890,6 +4704,7 @@ export class SharedState {
       node.kind = 'primitive';
       node.baseValue = next;
       node.writeStamp = stamp;
+      this.#applyNodeParentStamp(node, op, true);
       if (stamp.seq > node.orderedSeq) node.orderedSeq = stamp.seq;
       this.#updateTrackingUp(chain, stamp);
       return emitOrCollect(op.path, { ...meta, value: next }, false);
@@ -3952,6 +4767,7 @@ export class SharedState {
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
+      this.#applyNodeParentStamp(node, op, false);
       this.#updateTrackingUp(chain, stamp);
       const notifyItem = cloneValue(op.item);
       this.#registerItemId(notifyItem, itemId);
@@ -4149,6 +4965,7 @@ export class SharedState {
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
+      this.#applyNodeParentStamp(node, op, false);
       this.#updateTrackingUp(chain, stamp);
       return emitOrCollect(op.path, { ...meta, item: cloneValue(decoded) }, false);
     }
@@ -4194,6 +5011,7 @@ export class SharedState {
       if (isOrdered && stamp.seq > node.orderedSeq) {
         node.orderedSeq = stamp.seq;
       }
+      this.#applyNodeParentStamp(node, op, false);
       this.#updateTrackingUp(chain, stamp);
       return emitOrCollect(op.path, { ...meta, item: cloneValue(decoded) }, false);
     }
@@ -4252,7 +5070,9 @@ export class SharedState {
   #bufferFutureEventualOp(
     op: StateOpPayload,
     meta: StateChangeMeta,
-    fromClientId: string
+    fromClientId: string,
+    evSeq?: number,
+    minPendingEvSeq?: number
   ): void {
     if (
       this.#appliedEventualOps.has(op.opId) ||
@@ -4288,7 +5108,7 @@ export class SharedState {
       bucket = [];
       this.#futureEventualOps.set(op.baseSeq, bucket);
     }
-    bucket.push({ op, meta });
+    bucket.push({ op, meta, evSeq, minPendingEvSeq });
     this.#futureEventualOpIds.add(op.opId);
     this.#futureEventualOpCount += 1;
     this.#futureOpFallbackPeerId = fromClientId;
@@ -4440,7 +5260,26 @@ export class SharedState {
             0,
             this.#futureEventualOpCount - 1
           );
-          this.#applyEventualOp(entry.op, entry.meta);
+          const isLocalBroadcaster =
+            this.#host.getBroadcasterClientId() === this.#host.localClientId &&
+            this.#transferTargetClientId === null &&
+            (this.#awaitingHandoffSeq === null ||
+              this.#lastSeq >= this.#awaitingHandoffSeq);
+          if (
+            isLocalBroadcaster &&
+            entry.meta.fromClientId &&
+            entry.meta.fromClientId !== this.#host.localClientId
+          ) {
+            this.#processBroadcasterEventualOp(
+              entry.op,
+              entry.meta,
+              entry.meta.fromClientId,
+              entry.evSeq,
+              entry.minPendingEvSeq
+            );
+          } else {
+            this.#applyEventualOp(entry.op, entry.meta);
+          }
         }
       }
       const trBucket = this.#futureTransientOps.get(seq);
@@ -4612,7 +5451,21 @@ export class SharedState {
     return new Promise<unknown>((resolve, reject) => {
       const sendTask = this.#outboundQueue.then(async () => {
         if (this.#destroyed) {
-          reject(new Error('SharedState destroyed'));
+          reject(
+            new RoomDisconnectedError(
+              'SharedState destroyed',
+              'ROOM_DESTROYED'
+            )
+          );
+          return;
+        }
+        if (this.#disconnected) {
+          reject(
+            new RoomDisconnectedError(
+              'Room is disconnected',
+              'ROOM_DISCONNECTED'
+            )
+          );
           return;
         }
         const envelope: SignedEnvelope<StateOpPayload> = this.#shouldSign(
@@ -4630,7 +5483,21 @@ export class SharedState {
               payload: op,
             };
         if (this.#destroyed) {
-          reject(new Error('SharedState destroyed'));
+          reject(
+            new RoomDisconnectedError(
+              'SharedState destroyed',
+              'ROOM_DESTROYED'
+            )
+          );
+          return;
+        }
+        if (this.#disconnected) {
+          reject(
+            new RoomDisconnectedError(
+              'Room is disconnected',
+              'ROOM_DISCONNECTED'
+            )
+          );
           return;
         }
         this.#pendingConfirmations.set(op.opId, {
@@ -4638,6 +5505,7 @@ export class SharedState {
           envelope,
           appliedSeq: null,
           appliedResult: undefined,
+          sentAt: this.#host.clock.performance.now(),
           resolve,
           reject,
         });
@@ -4645,15 +5513,16 @@ export class SharedState {
           return;
         }
         const broadcasterId = this.#host.getBroadcasterClientId();
-        if (!broadcasterId || broadcasterId === this.#host.localClientId) {
+        if (broadcasterId === this.#host.localClientId) {
           this.#enqueueBroadcasterProposal(envelope, this.#host.localClientId);
-        } else {
+        } else if (broadcasterId) {
           const msg: OrderedProposeWire = {
             kind: 'ordered.propose',
             envelope,
           };
           this.#host.mesh.sendTo(broadcasterId, 'ordered', msg);
         }
+        this.#ensureConfirmationWatchdog();
       });
       this.#outboundQueue = sendTask.catch((err) => {
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -4671,13 +5540,47 @@ export class SharedState {
     this.#broadcasterProposalChain = task;
   }
 
-  #validateProposalAtomic(op: StateOpPayload, stamp: VersionStamp): string | null {
+  #validateSingleProposal(
+    op: StateOpPayload,
+    stamp: VersionStamp
+  ): ValidationFailure | null {
+    const parentErr = this.#checkParentConflict(op, stamp);
+    if (parentErr) {
+      return {
+        kind: 'conflict',
+        code: parentErr.code,
+        message: parentErr.message,
+      };
+    }
+    const err = this.#validateOp(op, false);
+    if (err) {
+      return err.startsWith('Conflict:')
+        ? { kind: 'conflict', code: 'VERSION_CONFLICT', message: err }
+        : { kind: 'type', message: err };
+    }
+    return null;
+  }
+
+  #validateProposalAtomic(
+    op: StateOpPayload,
+    stamp: VersionStamp
+  ): ValidationFailure | null {
     if (op.op !== 'batch') {
-      return this.#validateOp(op, false);
+      return this.#validateSingleProposal(op, stamp);
+    }
+    const batchParentErr = this.#checkParentConflict(op, stamp);
+    if (batchParentErr) {
+      return {
+        kind: 'conflict',
+        code: batchParentErr.code,
+        message: batchParentErr.message,
+      };
     }
     if (op.expectedVersion) {
       const verErr = this.#checkExpectedVersion(op.path, op.expectedVersion);
-      if (verErr) return verErr;
+      if (verErr) {
+        return { kind: 'conflict', code: 'VERSION_CONFLICT', message: verErr };
+      }
     }
     const subOps = op.ops ?? [];
     if (subOps.length === 0) return null;
@@ -4687,9 +5590,9 @@ export class SharedState {
     const savedTree = serializeTreeNode(this.#root);
     try {
       for (const sub of subOps) {
-        const err = this.#validateOp(sub, false);
-        if (err) {
-          return err;
+        const failure = this.#validateSingleProposal(sub, stamp);
+        if (failure) {
+          return failure;
         }
         this.#applyCommittedOp(
           sub,
@@ -4703,6 +5606,85 @@ export class SharedState {
     } finally {
       this.#root = deserializeTreeNode(savedTree);
     }
+  }
+
+  #recordProcessedEventualAck(
+    opId: string,
+    ack: {
+      status: 'ok' | EventualAckRejection['status'];
+      reason?: string;
+      code?: StateConflictErrorCode;
+    }
+  ): void {
+    this.#processedEventualAcks.set(opId, ack);
+    if (this.#processedEventualAcks.size > MAX_PROCESSED_EVENTUAL_ACKS) {
+      const oldest = this.#processedEventualAcks.keys().next().value;
+      if (oldest !== undefined) {
+        this.#processedEventualAcks.delete(oldest);
+      }
+    }
+  }
+
+  #processBroadcasterEventualOp(
+    op: StateOpPayload,
+    meta: StateChangeMeta,
+    fromClientId: string,
+    evSeq?: number,
+    minPendingEvSeq?: number
+  ): void {
+    const cached = this.#processedEventualAcks.get(op.opId);
+    if (cached) {
+      const rejection: EventualAckRejection | undefined =
+        cached.status === 'ok'
+          ? undefined
+          : {
+              opId: op.opId,
+              status: cached.status,
+              ...(cached.reason ? { reason: cached.reason } : {}),
+              ...(cached.code ? { code: cached.code } : {}),
+            };
+      this.#recordBroadcasterEventualAck(
+        fromClientId,
+        evSeq,
+        minPendingEvSeq,
+        rejection
+      );
+      return;
+    }
+
+    if (this.#appliedEventualOps.has(op.opId)) {
+      this.#recordBroadcasterEventualAck(fromClientId, evSeq, minPendingEvSeq);
+      return;
+    }
+
+    const rejection = this.#checkEventualAcceptance(op);
+    if (rejection) {
+      this.#recordProcessedEventualAck(op.opId, rejection);
+      this.#recordBroadcasterEventualAck(fromClientId, evSeq, minPendingEvSeq, {
+        opId: op.opId,
+        status: rejection.status,
+        reason: rejection.reason,
+        ...(rejection.code ? { code: rejection.code } : {}),
+      });
+      if (
+        rejection.code === 'ANCESTOR_MODIFIED' &&
+        op.baseSeq === this.#lastSeq
+      ) {
+        // Parent was replaced by an eventual op at the same seq; push CRDT state
+        // so the losing peer's optimistic local edit heals immediately even if
+        // the replacing eventual op was missed or delayed.
+        const syncMsg: CrdtSyncWire = {
+          kind: 'crdt.sync',
+          tree: serializeTreeNode(this.#root),
+        };
+        this.#host.mesh.sendTo(fromClientId, 'eventual', syncMsg);
+      }
+      return;
+    }
+
+    this.#applyEventualOp(op, meta);
+    this.#recordProcessedEventualAck(op.opId, { status: 'ok' });
+    this.#recordBroadcasterEventualAck(fromClientId, evSeq, minPendingEvSeq);
   }
 
   async #broadcasterProcessProposal(
@@ -4724,9 +5706,19 @@ export class SharedState {
       return;
     }
 
+    const opId = envelope?.payload?.opId;
     if (this.#shouldSign('ordered')) {
       const valid = await this.#verifyOriginatorEnvelope(envelope);
-      if (!valid || this.#destroyed) {
+      if (this.#destroyed) return;
+      if (!valid) {
+        if (opId && proposerClientId !== this.#host.localClientId) {
+          const rej: OrderedRejectedWire = {
+            kind: 'ordered.rejected',
+            opId,
+            reason: 'Invalid originator signature',
+          };
+          this.#host.mesh.sendTo(proposerClientId, 'ordered', rej);
+        }
         return;
       }
     } else {
@@ -4738,24 +5730,49 @@ export class SharedState {
           ? this.#host.localUserId
           : this.#host.mesh.getPeerEntry(proposerClientId)?.userId;
       if (expectedUserId === undefined || envelope.senderId !== expectedUserId) {
+        if (opId && proposerClientId !== this.#host.localClientId) {
+          const rej: OrderedRejectedWire = {
+            kind: 'ordered.rejected',
+            opId,
+            reason: 'Sender identity mismatch',
+          };
+          this.#host.mesh.sendTo(proposerClientId, 'ordered', rej);
+        }
         return;
       }
     }
 
     if (this.#appliedOrderedOps.has(envelope.payload.opId)) {
       const prior = this.#committedOrderedEvents.get(envelope.payload.opId);
-      if (prior && proposerClientId !== this.#host.localClientId) {
-        this.#host.mesh.sendTo(proposerClientId, 'ordered', prior);
-        if (
-          this.#host.persistenceMode === 'persisted' &&
-          this.#persistedSeq >= prior.seq
-        ) {
-          const persistedMsg: OrderedPersistedWire = {
-            kind: 'ordered.persisted',
-            epoch: prior.epoch,
-            lastSeq: this.#persistedSeq,
+      if (proposerClientId !== this.#host.localClientId) {
+        if (prior) {
+          this.#host.mesh.sendTo(proposerClientId, 'ordered', prior);
+          if (
+            this.#host.persistenceMode === 'persisted' &&
+            this.#persistedSeq >= prior.seq
+          ) {
+            const persistedMsg: OrderedPersistedWire = {
+              kind: 'ordered.persisted',
+              epoch: prior.epoch,
+              lastSeq: this.#persistedSeq,
+            };
+            this.#host.mesh.sendTo(proposerClientId, 'ordered', persistedMsg);
+          }
+        } else {
+          // The op was committed long ago and evicted from the 500-event replay cache.
+          // Send a snapshot plus an explicit commit ack so the retrying proposer settles.
+          const snapResp: SnapshotResponseWire = {
+            kind: 'sync.snapshot_response',
+            snapshot: this.exportSnapshot(),
           };
-          this.#host.mesh.sendTo(proposerClientId, 'ordered', persistedMsg);
+          this.#host.mesh.sendTo(proposerClientId, 'ordered', snapResp);
+          const alreadyMsg: OrderedAlreadyCommittedWire = {
+            kind: 'ordered.already_committed',
+            opId: envelope.payload.opId,
+            seq: this.#lastSeq,
+            persistedSeq: this.#persistedSeq,
+          };
+          this.#host.mesh.sendTo(proposerClientId, 'ordered', alreadyMsg);
         }
       }
       return;
@@ -4768,21 +5785,31 @@ export class SharedState {
     const orderedHlc = this.#host.hlc.tick();
     const previewStamp: VersionStamp = { seq, hlc: orderedHlc };
 
-    const validationErr = this.#validateProposalAtomic(op, previewStamp);
-    if (validationErr) {
+    const validationFailure = this.#validateProposalAtomic(op, previewStamp);
+    if (validationFailure) {
       const pending = this.#pendingConfirmations.get(op.opId);
       if (pending) {
         this.#pendingConfirmations.delete(op.opId);
+        if (
+          this.#pendingConfirmations.size === 0 &&
+          this.#pendingEventualConfirmations.size === 0
+        ) {
+          this.#clearConfirmationWatchdog();
+        }
         pending.reject(
-          validationErr.startsWith('Conflict:')
-            ? new Error(validationErr)
-            : new TypeError(validationErr)
+          validationFailure.kind === 'conflict'
+            ? new StateConflictError(
+                validationFailure.message,
+                validationFailure.code ?? 'VERSION_CONFLICT'
+              )
+            : new TypeError(validationFailure.message)
         );
       } else if (proposerClientId !== this.#host.localClientId) {
         const rej: OrderedRejectedWire = {
           kind: 'ordered.rejected',
           opId: op.opId,
-          reason: validationErr,
+          reason: validationFailure.message,
+          ...(validationFailure.code ? { code: validationFailure.code } : {}),
         };
         this.#host.mesh.sendTo(proposerClientId, 'ordered', rej);
       }
@@ -4998,8 +6025,15 @@ export class SharedState {
     if (pending) {
       pending.appliedSeq = event.seq;
       pending.appliedResult = result;
+      pending.sentAt = this.#host.clock.performance.now();
       if (this.#host.persistenceMode === 'p2p_only') {
         this.#pendingConfirmations.delete(op.opId);
+        if (
+          this.#pendingConfirmations.size === 0 &&
+          this.#pendingEventualConfirmations.size === 0
+        ) {
+          this.#clearConfirmationWatchdog();
+        }
         pending.resolve(result);
       } else {
         this.#resolvePersistedConfirmations();
@@ -5018,6 +6052,12 @@ export class SharedState {
         this.#pendingConfirmations.delete(opId);
         pending.resolve(pending.appliedResult);
       }
+    }
+    if (
+      this.#pendingConfirmations.size === 0 &&
+      this.#pendingEventualConfirmations.size === 0
+    ) {
+      this.#clearConfirmationWatchdog();
     }
   }
 
@@ -5230,6 +6270,9 @@ export class SharedState {
       };
       clearTransientSubtree(local, stamp, remote.orderedSeq || undefined);
       local.writeStamp = stamp;
+      if (remote.parentStamp !== undefined) {
+        local.parentStamp = cloneStamp(remote.parentStamp);
+      }
       local.lastModStamp = maxStamp(local.lastModStamp, stamp);
 
       if (remote.kind === 'deleted') {
@@ -5290,10 +6333,7 @@ export class SharedState {
         } else {
           for (const [k, existingChild] of Array.from(local.children.entries())) {
             if (remote.children && k in remote.children) continue;
-            if (
-              !existingChild.writeStamp ||
-              compareVersion(existingChild.writeStamp, stamp) <= 0
-            ) {
+            if (!pruneIncompatibleSubtree(existingChild, stamp)) {
               local.children.delete(k);
             }
           }
@@ -5448,11 +6488,51 @@ export class SharedState {
         const pending = this.#pendingConfirmations.get(msg.opId);
         if (pending) {
           this.#pendingConfirmations.delete(msg.opId);
-          pending.reject(
-            msg.reason.startsWith('Conflict:')
-              ? new Error(msg.reason)
-              : new TypeError(msg.reason)
-          );
+          if (
+            this.#pendingConfirmations.size === 0 &&
+            this.#pendingEventualConfirmations.size === 0
+          ) {
+            this.#clearConfirmationWatchdog();
+          }
+          if (msg.code || msg.reason.startsWith('Conflict:')) {
+            pending.reject(
+              new StateConflictError(
+                msg.reason,
+                msg.code ?? 'VERSION_CONFLICT'
+              )
+            );
+          } else {
+            pending.reject(new TypeError(msg.reason));
+          }
+        }
+        return;
+      }
+      case 'ordered.already_committed': {
+        const knownBroadcaster = this.#host.getBroadcasterClientId();
+        if (knownBroadcaster && fromClientId !== knownBroadcaster) {
+          return;
+        }
+        if (msg.persistedSeq > this.#persistedSeq) {
+          this.#persistedSeq = msg.persistedSeq;
+          this.#pruneUnpersistedEvents();
+          this.#resolvePersistedConfirmations();
+        }
+        const pending = this.#pendingConfirmations.get(msg.opId);
+        if (pending) {
+          pending.appliedSeq = msg.seq;
+          if (
+            this.#host.persistenceMode === 'p2p_only' ||
+            this.#persistedSeq >= msg.seq
+          ) {
+            this.#pendingConfirmations.delete(msg.opId);
+            if (
+              this.#pendingConfirmations.size === 0 &&
+              this.#pendingEventualConfirmations.size === 0
+            ) {
+              this.#clearConfirmationWatchdog();
+            }
+            pending.resolve(pending.appliedResult);
+          }
         }
         return;
       }
@@ -5611,15 +6691,52 @@ export class SharedState {
         return;
       }
       case 'eventual.op': {
+        const isLocalBroadcaster =
+          this.#host.getBroadcasterClientId() === this.#host.localClientId;
         if (this.#shouldSign('eventual')) {
           const valid = await this.#verifyOriginatorEnvelope(msg.envelope);
-          if (!valid || this.#destroyed) return;
+          if (this.#destroyed) return;
+          if (!valid) {
+            if (
+              isLocalBroadcaster &&
+              msg.envelope?.payload?.opId &&
+              fromClientId !== this.#host.localClientId
+            ) {
+              this.#recordBroadcasterEventualAck(
+                fromClientId,
+                msg.evSeq,
+                msg.minPendingEvSeq,
+                {
+                  opId: msg.envelope.payload.opId,
+                  status: 'rejected',
+                  reason: 'Invalid originator signature',
+                }
+              );
+            }
+            return;
+          }
         } else {
           if (!msg.envelope || typeof msg.envelope.senderId !== 'number') {
             return;
           }
           const senderPeer = this.#host.mesh.getPeerEntry(fromClientId);
           if (!senderPeer || senderPeer.userId !== msg.envelope.senderId) {
+            if (
+              isLocalBroadcaster &&
+              msg.envelope?.payload?.opId &&
+              fromClientId !== this.#host.localClientId
+            ) {
+              this.#recordBroadcasterEventualAck(
+                fromClientId,
+                msg.evSeq,
+                msg.minPendingEvSeq,
+                {
+                  opId: msg.envelope.payload.opId,
+                  status: 'rejected',
+                  reason: 'Sender identity mismatch',
+                }
+              );
+            }
             return;
           }
         }
@@ -5637,10 +6754,77 @@ export class SharedState {
             : {}),
         };
         if (op.baseSeq > this.#lastSeq) {
-          this.#bufferFutureEventualOp(op, meta, fromClientId);
+          this.#bufferFutureEventualOp(
+            op,
+            meta,
+            fromClientId,
+            msg.evSeq,
+            msg.minPendingEvSeq
+          );
           return;
         }
-        this.#applyEventualOp(op, meta);
+        const activeBroadcasterNow =
+          this.#host.getBroadcasterClientId() === this.#host.localClientId &&
+          this.#transferTargetClientId === null &&
+          (this.#awaitingHandoffSeq === null ||
+            this.#lastSeq >= this.#awaitingHandoffSeq);
+        if (activeBroadcasterNow && fromClientId !== this.#host.localClientId) {
+          this.#processBroadcasterEventualOp(
+            op,
+            meta,
+            fromClientId,
+            msg.evSeq,
+            msg.minPendingEvSeq
+          );
+        } else {
+          this.#applyEventualOp(op, meta);
+        }
+        return;
+      }
+      case 'eventual.ack': {
+        const knownBroadcaster = this.#host.getBroadcasterClientId();
+        if (knownBroadcaster && fromClientId !== knownBroadcaster) {
+          return;
+        }
+        if (msg.rejected) {
+          for (const rej of msg.rejected) {
+            const pending = this.#pendingEventualConfirmations.get(rej.opId);
+            if (!pending) continue;
+            this.#pendingEventualConfirmations.delete(rej.opId);
+            if (rej.status === 'conflict') {
+              pending.reject(
+                new StateConflictError(
+                  rej.reason || 'Eventual write conflicted with newer state',
+                  rej.code ?? 'ORDERED_SUPERSEDED'
+                )
+              );
+            } else if (rej.status === 'type_error') {
+              pending.reject(
+                new TypeError(rej.reason || 'Invalid eventual mutation')
+              );
+            } else {
+              pending.reject(
+                new Error(
+                  rej.reason || 'Eventual mutation rejected by broadcaster'
+                )
+              );
+            }
+          }
+        }
+        for (const [opId, pending] of Array.from(
+          this.#pendingEventualConfirmations.entries()
+        )) {
+          if (pending.evSeq <= msg.upToSeq) {
+            this.#pendingEventualConfirmations.delete(opId);
+            pending.resolve();
+          }
+        }
+        if (
+          this.#pendingConfirmations.size === 0 &&
+          this.#pendingEventualConfirmations.size === 0
+        ) {
+          this.#clearConfirmationWatchdog();
+        }
         return;
       }
       case 'transient.op': {
@@ -5793,12 +6977,36 @@ export class SharedState {
     };
     this.#host.mesh.sendTo(peer.clientId, 'eventual', syncMsg);
 
+    const broadcasterId = this.#host.getBroadcasterClientId();
+    if (
+      broadcasterId === this.#host.localClientId &&
+      this.#host.persistenceMode === 'persisted' &&
+      this.#persistedSeq > 0
+    ) {
+      const persistedMsg: OrderedPersistedWire = {
+        kind: 'ordered.persisted',
+        epoch: this.#host.getEpoch(),
+        lastSeq: this.#persistedSeq,
+      };
+      this.#host.mesh.sendTo(peer.clientId, 'ordered', persistedMsg);
+    }
+
     if (!this.#isReady) {
-      const broadcasterId = this.#host.getBroadcasterClientId();
       if (broadcasterId && broadcasterId !== this.#host.localClientId) {
         const req: SnapshotRequestWire = { kind: 'sync.snapshot_request' };
         this.#host.mesh.sendTo(broadcasterId, 'ordered', req);
       }
+    }
+
+    if (
+      broadcasterId &&
+      peer.clientId === broadcasterId &&
+      !this.#reconnecting &&
+      !this.#disconnected &&
+      (this.#pendingConfirmations.size > 0 ||
+        this.#pendingEventualConfirmations.size > 0)
+    ) {
+      this.#flushPendingConfirmations();
     }
   }
 

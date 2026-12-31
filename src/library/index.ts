@@ -147,16 +147,20 @@ import { extractTurnUrls } from './rtc_stats.ts';
 import {
   compareVersion,
   createPatch,
+  RoomDisconnectedError,
   SharedState,
+  StateConflictError,
   type AddMutationOptions,
   type ConsistencyMode,
   type ExpectedNodeVersion,
   type MutationOptions,
+  type RoomDisconnectErrorCode,
   type SerializedSharedState,
   type SharedStateRoot,
   type StateChange,
   type StateChangeMeta,
   type StateChangeOp,
+  type StateConflictErrorCode,
   type StateNode,
   type VersionStamp,
 } from './sync.ts';
@@ -206,6 +210,8 @@ export {
   createLogger,
   normalizeLogLevel,
   SharedState,
+  RoomDisconnectedError,
+  StateConflictError,
   compareVersion,
   createPatch,
   ServerTimeSync,
@@ -282,6 +288,8 @@ export type {
   StateChange,
   StateChangeOp,
   StateChangeMeta,
+  RoomDisconnectErrorCode,
+  StateConflictErrorCode,
   StateNode,
   SharedStateRoot,
   SerializedSharedState,
@@ -467,6 +475,8 @@ export interface LobbyClientConfig {
   reconnectStepTimeoutMs?: number;
   maxUnpersistedEvents?: number;
   maxFutureEventualOps?: number;
+  confirmationStallTimeoutMs?: number;
+  eventualAckCoalesceMs?: number;
   broadcasterConnectWatchdogMs?: number;
   backgroundHandoffDelayMs?: number;
   isDocumentHidden?: () => boolean;
@@ -899,6 +909,8 @@ export class LobbyRoom {
     reconnectStepTimeoutMs: number;
     maxUnpersistedEvents?: number;
     maxFutureEventualOps?: number;
+    confirmationStallTimeoutMs?: number;
+    eventualAckCoalesceMs?: number;
     broadcasterConnectWatchdogMs: number;
     backgroundHandoffDelayMs: number;
     isDocumentHidden?: () => boolean;
@@ -1374,6 +1386,11 @@ export class LobbyRoom {
             void this.#recoverBroadcasterConnection('server-ws-lost');
           }
         },
+        onBroadcasterStalled: (stalledBroadcasterId) => {
+          this.#handleBroadcasterStalled(stalledBroadcasterId);
+        },
+        confirmationStallTimeoutMs: params.confirmationStallTimeoutMs,
+        eventualAckCoalesceMs: params.eventualAckCoalesceMs,
         maxUnpersistedEvents: params.maxUnpersistedEvents,
         maxFutureEventualOps: params.maxFutureEventualOps,
         snapshotIntervalMs: params.snapshotIntervalMs,
@@ -1671,6 +1688,7 @@ export class LobbyRoom {
         return;
       }
       if (event.code === WS_CLOSE_ROOM_CLOSED) {
+        this.#state.setDisconnected(true, 'Room closed by server');
         this.#setConnectionStatus('disconnected', 'room-closed', 0);
         void this.leave();
         return;
@@ -3426,12 +3444,67 @@ export class LobbyRoom {
     });
   }
 
+  #handleBroadcasterStalled(stalledBroadcasterId: string | null): void {
+    if (this.#left || this.#reconnecting || this.isBroadcaster) {
+      return;
+    }
+    this.#logger.warn(
+      'broadcaster unresponsive to state confirmations; escalating recovery',
+      {
+        stalledBroadcasterId,
+        broadcasterClientId: this.#broadcasterClientId,
+        epoch: this.#epoch,
+        wsConnected: this.isServerWsConnected,
+      }
+    );
+    if (
+      stalledBroadcasterId &&
+      stalledBroadcasterId === this.#broadcasterClientId
+    ) {
+      if (
+        this.isServerWsConnected &&
+        this.#mesh.isPeerRelayed(stalledBroadcasterId)
+      ) {
+        // Already on WS relay, so broadcaster itself may be frozen/unresponsive.
+        // Ask the server to run a health.ping liveness probe / failover.
+        this.#sendWs<BroadcasterUnresponsivePayload>({
+          v: PROTOCOL_VERSION,
+          type: 'broadcaster.unresponsive',
+          roomId: this.#room.id,
+          payload: {
+            broadcasterClientId: stalledBroadcasterId,
+            epoch: this.#epoch,
+          },
+        });
+        return;
+      }
+      // Tear down any silently black-holed / half-open direct WebRTC channel so
+      // recovery negotiates a fresh link (or falls back to WS relay / failover).
+      this.#mesh.forceDisconnectPeer(stalledBroadcasterId);
+      if (this.isServerWsConnected) {
+        this.#sendWs<BroadcasterUnresponsivePayload>({
+          v: PROTOCOL_VERSION,
+          type: 'broadcaster.unresponsive',
+          roomId: this.#room.id,
+          payload: {
+            broadcasterClientId: stalledBroadcasterId,
+            epoch: this.#epoch,
+          },
+        });
+      }
+      void this.#recoverBroadcasterConnection('broadcaster-mesh-lost');
+      return;
+    }
+    void this.#recoverBroadcasterConnection('server-ws-lost');
+  }
+
   async #recoverBroadcasterConnection(
     reason: RoomReconnectReason
   ): Promise<void> {
     if (this.#left) {
       return;
     }
+    this.#state.setDisconnected(false);
     if (this.#reconnecting) {
       this.#logger.debug('recovery already in progress; queueing reason', {
         reason,
@@ -3781,6 +3854,10 @@ export class LobbyRoom {
       });
       this.#reconnecting = false;
       this.#state.setReconnecting(false);
+      this.#state.setDisconnected(
+        true,
+        `Room disconnected (${currentReason}) after ${this.#maxReconnectAttempts} reconnect attempts`
+      );
       if (!this.#left) {
         this.#setConnectionStatus(
           'disconnected',
@@ -4227,7 +4304,17 @@ export class LobbyRoom {
         const peer = msg.payload as PeerDirectoryEntry;
         this.#logger.debug('ws room.peer_joined', { clientId: peer.clientId });
         this.#rememberPeerPublicKeys(peer);
+        this.#clearPeerReconnect(peer.clientId, true);
+        const prevState = this.#mesh.getPeerHandshakeState(peer.clientId);
         this.#mesh.addPeer(peer);
+        if (
+          prevState !== 'missing' &&
+          prevState !== 'ready' &&
+          prevState !== 'relayed' &&
+          this.#clientId < peer.clientId
+        ) {
+          this.#mesh.reconnectPeer(peer.clientId);
+        }
         const existing = this.#members.get(peer.userId);
         this.#members.set(peer.userId, {
           userId: peer.userId,
@@ -4250,6 +4337,7 @@ export class LobbyRoom {
       case 'room.peer_left': {
         const left = msg.payload as PeerLeftPayload;
         this.#logger.info('ws room.peer_left', { clientId: left.clientId });
+        this.#clearPeerReconnect(left.clientId, true);
         this.#mesh.removePeer(left.clientId);
         const existing = this.#members.get(left.userId);
         if (existing && left.leftRoom) {
@@ -4470,6 +4558,8 @@ export class LobbyClient {
   #reconnectStepTimeoutMs: number;
   #maxUnpersistedEvents?: number;
   #maxFutureEventualOps?: number;
+  #confirmationStallTimeoutMs?: number;
+  #eventualAckCoalesceMs?: number;
   #broadcasterConnectWatchdogMs: number;
   #backgroundHandoffDelayMs: number;
   #isDocumentHidden?: () => boolean;
@@ -4552,6 +4642,12 @@ export class LobbyClient {
       (typeof window !== 'undefined' ? 8_000 : 0);
     this.#maxUnpersistedEvents = config.maxUnpersistedEvents;
     this.#maxFutureEventualOps = config.maxFutureEventualOps;
+    this.#confirmationStallTimeoutMs =
+      config.confirmationStallTimeoutMs ??
+      (typeof window !== 'undefined' || !config.clock ? 4_000 : 0);
+    this.#eventualAckCoalesceMs =
+      config.eventualAckCoalesceMs ??
+      (typeof window !== 'undefined' || !config.clock ? 16 : 0);
     this.#broadcasterConnectWatchdogMs =
       config.broadcasterConnectWatchdogMs ??
       (typeof window !== 'undefined' ? 5_000 : 0);
@@ -5525,6 +5621,8 @@ export class LobbyClient {
       reconnectStepTimeoutMs: this.#reconnectStepTimeoutMs,
       maxUnpersistedEvents: this.#maxUnpersistedEvents,
       maxFutureEventualOps: this.#maxFutureEventualOps,
+      confirmationStallTimeoutMs: this.#confirmationStallTimeoutMs,
+      eventualAckCoalesceMs: this.#eventualAckCoalesceMs,
       broadcasterConnectWatchdogMs: this.#broadcasterConnectWatchdogMs,
       backgroundHandoffDelayMs: this.#backgroundHandoffDelayMs,
       isDocumentHidden: this.#isDocumentHidden,

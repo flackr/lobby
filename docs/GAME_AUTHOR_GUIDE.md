@@ -198,19 +198,41 @@ unsubPresence();
 // Ordered append — resolves once sequenced by the broadcaster (and persisted in persisted rooms)
 await state.ordered.messages.push({ alias: 'Alice', text: 'Hello!' });
 
-// Batching without awaiting each step preserves exact call order:
-state.ordered.roundEvents.set([]);
-state.ordered.roundEvents.push({ type: 'start' });
-state.ordered.roundEvents.push({ type: 'spawn', player: 'Alice' });
+// Atomic multi-path transaction — commits related keys under a single ordered seq:
+await state.ordered.transaction((tx) => {
+  tx.scores.at(playerId).set(nextScore);
+  tx.match.set({ ...match, activeTurn: nextPlayer }, { ifUnmodified: true });
+});
 
-// Eventual assignment (default) applies locally right away so chained reads/writes work synchronously:
+// Eventual assignment (default) applies locally right away so chained reads/writes work synchronously,
+// while the returned promise resolves once at least the broadcaster receives & acknowledges it:
 state.players.set({});
 state.players.alice.set({ score: 0 });
-state.players.alice.score.add(10);
+await state.players.alice.score.add(10);
 console.log(state.players.alice.score.get()); // 10
 
 // Transient — fire-and-forget over unreliable WebRTC data channel (game cleans up keys as needed)
 state.transient.presence.at(room.clientId).set({ alias: 'Alice', typing: true });
+```
+
+#### Error Handling & Settlement Guarantees
+You do **not** need custom timeout or retry loops around `state.ordered.*` or `state.eventual.*` writes:
+- Lobby tracks unacknowledged `ordered` and `eventual` mutations (`opId`-deduplicated, with coalesced cumulative sequence acks for `eventual` bursts), re-flushes them automatically on reconnect or broadcaster handoff, and detects/recovers silently stalled WebRTC connections instead of hanging.
+- If the room permanently disconnects (`connectionStatus === 'disconnected'`) or `room.leave()` is called, all pending `ordered` and `eventual` promises immediately reject with `lobby.RoomDisconnectedError` so your `try / finally` guards always run.
+- If a write conflicts with newer state (e.g., `{ ifUnmodified: true }` mismatch, a parent object was replaced/deleted, or a newer ordered write superseded an eventual op), the promise rejects with `lobby.StateConflictError` (distinct from disconnect errors).
+
+```js
+try {
+  await state.ordered.at('match').at('activeTurn').set(nextPlayer, { ifUnmodified: true });
+} catch (err) {
+  if (err instanceof lobby.StateConflictError) {
+    // State changed concurrently (e.g., parent replaced or turn already advanced) — re-read and continue
+  } else if (err instanceof lobby.RoomDisconnectedError) {
+    // Handled by global room.onConnectionChange('disconnected') UI
+  } else {
+    throw err;
+  }
+}
 ```
 
 ---
@@ -340,6 +362,8 @@ For non-Three.js engines (Babylon, PlayCanvas, custom WebGL), call `lobby.buildA
   - `broadcasterOnlyWs: true` — non-broadcaster peers detach their server WebSocket once connected to the peer mesh and reconnect automatically only if the broadcaster drops.
   - `keepAwake: false` — opt out of the automatic Screen Wake Lock (`navigator.wakeLock.request('screen')`) while joined in a room (defaults to `true` so mobile games stay awake; set `false` on `LobbyClient` or `joinRoom({ keepAwake: false })` for non-gaming apps like shared documents that prefer letting the screen sleep and resyncing on wake; also toggleable via `room.setKeepAwake(bool)`).
   - `meshDisconnectedGraceMs` — grace window (ms, default `5000`) allowing transient WebRTC `'disconnected'` ICE blips to self-heal before tearing down the peer connection.
+  - `confirmationStallTimeoutMs` — stall threshold (ms, default `4000` in browsers/Node) before an unacknowledged `ordered` or `eventual` write triggers dead-channel teardown and broadcaster recovery.
+  - `eventualAckCoalesceMs` — broadcaster coalescing window (ms, default `16` in browsers/Node) for batching multiple `eventual.op`s from a peer into a single cumulative `eventual.ack { upToSeq }`.
   - `partialMeshThreshold` & `partialMeshDegree` — switches rooms larger than the threshold from a full mesh to a bounded k-connected peer overlay with signed multi-hop forwarding.
   - `snapshotIntervalMs` & `snapshotEventThreshold` — tunes how often the broadcaster persists snapshots in `persisted` rooms.
 - **Bringing Your Own TURN Server (Unrestricted by Server Policy):**

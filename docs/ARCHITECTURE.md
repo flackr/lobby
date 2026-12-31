@@ -185,8 +185,9 @@ Lobby is designed so active P2P rooms (both `p2p_only` and `persisted`) continue
 - **Monotonic Room Clock Continuity:** Reconnecting clients report their current `room.now()` in `room.join`. On restart recovery, the server adopts `Math.max(dbPlayTimeMs, reportedRoomTime)` and includes `roomTime` in `broadcaster.assigned`, ensuring `p2p_only` and `persisted` games never experience backward `room.now()` jumps and newly joining players align to the live play-time clock.
 - **Split-Brain Divergence Detection (`room.onStateDiverged`):**
   - If a reconnecting client holds unpersisted local ordered events (`lastSeq > previousPersistedSeq`) and discovers that the server has already persisted newer history whose `opId`s do **not** match its local unpersisted events (or a compacted snapshot past `previousPersistedSeq`), or it lost broadcaster status while partitioned from the new broadcaster, it treats its unpersisted local state as **out of date**.
-  - `SharedState` discards its stale unpersisted events, resets cleanly to the authoritative server snapshot + events, rejects the diverged local confirmation promises, and `LobbyRoom` emits `room.onStateDiverged(event)` (`{ localLastSeq, previousPersistedSeq, serverLastSeq, broadcasterClientId, epoch }`) so applications with extra local simulation state can reload or re-initialize cleanly.
+  - `SharedState` discards its stale unpersisted events, resets cleanly to the authoritative server snapshot + events, rejects the diverged local confirmation promises with `StateConflictError` (`code: 'STATE_DIVERGED'`), and `LobbyRoom` emits `room.onStateDiverged(event)` (`{ localLastSeq, previousPersistedSeq, serverLastSeq, broadcasterClientId, epoch }`) so applications with extra local simulation state can reload or re-initialize cleanly.
   - If the server's newer events carry the exact same `opId`s (e.g., persisted by another peer that reconnected first), no divergence is raised and `persistedSeq` simply advances.
+  - When a reconnecting client opens a new socket replacing a stale half-open socket on the server, the server broadcasts `room.peer_joined` so peers with an offerer-side non-ready record immediately re-initiate a fresh WebRTC offer instead of stalling in `waiting-signal`.
 
 ### 5.5 Handling Inactive, Frozen & Backgrounded Clients
 Browser power management (such as Chrome Tab Freeze / Memory Saver or mobile background suspension) can freeze a tab's JavaScript event loop while its network process continues answering RFC 6455 WebSocket `ping` frames—otherwise leaving a "zombie broadcaster" that locks a room from accepting new players. Lobby prevents this with three complementary layers:
@@ -222,13 +223,14 @@ Lobby supports three event classes mapped onto separate WebRTC data channels and
 | **Eventually Consistent** | Reliable `RTCDataChannel` (direct P2P / mesh broadcast) | Server-anchored Hybrid Logical Clock (HLC) + CRDT merge rules | Optional / periodic inclusion in snapshots & `room_events` | LWW field assignments, votes, counters, chat, player ready state |
 | **Transient** | Unreliable, unordered `RTCDataChannel` (`ordered: false, maxRetransmits: 0`) | Best-effort / latest packet | Never persisted | Mouse/cursor positions, aiming vectors, live drag previews |
 
-### 6.1 Ordered Events Flow
-1. Peer constructs an ordered mutation, signs it with its Web Crypto private key, and sends it to the broadcaster (returning a **confirmation Promise** to the game code).
-2. Broadcaster verifies the signature, assigns `(epoch, seq)`, applies it to its state, and broadcasts the ordered event to peers.
-   - In **`persisted`** rooms, the broadcaster also posts the ordered batch to the server (`events.commit`) for durable storage in `room_events`.
+### 6.1 Ordered Events Flow & Confirmation Guarantees
+1. Peer constructs an ordered mutation (recording its `baseSeq`, strict-ancestor `parentStamp`, and optional `expectedVersion` when `{ ifUnmodified: true }` is set), signs it with its Web Crypto private key (when signing is enabled), and sends `ordered.propose` once over the reliable `ordered` channel (returning a **confirmation Promise** to game code).
+2. Broadcaster verifies the signature, deduplicates via `opId` (re-sending the prior `ordered.event`, or a snapshot + `ordered.already_committed` if the `opId` was evicted from the 500-event replay cache), validates type/version/strict-ancestor guards atomically (rejecting via `ordered.rejected` with `StateConflictError` if an ancestor object was replaced/deleted or `{ ifUnmodified: true }` mismatched), assigns `(epoch, seq)`, applies it, and broadcasts `ordered.event` to peers.
+   - In **`persisted`** rooms, the broadcaster also posts the ordered batch to the server (`events.commit`) for durable storage in `room_events` and broadcasts cumulative `ordered.persisted { lastSeq }` (and sends the current `ordered.persisted` watermark whenever a peer becomes ready).
    - In **`p2p_only`** rooms, no server-side events are stored—the state lives solely among connected peers.
-3. Peers verify both the originator signature and broadcaster signature/epoch, apply events strictly in `seq` order, and emit local change notifications.
-4. Once acknowledged by the broadcaster (and, in `persisted` rooms when requested, confirmed persisted by the server), the originator's confirmation Promise resolves.
+3. Peers verify the originator signature and broadcaster epoch, apply events strictly in `seq` order, and emit local change notifications.
+4. Once acknowledged by the broadcaster (`ordered.event` in `p2p_only`, plus `ordered.persisted` in `persisted` rooms), the originator's confirmation Promise resolves.
+5. **Stall Detection & Terminal Rejection (Zero Redundant Channel Retries):** Because `ordered` and `eventual` use reliable ordered SCTP channels, Lobby never spams duplicate payloads onto the same open channel. Pending confirmations are re-flushed automatically (`opId`-deduplicated) only when the transport or broadcaster changes (`setReconnecting(false)`, `onBroadcasterChanged`, `#handlePeerReady`). If any pending confirmation remains unacknowledged past `confirmationStallTimeoutMs` (default `4000 ms`), `SharedState` escalates to `LobbyRoom`, which tears down a silently black-holed WebRTC connection (`PeerMesh.forceDisconnectPeer`), notifies `broadcaster.unresponsive`, and runs recovery. If reconnection is exhausted (`connectionStatus === 'disconnected'`), the room closes, or `room.leave()` is called, all pending and subsequent `ordered`/`eventual` promises reject immediately with `RoomDisconnectedError`.
 
 ### 6.2 Per-Room Active Play-Time Clock, Pairwise P2P RTT & Eventually Consistent Transactions
 To avoid wall-clock shifts and minimize drift between clients:
@@ -246,9 +248,11 @@ To avoid wall-clock shifts and minimize drift between clients:
 - **Hybrid Logical Clock (HLC):** Each eventually consistent event carries an HLC timestamp `(physicalMs, logicalCounter, peerId)` where `physicalMs` is anchored to `room.now()` and advances monotonically whenever a peer receives a higher timestamp from another peer. This ensures:
   - Timestamps closely reflect synchronized room time across all clients.
   - Ties and small residual clock skews still produce a **deterministic, identical total order** on every peer.
-- **Built-in Eventually Consistent Transaction Types:**
+- **Built-in Eventually Consistent Transaction Types & Broadcaster Cumulative ACKs:**
   - **Last-Write-Wins (LWW) Assignment:** Setting a scalar/object field (`state.round.topic.set('cats')`) where the highest `(orderedSeq, hlc)` wins.
   - **Additive / Commutative Accumulators (e.g., Votes, Counters):** Operations such as incrementing/adding values (`state.votes.at('optionA').add(1)`) that converge identically regardless of message arrival order.
+  - **Strict-Ancestor Replacement Guard:** Every nested mutation records its observed `baseSeq` and strict-ancestor `parentStamp`. If an ancestor object is concurrently replaced or deleted (`ordered` or `eventual`), stale child writes do not apply onto the new object (nor resurrect a deleted parent) and prune incompatible subtrees deterministically across all arrival orders.
+  - **Immediate Local Apply + Coalesced Broadcaster ACK:** `eventual` mutations apply locally synchronously for responsive UI, while the returned Promise stays pending until the active broadcaster receives and acknowledges them via coalesced cumulative sequence acks (`eventual.ack { upToSeq, rejected? }`, coalesced over `eventualAckCoalesceMs`, default `16 ms`, using per-sender `evSeq` + `minPendingEvSeq` so handoffs and bursts produce a single tiny ack packet). Conflicting eventual writes (superseded by a newer ordered write or replaced parent) reject with `StateConflictError`.
 
 ### 6.3 Periodic Snapshots, Peer-Only Mode & Async Replay
 Rooms operate in one of two persistence modes (constrained by the `base_url` approval policy in Section 7.3):
@@ -350,7 +354,7 @@ game.transient.cursors.at(room.clientId).set({ x: 42, y: 108 }); // Transient un
 ```
 
 ### Key SDK Properties
-- **Optimistic vs. Confirmed Views:** Local changes can emit immediate optimistic updates (tagged with `meta.pending`) and reconcile automatically if an ordered transaction is rejected or reordered, while the returned `Promise` resolves only once confirmed.
+- **Immediate Local `eventual` vs. Confirmed `ordered` Views & Typed Errors:** `eventual` mutations apply locally synchronously while their returned `Promise` settles once acknowledged by the broadcaster (`eventual.ack { upToSeq }`); `ordered` mutations (including multi-path `state.ordered.transaction(...)`) settle once sequenced by the broadcaster (and persisted in `persisted` rooms). All pending and new writes settle cleanly with typed `RoomDisconnectedError` on terminal disconnect/`leave()` or `StateConflictError` on version/parent/divergence conflicts.
 - **Pluggable Serialization for Snapshots:** Because the SDK owns the structured state tree, the broadcaster can automatically serialize/deserialize snapshots without requiring every game to hand-roll snapshot formats.
 - **Full Dependency Injection:** `LobbyClient` accepts `ClockAPI`, `fetch`, `WebSocket`, `RTCPeerConnection`, and `SubtleCrypto` so multi-player games using the real SDK run deterministically inside `MockEnvironment`.
 
