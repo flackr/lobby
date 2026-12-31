@@ -292,6 +292,7 @@ function getUnitGeometry(
     case 'bangs_side':
     case 'bangs_curtain':
     case 'bangs_wispy':
+    case 'bangs_spiky':
       geo = new THREE.SphereGeometry(
         1,
         18,

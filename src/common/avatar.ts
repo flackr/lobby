@@ -116,7 +116,8 @@ export type AvatarBangsStyle =
   | 'straight'
   | 'side'
   | 'curtain'
-  | 'wispy';
+  | 'wispy'
+  | 'spiky';
 export type AvatarGlassesStyle = 'none' | 'round' | 'square' | 'sunglasses';
 export type AvatarHatStyle =
   | 'none'
@@ -191,6 +192,7 @@ export const VALID_AVATAR_BANGS_STYLES: readonly AvatarBangsStyle[] = [
   'side',
   'curtain',
   'wispy',
+  'spiky',
 ];
 export const HAIR_STYLES_WITH_LENGTH: readonly AvatarHairStyle[] = [
   'straight',
@@ -348,7 +350,8 @@ export type AvatarPrimitiveShape =
   | 'bangs_straight'
   | 'bangs_side'
   | 'bangs_curtain'
-  | 'bangs_wispy';
+  | 'bangs_wispy'
+  | 'bangs_spiky';
 
 export type AvatarPartGroup = 'body' | 'head' | 'face';
 
@@ -1816,6 +1819,7 @@ export function buildAvatarParts(
 
     // Configurable forehead bangs: merged directly into the primary hair shell mesh (1 draw call!)
     // for all crown hairstyles, falling back to a standalone part only for tuft/mohawk.
+    // On 'spiky' hair, spikes automatically extend across the bangs area for seamless coverage!
     if (r.bangs !== 'none') {
       const targetPart = mainHairPart as AvatarMeshPart | null;
       if (targetPart) {
@@ -1825,7 +1829,8 @@ export function buildAvatarParts(
         targetPart.geometry = mergeHairWithBangs(
           baseGeo,
           r.bangs,
-          bangsRadScale
+          bangsRadScale,
+          r.hair === 'spiky'
         );
       } else {
         const bangsScale = 1.06;

@@ -412,17 +412,18 @@ export function renderAvatar2D(
       ctx.fill();
     }
   } else if (r.hair === 'spiky') {
-    // Darker back layer of evenly distributed smaller spikes around the upper arch for depth
+    // Dense back layer of overlapping spikes: tallest on top, tapering neatly smaller on sides
     ctx.fillStyle = hairDark;
-    const backCount = 13;
+    const backCount = 19;
     for (let i = 0; i < backCount; i++) {
-      const u = i / (backCount - 1); // 0..1 from left temple to right temple
-      const ang = Math.PI * (0.96 - u * 0.92); // PI..0 across top arch
+      const u = i / (backCount - 1);
+      const ang = Math.PI * (0.98 - u * 0.96);
+      const topBias = Math.pow(Math.max(0, Math.sin(ang)), 1.3);
       const sx = Math.cos(ang) * rx * 1.02;
       const sy = headCy - Math.sin(ang) * ry * 1.0;
-      const rot = Math.PI / 2 - ang + ((i % 2) * 2 - 1) * 0.08;
-      const baseW = s * 0.034;
-      const len = s * (0.072 + (i % 3) * 0.008);
+      const rot = Math.PI / 2 - ang + ((i % 2) * 2 - 1) * 0.06;
+      const baseW = s * (0.024 + topBias * 0.014);
+      const len = s * (0.04 + topBias * 0.058 + (i % 3) * 0.006 * topBias);
       ctx.save();
       ctx.translate(cx + sx, sy);
       ctx.rotate(rot);
@@ -1076,53 +1077,71 @@ export function renderAvatar2D(
         headShape: r.headShape,
       });
     } else if (r.hair === 'messy') {
-      // Short tousled hair: fitted scalp + smaller evenly distributed curved hair tufts across crown & hairline
+      // Short tousled hair: fitted scalp + dense overlapping full-bodied wide hair wedges
+      // wrapping smoothly around the entire crown & hairline (chunky tousled locks, NOT spiky!)
       drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
         foreheadYRatio: 0.5,
         templeDropRatio: 0.14,
-        expand: 1.055,
+        expand: 1.06,
         headShape: r.headShape,
       });
+      // Outer full-bodied wide curved wedges shingling densely from temple to temple
       ctx.fillStyle = r.hairColor;
-      const tuftCount = 15;
-      for (let i = 0; i < tuftCount; i++) {
-        const u = i / (tuftCount - 1); // 0..1 evenly across crown from left temple to right temple
-        const ang = Math.PI * (0.94 - u * 0.88);
+      const wedgeCount = 18;
+      for (let i = 0; i < wedgeCount; i++) {
+        const u = i / (wedgeCount - 1);
+        const ang = Math.PI * (0.96 - u * 0.92);
         const cornerPush =
           r.headShape === 'square'
             ? 1 + 0.08 * Math.pow(Math.sin(ang * 2), 2)
             : 1;
-        const tx = Math.cos(ang) * rx * 1.01 * cornerPush;
-        const ty = headCy - Math.sin(ang) * ry * 1.01 * cornerPush;
-        const sway = ((i % 2 === 0 ? 1 : -1) * 0.42) + ((i % 3) - 1) * 0.14;
-        const rot = Math.PI / 2 - ang + sway;
-        const tw = s * (0.026 + (i % 3) * 0.004);
-        const tl = s * (0.055 + (i % 2) * 0.012);
-        const bend = (i % 2 === 0 ? 1 : -1) * tw * 1.1;
+        const tx = Math.cos(ang) * rx * 0.99 * cornerPush;
+        const ty = headCy - Math.sin(ang) * ry * 0.99 * cornerPush;
+        // Sweep locks sideways along the silhouette so they read as broad overlapping wedges!
+        const sideDir = i % 2 === 0 ? 1 : -1;
+        const rot = Math.PI / 2 - ang + sideDir * 0.55 + ((i % 3) - 1) * 0.12;
+        const tw = s * (0.044 + (i % 3) * 0.006);
+        const tl = s * (0.062 + (i % 2) * 0.014);
+        const curveTip = sideDir * tw * 0.95;
         ctx.save();
         ctx.translate(cx + tx, ty);
         ctx.rotate(rot);
         ctx.beginPath();
         ctx.moveTo(-tw, tl * 0.25);
-        ctx.quadraticCurveTo(-tw * 0.5, -tl * 0.45, bend, -tl);
-        ctx.quadraticCurveTo(tw * 0.9, -tl * 0.38, tw, tl * 0.25);
+        ctx.bezierCurveTo(-tw * 1.15, -tl * 0.35, -tw * 0.35 + curveTip * 0.5, -tl * 0.85, curveTip, -tl);
+        ctx.bezierCurveTo(tw * 0.65 + curveTip * 0.5, -tl * 0.72, tw * 1.1, -tl * 0.28, tw, tl * 0.25);
         ctx.closePath();
         ctx.fill();
         ctx.restore();
       }
-      // Small delicate tousled fringe wisps along upper forehead hairline
-      const wispCount = 8;
-      ctx.beginPath();
-      ctx.moveTo(cx - rx * 0.82, headCy - ry * 0.48);
-      for (let i = 0; i < wispCount; i++) {
-        const x0 = cx - rx * 0.82 + (i / wispCount) * rx * 1.64;
-        const x1 = cx - rx * 0.82 + ((i + 1) / wispCount) * rx * 1.64;
-        const xm = (x0 + x1) * 0.5 + (i % 2 === 0 ? 1 : -1) * rx * 0.04;
-        const tipY = headCy - ry * (0.41 + (i % 3) * 0.028);
-        ctx.quadraticCurveTo(xm, tipY, x1, headCy - ry * 0.52);
+      // Subtle layered crown highlight arcs so the overlapping wide wedges show clear depth
+      ctx.strokeStyle = hairHighlight;
+      ctx.lineWidth = Math.max(1.1, s * 0.0095);
+      ctx.lineCap = 'round';
+      for (let i = 0; i < 8; i++) {
+        const u = (i + 0.5) / 8;
+        const lx = cx - rx * 0.7 + u * rx * 1.4;
+        const ly = headCy - ry * (0.66 + Math.sin(u * Math.PI) * 0.2);
+        const dir = i % 2 === 0 ? 1 : -1;
+        ctx.beginPath();
+        ctx.moveTo(lx - dir * s * 0.032, ly + s * 0.012);
+        ctx.quadraticCurveTo(lx, ly - s * 0.018, lx + dir * s * 0.034, ly + s * 0.006);
+        ctx.stroke();
       }
-      ctx.lineTo(cx + rx * 0.82, headCy - ry * 0.78);
-      ctx.lineTo(cx - rx * 0.82, headCy - ry * 0.78);
+      // Broad soft overlapping tousled wedge locks along upper forehead hairline
+      const lockCount = 8;
+      ctx.fillStyle = r.hairColor;
+      ctx.beginPath();
+      ctx.moveTo(cx - rx * 0.88, headCy - ry * 0.46);
+      for (let i = 0; i < lockCount; i++) {
+        const x0 = cx - rx * 0.88 + (i / lockCount) * rx * 1.76;
+        const x1 = cx - rx * 0.88 + ((i + 1) / lockCount) * rx * 1.76;
+        const xm = (x0 + x1) * 0.5 + (i % 2 === 0 ? 1 : -1) * rx * 0.045;
+        const tipY = headCy - ry * (0.37 + (i % 3) * 0.028);
+        ctx.quadraticCurveTo(xm, tipY, x1, headCy - ry * 0.51);
+      }
+      ctx.lineTo(cx + rx * 0.88, headCy - ry * 0.8);
+      ctx.lineTo(cx - rx * 0.88, headCy - ry * 0.8);
       ctx.closePath();
       ctx.fill();
     } else if (r.hair === 'swept') {
@@ -1419,7 +1438,7 @@ export function renderAvatar2D(
       ctx.arc(cx, topY - s * 0.06, s * 0.086, 0, Math.PI * 2);
       ctx.fill();
     } else if (r.hair === 'spiky') {
-      // Fitted scalp band high above eyebrows + evenly spaced row of smaller foreground spikes
+      // Fitted scalp band + dense edge-to-edge spikes: boldest on top, shorter on sides!
       drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
         foreheadYRatio: 0.48,
         templeDropRatio: 0.14,
@@ -1427,10 +1446,11 @@ export function renderAvatar2D(
         headShape: r.headShape,
       });
       ctx.fillStyle = r.hairColor;
-      const frontCount = 12;
+      const frontCount = 18;
       for (let i = 0; i < frontCount; i++) {
-        const u = (i + 0.5) / frontCount; // offset neatly between back spikes
-        const ang = Math.PI * (0.94 - u * 0.88);
+        const u = (i + 0.5) / frontCount;
+        const ang = Math.PI * (0.96 - u * 0.92);
+        const topBias = Math.pow(Math.max(0, Math.sin(ang)), 1.3);
         const cornerPush =
           r.headShape === 'square'
             ? 1 + 0.08 * Math.pow(Math.sin(ang * 2), 2)
@@ -1438,8 +1458,8 @@ export function renderAvatar2D(
         const sx = Math.cos(ang) * rx * 1.0 * cornerPush;
         const sy = headCy - Math.sin(ang) * ry * 0.99 * cornerPush;
         const rot = Math.PI / 2 - ang;
-        const baseW = s * 0.032;
-        const len = s * (0.068 + (i % 2) * 0.01);
+        const baseW = s * (0.022 + topBias * 0.014);
+        const len = s * (0.036 + topBias * 0.058 + (i % 2) * 0.008 * topBias);
         ctx.save();
         ctx.translate(cx + sx, sy);
         ctx.rotate(rot);
@@ -1535,6 +1555,36 @@ export function renderAvatar2D(
         }
         ctx.closePath();
         ctx.fill();
+      } else if (r.bangs === 'spiky') {
+        // Bold forward-spiking fringe with crisp dynamic points across the forehead above brows
+        ctx.beginPath();
+        ctx.moveTo(cx - rx * 0.88, headCy - ry * 0.44);
+        ctx.quadraticCurveTo(cx - rx * 0.86, crownY, cx, crownY - ry * 0.06);
+        ctx.quadraticCurveTo(cx + rx * 0.86, crownY, cx + rx * 0.88, headCy - ry * 0.44);
+        const spikeCount = 7;
+        for (let i = spikeCount - 1; i >= 0; i--) {
+          const xRight = cx - rx * 0.84 + ((i + 1) / spikeCount) * rx * 1.68;
+          const xLeft = cx - rx * 0.84 + (i / spikeCount) * rx * 1.68;
+          const xMid =
+            (xRight + xLeft) * 0.5 + (i % 2 === 0 ? -rx * 0.03 : rx * 0.03);
+          const tipDrop = i % 2 === 0 ? ry * 0.08 : ry * 0.025;
+          ctx.lineTo(xMid, browTopY + tipDrop);
+          ctx.lineTo(xLeft, browTopY - ry * 0.14);
+        }
+        ctx.closePath();
+        ctx.fill();
+
+        // Subtle highlight ridge on alternating forward spikes to suggest 3D forward jut
+        ctx.strokeStyle = hairHighlight;
+        ctx.lineWidth = Math.max(1.1, s * 0.009);
+        ctx.lineCap = 'round';
+        for (let i = 0; i < spikeCount; i += 2) {
+          const xMid = cx - rx * 0.84 + ((i + 0.5) / spikeCount) * rx * 1.68;
+          ctx.beginPath();
+          ctx.moveTo(xMid, browTopY - ry * 0.14);
+          ctx.lineTo(xMid - rx * 0.02, browTopY + ry * 0.04);
+          ctx.stroke();
+        }
       }
     }
   }

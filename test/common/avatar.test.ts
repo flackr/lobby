@@ -217,6 +217,7 @@ describe('parametric avatar model and builders', () => {
     expect(validateAvatarConfig({ hair: 'straight', bangs: 'side' }).ok).toBe(true);
     expect(validateAvatarConfig({ hair: 'messy', headShape: 'square' }).ok).toBe(true);
     expect(validateAvatarConfig({ hair: 'swept', headShape: 'capsule' }).ok).toBe(true);
+    expect(validateAvatarConfig({ hair: 'spiky', bangs: 'spiky' }).ok).toBe(true);
     expect(validateAvatarConfig({ hairLength: 1.5 }).ok).toBe(false);
     expect(validateAvatarConfig({ bangs: 'mullet' }).ok).toBe(false);
     // Legacy hair styles migrate transparently to variable-length canonical styles
@@ -339,6 +340,19 @@ describe('parametric avatar model and builders', () => {
       '#f6d7c3'
     );
     expect(spikyParts.find((p) => p.id === 'hair-spiky-shell')?.shape).toBe('hair_spiky');
+
+    // Spiky hair with bangs extends spikes across the bangs zone, and spiky bangs merges cleanly
+    const spikyWithStraightBangs = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'spiky', bangs: 'straight' },
+      '#f6d7c3'
+    ).find((p) => p.id === 'hair-spiky-shell')!;
+    const spikyWithSpikyBangs = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'spiky', bangs: 'spiky' },
+      '#f6d7c3'
+    ).find((p) => p.id === 'hair-spiky-shell')!;
+    expect(spikyWithStraightBangs.geometry).toBeDefined();
+    expect(spikyWithSpikyBangs.geometry).toBeDefined();
+    expect(spikyWithSpikyBangs.geometry!.indices.length).toBeGreaterThan(0);
 
     // Mohawk stays high on the forehead and sweeps back toward the nape
     const mohawkParts = buildAvatarParts(

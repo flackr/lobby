@@ -1166,42 +1166,55 @@ function createHairDrapeMesh(
   };
 }
 
+type NonNoneBangsStyle = 'straight' | 'side' | 'curtain' | 'wispy' | 'spiky';
+
+function bangsSpanForStyle(style: NonNoneBangsStyle): number {
+  return style === 'straight' || style === 'wispy' || style === 'spiky'
+    ? 0.36
+    : 0.42;
+}
+
+function bangsBottomPhi(style: NonNoneBangsStyle, u: number): number {
+  const au = Math.abs(u);
+  if (style === 'straight') {
+    // Classic straight fringe hanging well below the 0.24*PI hairline, cleanly above brows
+    return Math.PI * (0.352 + 0.022 * au * au);
+  }
+  if (style === 'side') {
+    // Smooth diagonal side-swept fringe starting at the right hairline and sweeping across to left
+    const sweep = (u + 1) * 0.5; // 0..1 across forehead
+    const edgeLift = Math.pow(au, 4) * 0.02;
+    return Math.PI * (0.285 + 0.125 * Math.pow(sweep, 0.85) - edgeLift);
+  }
+  if (style === 'curtain') {
+    // Center-parted V opening aligned cleanly with the 0.24*PI hairline so exposed forehead skin
+    // is visible in the center part while both wings sweep gracefully down to frame the temples
+    const curve = Math.pow(au, 0.72);
+    return Math.PI * (0.242 + 0.205 * curve - 0.015 * Math.pow(au, 4));
+  }
+  if (style === 'spiky') {
+    // Compact arched forehead base supporting forward-jutting spiky bangs
+    return Math.PI * (0.31 + 0.03 * au * au);
+  }
+  // 'wispy': soft feathery fringe with gentle rounded lock tips below the hairline
+  const wisps =
+    0.018 * Math.sin(u * Math.PI * 4.5 + 0.3) +
+    0.008 * Math.cos(u * Math.PI * 7.5);
+  return Math.PI * (0.342 + wisps + 0.014 * au * au);
+}
+
 function createBangsMesh(
-  style: 'straight' | 'side' | 'curtain' | 'wispy',
+  style: NonNoneBangsStyle,
   uSegs = 28,
   vSegs = 10
 ): MeshGeometryData {
   // Sculpted curved forehead-hugging fringe shell spanning from temple to temple
-  // across +Z (theta = PI/2), starting inside the crown (phi = 0.14*PI) and
+  // across +Z (theta = PI/2), starting inside the crown (phi = 0.10*PI) and
   // stopping cleanly above the eyebrows with a soft rolled-in bottom hem.
   const positions: number[] = [];
   const indices: number[] = [];
   const totalRings = vSegs + 1; // extra ring for soft rolled-in bottom hem
-
-  const phiBottomForU = (u: number): number => {
-    const au = Math.abs(u);
-    if (style === 'straight') {
-      // Classic straight fringe hanging well below the 0.24*PI hairline, cleanly above brows
-      return Math.PI * (0.352 + 0.022 * au * au);
-    }
-    if (style === 'side') {
-      // Smooth diagonal side-swept fringe starting at the right hairline and sweeping across to left
-      const sweep = (u + 1) * 0.5; // 0..1 across forehead
-      const edgeLift = Math.pow(au, 4) * 0.02;
-      return Math.PI * (0.285 + 0.125 * Math.pow(sweep, 0.85) - edgeLift);
-    }
-    if (style === 'curtain') {
-      // Center-parted V opening aligned cleanly with the 0.24*PI hairline so exposed forehead skin
-      // is visible in the center part while both wings sweep gracefully down to frame the temples
-      const curve = Math.pow(au, 0.72);
-      return Math.PI * (0.242 + 0.205 * curve - 0.015 * Math.pow(au, 4));
-    }
-    // 'wispy': soft feathery fringe with gentle rounded lock tips below the hairline
-    const wisps =
-      0.018 * Math.sin(u * Math.PI * 4.5 + 0.3) +
-      0.008 * Math.cos(u * Math.PI * 7.5);
-    return Math.PI * (0.342 + wisps + 0.014 * au * au);
-  };
+  const span = bangsSpanForStyle(style);
 
   for (let iv = 0; iv <= totalRings; iv++) {
     const isHem = iv === totalRings;
@@ -1209,10 +1222,9 @@ function createBangsMesh(
     for (let iu = 0; iu <= uSegs; iu++) {
       const u = (iu / uSegs) * 2 - 1; // -1 (+X) .. 0 (+Z) .. +1 (-X)
       const au = Math.abs(u);
-      const span = style === 'straight' || style === 'wispy' ? 0.36 : 0.42;
       const theta = Math.PI / 2 + u * (Math.PI * span);
       const phiTop = Math.PI * 0.1;
-      const phiBot = phiBottomForU(u);
+      const phiBot = bangsBottomPhi(style, u);
       const phi = phiTop + v * (phiBot - phiTop);
 
       // Deeply tucked inside haircap/head at top (v=0 -> r=0.91), emerging flush right at the
@@ -1247,11 +1259,87 @@ function createBangsMesh(
 
   const posArr = new Float32Array(positions);
   const idxArr = new Uint16Array(indices);
-  return {
+  const baseShell: MeshGeometryData = {
     positions: posArr,
     normals: computeSmoothNormals(posArr, idxArr),
     indices: idxArr,
   };
+
+  if (style !== 'spiky') {
+    return baseShell;
+  }
+
+  // Forward-spiking bangs: two dense layered rows of bold, full-length spikes gel'd
+  // mostly FORWARD (+Z) and slightly OUT/UP across the forehead cleanly above the brows!
+  const parts: MeshGeometryData[] = [baseShell];
+  // Lower main fringe row (11 bold gel'd-forward spikes)
+  const frontCount = 11;
+  for (let i = 0; i < frontCount; i++) {
+    const u = -0.86 + (i / (frontCount - 1)) * 1.72;
+    const au = Math.abs(u);
+    const theta = Math.PI / 2 + u * (Math.PI * 0.35);
+    const phi = Math.PI * (0.275 + 0.03 * au * au);
+    const sp = Math.sin(phi);
+    const cp = Math.cos(phi);
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const rootR = 0.945;
+    // Gel'd strongly FORWARD (+Z) and slightly UP/OUT with lively fan across the forehead
+    const dirX = ct * 0.62 + (i % 2 === 0 ? 0.08 : -0.08);
+    const dirY = 0.06 + (i % 3 === 1 ? 0.14 : -0.03) - au * 0.06;
+    const dirZ = st * 1.0 + 0.35;
+    const dLen = Math.hypot(dirX, dirY, dirZ) || 1;
+    const baseW = 0.105 - au * 0.016 + (i % 2) * 0.014;
+    const len = 0.34 - au * 0.065 + (i % 3 === 1 ? 0.045 : 0);
+    parts.push(
+      buildCurvedTuftGeometry(
+        [ct * sp * rootR, cp * rootR, st * sp * rootR],
+        [dirX / dLen, dirY / dLen, dirZ / dLen],
+        [0, 1, 0],
+        baseW,
+        baseW * 0.85,
+        len,
+        0.18,
+        4,
+        1,
+        true
+      )
+    );
+  }
+  // Upper staggered layer (9 bold gel'd-forward-and-up spikes bridging smoothly into the crown)
+  const upperCount = 9;
+  for (let i = 0; i < upperCount; i++) {
+    const u = -0.78 + (i / (upperCount - 1)) * 1.56;
+    const au = Math.abs(u);
+    const theta = Math.PI / 2 + u * (Math.PI * 0.35);
+    const phi = Math.PI * (0.215 + 0.025 * au * au);
+    const sp = Math.sin(phi);
+    const cp = Math.cos(phi);
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const rootR = 0.945;
+    const dirX = ct * 0.56 + (i % 2 === 0 ? -0.07 : 0.07);
+    const dirY = 0.28 + (i % 2) * 0.1 - au * 0.05;
+    const dirZ = st * 0.96 + 0.32;
+    const dLen = Math.hypot(dirX, dirY, dirZ) || 1;
+    const baseW = 0.102 - au * 0.014;
+    const len = 0.31 - au * 0.05 + (i % 2) * 0.035;
+    parts.push(
+      buildCurvedTuftGeometry(
+        [ct * sp * rootR, cp * rootR, st * sp * rootR],
+        [dirX / dLen, dirY / dLen, dirZ / dLen],
+        [0, 1, 0],
+        baseW,
+        baseW * 0.85,
+        len,
+        0.2,
+        4,
+        1,
+        true
+      )
+    );
+  }
+  return mergeMeshList(parts);
 }
 
 const longHairShellCache = new Map<string, MeshGeometryData>();
@@ -1590,12 +1678,14 @@ function buildCurvedTuftGeometry(
     const cx = origin[0] + nx * alongN + ux * alongU;
     const cy = origin[1] + ny * alongN + uy * alongU;
     const cz = origin[2] + nz * alongN + uz * alongU;
-    // Sharp taper for spikes; fuller soft tapered ribbon for messy tousled locks
-    const taper = pointed
-      ? Math.pow(1 - t * 0.92, 0.82)
-      : Math.max(0.32, 1 - 0.58 * t * t);
-    const rw = baseW * taper;
-    const rt = baseThick * taper;
+    // Sharp taper for spikes; full-bodied wide wedge swell (broad & plump through mid-body,
+    // cleanly beveled wedge tip) for messy locks!
+    const rw = pointed
+      ? baseW * Math.pow(1 - t * 0.92, 0.82)
+      : baseW * (0.85 + 0.34 * Math.sin(t * Math.PI * 0.88) - 0.45 * t * t);
+    const rt = pointed
+      ? baseThick * Math.pow(1 - t * 0.92, 0.82)
+      : baseThick * (0.82 + 0.32 * Math.sin(t * Math.PI * 0.85) - 0.52 * t * t);
     for (let ir = 0; ir <= radialSegs; ir++) {
       const a = (ir / radialSegs) * Math.PI * 2;
       const ca = Math.cos(a);
@@ -1642,15 +1732,16 @@ function buildCurvedTuftGeometry(
 }
 
 function createSpikyHairMesh(): MeshGeometryData {
-  // Single merged mesh: sculpted haircap + ~38 crisp smaller spikes distributed
-  // evenly across the ENTIRE scalp via a golden-angle Fibonacci spiral (1 draw call!).
+  // Single merged mesh: sculpted haircap + ~140 densely packed Fibonacci spikes covering
+  // nearly the entire scalp edge-to-edge — tallest and boldest on top of the crown,
+  // tapering cleanly smaller down the sides, temples, and nape (1 draw call!).
   const parts: MeshGeometryData[] = [createHairCapMesh(12, 24)];
-  const totalSphereSamples = 82;
+  const totalSphereSamples = 290;
   for (let i = 0; i < totalSphereSamples; i++) {
     const cosPhi = 1 - (2 * (i + 0.5)) / totalSphereSamples;
     const phi = Math.acos(Math.max(-1, Math.min(1, cosPhi)));
     const theta = (i * GOLDEN_ANGLE) % (Math.PI * 2);
-    const limit = hairCapMaxPhi(theta) - 0.045 * Math.PI;
+    const limit = hairCapMaxPhi(theta) - 0.018 * Math.PI;
     if (phi > limit) continue;
 
     const sinPhi = Math.sin(phi);
@@ -1658,16 +1749,22 @@ function createSpikyHairMesh(): MeshGeometryData {
     const ny = cosPhi;
     const nz = Math.sin(theta) * sinPhi;
 
-    // Slight natural sweep: crown spikes lift upward, side/back spikes sweep gently outward/back
-    const sx = -Math.sin(theta) * 0.25 + nx * 0.15;
-    const sy = 0.55 - 0.35 * (phi / Math.PI);
-    const sz = Math.cos(theta) * 0.25 - 0.2;
+    // Top-bias factor: 1.0 at crown (phi=0), tapering smoothly to ~0.22 at sides/nape
+    const topBias = Math.max(
+      0,
+      Math.min(1, Math.pow(Math.max(0, (cosPhi + 0.32) / 1.32), 1.35))
+    );
 
-    // Deterministic gentle length/width variation for lively organic silhouette
+    // Slight natural sweep: crown spikes lift boldly upward, side/back spikes sweep gently back
+    const sx = -Math.sin(theta) * 0.18 + nx * 0.1;
+    const sy = 0.65 - 0.3 * (phi / Math.PI);
+    const sz = Math.cos(theta) * 0.18 - 0.22;
+
     const jitter = ((i * 37) % 11) / 10; // 0..1
-    const baseR = 0.105 + jitter * 0.028;
-    const len = 0.21 + jitter * 0.07 + (1 - phi / Math.PI) * 0.04;
-    const rootR = 0.94;
+    // Generous overlapping base widths so spikes completely blanket the scalp with zero bare gaps!
+    const baseR = 0.095 + topBias * 0.048 + jitter * 0.016;
+    const len = 0.105 + topBias * 0.225 + jitter * (0.025 + topBias * 0.04);
+    const rootR = 0.935;
     parts.push(
       buildCurvedTuftGeometry(
         [nx * rootR, ny * rootR, nz * rootR],
@@ -1676,9 +1773,10 @@ function createSpikyHairMesh(): MeshGeometryData {
         baseR,
         baseR,
         len,
-        0.16,
-        5,
-        2
+        0.15,
+        4,
+        1,
+        true
       )
     );
   }
@@ -1686,16 +1784,16 @@ function createSpikyHairMesh(): MeshGeometryData {
 }
 
 function createMessyHairMesh(): MeshGeometryData {
-  // Single merged mesh: sculpted haircap + ~46 smaller, flattened, tousled hair locks
-  // evenly distributed via a golden-angle Fibonacci spiral and lying organically along
-  // the scalp with playful lifted tips (no giant puffs, 1 draw call!).
+  // Single merged mesh: sculpted haircap + ~130 densely overlapping full-bodied wide
+  // wedge locks covering the entire scalp seamlessly (sweeping tangentially along the
+  // head with chunky mid-body volume — tousled & full, NOT spiky! 1 draw call!).
   const parts: MeshGeometryData[] = [createHairCapMesh(12, 24)];
-  const totalSphereSamples = 96;
+  const totalSphereSamples = 270;
   for (let i = 0; i < totalSphereSamples; i++) {
     const cosPhi = 1 - (2 * (i + 0.5)) / totalSphereSamples;
     const phi = Math.acos(Math.max(-1, Math.min(1, cosPhi)));
     const theta = (i * GOLDEN_ANGLE) % (Math.PI * 2);
-    const limit = hairCapMaxPhi(theta) - 0.03 * Math.PI;
+    const limit = hairCapMaxPhi(theta) - 0.012 * Math.PI;
     if (phi > limit) continue;
 
     const sinPhi = Math.sin(phi);
@@ -1710,28 +1808,32 @@ function createMessyHairMesh(): MeshGeometryData {
     const eThX = -Math.sin(theta);
     const eThZ = Math.cos(theta);
 
-    // Deterministic tousled swirl angle so adjacent locks cross & ruffle naturally
-    const hash = Math.sin(i * 12.9898) * 43758.5453;
-    const frac = hash - Math.floor(hash); // 0..1
-    const swirl = (frac - 0.5) * 1.9; // ~±55 deg tousled sweep
+    // Deterministic tousled swirl angle so wide wedges shingle & cross organically
+    const hash = Math.sin(i * 12.9898 + 1.23) * 43758.5453;
+    const frac = hash - Math.floor(hash);
+    const hash2 = Math.sin(i * 78.233 + 4.56) * 19341.721;
+    const frac2 = hash2 - Math.floor(hash2);
+    const swirl = (frac - 0.5) * 2.0; // ~±57 deg tousled sweep
     const cs = Math.cos(swirl);
     const ss = Math.sin(swirl);
     const tanX = ePhiX * cs + eThX * ss;
     const tanY = ePhiY * cs;
     const tanZ = ePhiZ * cs + eThZ * ss;
 
-    // Soft tousled locks lying mostly tangential along the scalp with gently flicked tips (distinct from spiky!)
-    const lift = 0.28 + frac * 0.14;
+    // Hug the scalp closely (~82% tangential, ~18% lift) and curve gently BACK toward the head
+    // (negative bend!) so wedges wrap lushly around the silhouette instead of sticking out spiky!
+    const topBias = Math.max(0, Math.min(1, (cosPhi + 0.4) / 1.4));
+    const lift = 0.14 + topBias * 0.1 + frac2 * 0.08;
     const outX = tanX + nx * lift;
     const outY = tanY + ny * lift;
     const outZ = tanZ + nz * lift;
     const oLen = Math.hypot(outX, outY, outZ) || 1;
 
-    // Root smoothly inside scalp so soft overlapping locks ruffle naturally over the head
     const rootR = 0.96;
-    const width = 0.095 + frac * 0.025;
-    const thick = 0.055 + frac * 0.014;
-    const len = 0.2 + frac * 0.06;
+    // Full-bodied wide wedge proportions: broad width (0.14..0.18), plump thickness (0.068..0.086)
+    const width = 0.135 + frac * 0.045;
+    const thick = 0.066 + frac2 * 0.02;
+    const len = 0.22 + topBias * 0.06 + frac2 * 0.055;
     parts.push(
       buildCurvedTuftGeometry(
         [nx * rootR, ny * rootR, nz * rootR],
@@ -1740,8 +1842,8 @@ function createMessyHairMesh(): MeshGeometryData {
         width,
         thick,
         len,
-        0.24,
-        6,
+        -0.14,
+        4,
         2,
         false
       )
@@ -2160,16 +2262,97 @@ export function getCachedPrimitiveMesh(
 }
 
 /**
+ * Generates matching spikes covering the forehead bangs area when `hair === 'spiky'`
+ * and a bangs style is active so spikes flow seamlessly over the bangs without stopping
+ * at the forehead hairline.
+ */
+function buildBangsOverlaySpikes(
+  bangsStyle: NonNoneBangsStyle
+): MeshGeometryData[] {
+  const parts: MeshGeometryData[] = [];
+  const span = bangsSpanForStyle(bangsStyle);
+  const totalSphereSamples = 320;
+  for (let i = 0; i < totalSphereSamples; i++) {
+    const cosPhi = 1 - (2 * (i + 0.5)) / totalSphereSamples;
+    const phi = Math.acos(Math.max(-1, Math.min(1, cosPhi)));
+    const theta = (i * GOLDEN_ANGLE) % (Math.PI * 2);
+    // Normalize angle difference relative to front center (PI/2) into [-PI, PI]
+    let dTheta = theta - Math.PI / 2;
+    if (dTheta > Math.PI) dTheta -= Math.PI * 2;
+    if (dTheta < -Math.PI) dTheta += Math.PI * 2;
+    const u = dTheta / (Math.PI * span);
+    if (Math.abs(u) > 0.94) continue;
+
+    // Only place overlay spikes on the forehead bangs zone BELOW the normal haircap hairline
+    // and cleanly above the bangs bottom edge!
+    const capLim = hairCapMaxPhi(theta) - 0.025 * Math.PI;
+    const bangsLim = bangsBottomPhi(bangsStyle, u) - 0.025 * Math.PI;
+    if (phi <= capLim || phi > bangsLim) continue;
+
+    const sinPhi = Math.sin(phi);
+    const nx = Math.cos(theta) * sinPhi;
+    const ny = cosPhi;
+    const nz = Math.sin(theta) * sinPhi;
+
+    // Angle spikes naturally along the hair flow direction of each bangs style
+    // (full-length like the crown, NOT trimmed short like the sides!):
+    let dirX = nx * 0.55;
+    let dirY = ny * 0.22 - 0.52;
+    let dirZ = nz * 0.92 + 0.28;
+    let sweepAxis: [number, number, number] = [0, -1, 0.35];
+
+    if (bangsStyle === 'side') {
+      // Diagonal sweep from right temple (+X, u=-1) across forehead toward left (-X, u=+1)
+      dirX = -0.72 + nx * 0.25;
+      dirY = -0.34 + ny * 0.15;
+      dirZ = nz * 0.88 + 0.24;
+      sweepAxis = [-0.8, -0.5, 0.2];
+    } else if (bangsStyle === 'curtain') {
+      // Parted at center: flows outward away from center part toward each temple & downward
+      const outSign = nx >= 0 ? 1 : -1;
+      dirX = outSign * 0.62 + nx * 0.35;
+      dirY = -0.46 + ny * 0.15;
+      dirZ = nz * 0.84 + 0.2;
+      sweepAxis = [outSign * 0.7, -0.65, 0.15];
+    }
+    const dLen = Math.hypot(dirX, dirY, dirZ) || 1;
+
+    const jitter = ((i * 37) % 11) / 10;
+    const au = Math.abs(u);
+    const baseR = 0.108 - au * 0.014 + jitter * 0.022;
+    const len = 0.25 - au * 0.035 + jitter * 0.055;
+    const rootR = 0.94;
+    parts.push(
+      buildCurvedTuftGeometry(
+        [nx * rootR, ny * rootR, nz * rootR],
+        [dirX / dLen, dirY / dLen, dirZ / dLen],
+        sweepAxis,
+        baseR,
+        baseR * 0.88,
+        len,
+        0.16,
+        4,
+        1,
+        true
+      )
+    );
+  }
+  return parts;
+}
+
+/**
  * Merges a bangs mesh directly into a hair crown/shell mesh so the entire
  * hairstyle + bangs renders in ONE single draw call (cached via WeakMap
- * for zero GC overhead during talking/expression updates).
+ * for zero GC overhead during talking/expression updates). When `extendSpikes`
+ * is true (`hair === 'spiky'`), spikes continue seamlessly across the bangs zone.
  */
 export function mergeHairWithBangs(
   baseGeometry: MeshGeometryData,
-  bangsStyle: 'straight' | 'side' | 'curtain' | 'wispy',
-  bangsRadiusScale = 1.0
+  bangsStyle: NonNoneBangsStyle,
+  bangsRadiusScale = 1.0,
+  extendSpikes = false
 ): MeshGeometryData {
-  const key = `${bangsStyle}:${bangsRadiusScale.toFixed(3)}`;
+  const key = `${bangsStyle}:${bangsRadiusScale.toFixed(3)}:${extendSpikes ? 1 : 0}`;
   let inner = mergedBangsCache.get(baseGeometry);
   if (!inner) {
     inner = new Map();
@@ -2191,7 +2374,11 @@ export function mergeHairWithBangs(
       indices: bangsMesh.indices,
     };
   }
-  const merged = mergeMeshList([baseGeometry, scaledBangs]);
+  const toMerge: MeshGeometryData[] = [baseGeometry, scaledBangs];
+  if (extendSpikes && bangsStyle !== 'spiky') {
+    toMerge.push(...buildBangsOverlaySpikes(bangsStyle));
+  }
+  const merged = mergeMeshList(toMerge);
   inner.set(key, merged);
   return merged;
 }
@@ -2223,6 +2410,7 @@ export const ALL_AVATAR_PRIMITIVE_SHAPES: readonly AvatarPrimitiveShape[] = [
   'bangs_side',
   'bangs_curtain',
   'bangs_wispy',
+  'bangs_spiky',
 ];
 
 /**
@@ -2294,5 +2482,7 @@ export function createAvatarPrimitiveMesh(
       return createBangsMesh('curtain', 20, 7);
     case 'bangs_wispy':
       return createBangsMesh('wispy', 24, 7);
+    case 'bangs_spiky':
+      return createBangsMesh('spiky', 20, 6);
   }
 }
