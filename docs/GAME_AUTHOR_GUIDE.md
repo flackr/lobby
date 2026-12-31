@@ -346,11 +346,14 @@ avatarCtrl.headGroup.quaternion.copy(remoteHeadQuat);
 // Animate mouth & moustache live from voice chat (updates face meshes only):
 avatarCtrl.setAudioLevel(voiceLevel);
 
+// Smoothly fade nearby players out without sorting glitches or face resets:
+avatarCtrl.setOpacity(distanceAlpha);
+
 // Clean up materials when the player leaves:
 avatarCtrl.dispose();
 ```
 
-For non-Three.js engines (Babylon, PlayCanvas, custom WebGL), call `lobby.buildAvatarParts(avatar, preferredColor, { mouthOpen, blink })` to receive the flat array of low-poly primitives (`shape`, `group`, `position`, `rotation`, `scale`, `color`, `roughness`). The stored `avatar` schema is versioned (`{ type: 'parametric', version: 1, ... }`) and the controller interface (`group`, `headGroup`, `bodyGroup`, `setExpression`, `setAudioLevel`, `update`, `dispose`) is designed so future formats such as `.vrm` can plug into the same API.
+For non-Three.js engines (Babylon, PlayCanvas, custom WebGL), call `lobby.buildAvatarParts(avatar, preferredColor, { mouthOpen, blink })` to receive the flat array of low-poly primitives (`shape`, `group`, `position`, `rotation`, `scale`, `color`, `roughness`). The stored `avatar` schema is versioned (`{ type: 'parametric', version: 1, ... }`) and the controller interface (`group`, `headGroup`, `bodyGroup`, `setExpression`, `setAudioLevel`, `setOpacity`, `update`, `dispose`) is designed so future formats such as `.vrm` can plug into the same API.
 
 ---
 

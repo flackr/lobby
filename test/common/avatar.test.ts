@@ -621,4 +621,93 @@ describe('parametric avatar model and builders', () => {
     expect(createdBuffers.length).toBeGreaterThan(0);
     ctrl.dispose();
   });
+
+  test('createThreeAvatar orders outer shells before head-main for Three.js transparent sorting and preserves opacity across face updates', () => {
+    const { THREE: baseThree } = createMockThree();
+    let nextObjectId = 1;
+    const objectIds = new WeakMap<object, number>();
+
+    class IdTrackedMesh extends baseThree.Mesh {
+      id: number;
+      constructor(geo: ThreeDisposableLike, mat: ThreeMeshLike['material']) {
+        super(geo, mat);
+        this.id = nextObjectId++;
+        objectIds.set(this, this.id);
+      }
+    }
+
+    const THREE: ThreeNamespaceLike = {
+      ...baseThree,
+      Mesh: IdTrackedMesh,
+    };
+
+    const avatar = {
+      ...createDefaultAvatar(),
+      hair: 'short' as const,
+      beard: 'short' as const,
+      glasses: 'square' as const,
+      mouth: 'smile' as const,
+    };
+    const ctrl = createThreeAvatar(THREE, avatar, { preferredColor: '#3b82f6' });
+
+    const findMesh = (obj: ThreeObject3DLike, id: string): ThreeMeshLike | null => {
+      if (obj.name === id) return obj as ThreeMeshLike;
+      for (const child of obj.children) {
+        const found = findMesh(child, id);
+        if (found) return found;
+      }
+      return null;
+    };
+
+    // Three.js reversePainterSortStable breaks equal-Z ties with `b.id - a.id`
+    // (higher ID draws first, lower ID draws on top). Co-located outer shells
+    // (`hair-cap`, `beard-short`) must have LOWER IDs than `head-main` so they
+    // always render OVER `head-main` when transparent.
+    const headMesh = findMesh(ctrl.headGroup, 'head-main')!;
+    const hairMesh = findMesh(ctrl.headGroup, 'hair-cap')!;
+    const beardMesh = findMesh(ctrl.headGroup, 'beard-short-jaw')!;
+    expect(objectIds.get(hairMesh)!).toBeLessThan(objectIds.get(headMesh)!);
+    expect(objectIds.get(beardMesh)!).toBeLessThan(objectIds.get(headMesh)!);
+
+    // Externally mutated transparency (e.g. a game traversing avatar.group)
+    // is preserved when setAudioLevel() rebuilds face meshes.
+    const collectMeshes = (obj: ThreeObject3DLike): ThreeMeshLike[] => {
+      const out: ThreeMeshLike[] = [];
+      if ('material' in obj) out.push(obj as ThreeMeshLike);
+      for (const child of obj.children) out.push(...collectMeshes(child));
+      return out;
+    };
+    for (const m of collectMeshes(ctrl.group)) {
+      m.material.transparent = true;
+      m.material.opacity = 0.45;
+      m.material.depthWrite = false;
+    }
+    ctrl.setAudioLevel(0.75);
+    const openMouth = findMesh(ctrl.headGroup, 'mouth-open')!;
+    expect(openMouth.material.transparent).toBe(true);
+    expect(openMouth.material.opacity).toBeCloseTo(0.45);
+    expect(openMouth.material.depthWrite).toBe(false);
+
+    // First-class setOpacity() updates all parts with depthWrite=true and
+    // persists across setAudioLevel() / setExpression() / update().
+    ctrl.setOpacity(0.6);
+    for (const m of collectMeshes(ctrl.group)) {
+      expect(m.material.transparent).toBe(true);
+      expect(m.material.opacity).toBeCloseTo(0.6);
+      expect(m.material.depthWrite).toBe(true);
+    }
+    ctrl.setAudioLevel(0.0);
+    const smileMouth = findMesh(ctrl.headGroup, 'mouth-smile')!;
+    expect(smileMouth.material.transparent).toBe(true);
+    expect(smileMouth.material.opacity).toBeCloseTo(0.6);
+    expect(smileMouth.material.depthWrite).toBe(true);
+
+    ctrl.setOpacity(1);
+    for (const m of collectMeshes(ctrl.group)) {
+      expect(m.material.transparent).toBe(false);
+      expect(m.material.opacity).toBe(1);
+      expect(m.material.depthWrite).toBe(true);
+    }
+    ctrl.dispose();
+  });
 });

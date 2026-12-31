@@ -41,16 +41,25 @@ export interface ThreeBufferGeometryLike extends ThreeDisposableLike {
   computeBoundingSphere?: () => unknown;
 }
 
+export interface ThreeMaterialLike extends ThreeDisposableLike {
+  color?: { set(hex: string): unknown };
+  transparent?: boolean;
+  opacity?: number;
+  depthWrite?: boolean;
+  needsUpdate?: boolean;
+}
+
 export interface ThreeMeshLike extends ThreeObject3DLike {
   geometry: ThreeDisposableLike;
-  material: ThreeDisposableLike & {
-    color?: { set(hex: string): unknown };
-  };
+  material: ThreeMaterialLike;
 }
 
 export interface ThreeNamespaceLike {
   Group: new () => ThreeObject3DLike;
-  Mesh: new (geometry: ThreeDisposableLike, material: ThreeDisposableLike) => ThreeMeshLike;
+  Mesh: new (
+    geometry: ThreeDisposableLike,
+    material: ThreeMaterialLike
+  ) => ThreeMeshLike;
   BufferGeometry?: new () => ThreeBufferGeometryLike;
   BufferAttribute?: new (
     array: Float32Array | Uint16Array,
@@ -105,12 +114,18 @@ export interface ThreeNamespaceLike {
     metalness?: number;
     emissive?: string;
     emissiveIntensity?: number;
-  }) => ThreeDisposableLike;
+    transparent?: boolean;
+    opacity?: number;
+    depthWrite?: boolean;
+  }) => ThreeMaterialLike;
   MeshLambertMaterial?: new (params: {
     color: string;
     emissive?: string;
     emissiveIntensity?: number;
-  }) => ThreeDisposableLike;
+    transparent?: boolean;
+    opacity?: number;
+    depthWrite?: boolean;
+  }) => ThreeMaterialLike;
 }
 
 export interface CreateThreeAvatarOptions {
@@ -120,6 +135,8 @@ export interface CreateThreeAvatarOptions {
   lowPowerMaterial?: boolean;
   /** Uniform scale multiplier for the returned root group (default `1`). */
   scale?: number;
+  /** Initial opacity in `[0, 1]` (default `1`, opaque). */
+  opacity?: number;
 }
 
 export interface ThreeAvatarController<TGroup extends ThreeObject3DLike = ThreeObject3DLike> {
@@ -132,6 +149,8 @@ export interface ThreeAvatarController<TGroup extends ThreeObject3DLike = ThreeO
   update(avatar?: AvatarConfig | null, preferredColor?: string | null): void;
   setExpression(expression: AvatarExpression): void;
   setAudioLevel(level: number): void;
+  /** Set uniform opacity in `[0, 1]` across all avatar parts (preserved across talking/expression updates). */
+  setOpacity(opacity: number): void;
   dispose(): void;
 }
 
@@ -299,19 +318,53 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
   let currentAvatar: AvatarConfig | null = avatar ?? null;
   let currentColor: string | null = options.preferredColor ?? null;
   let currentExpr: AvatarExpression = { ...(options.expression ?? {}) };
+  let opacityControlled = options.opacity !== undefined;
+  let currentOpacity =
+    options.opacity !== undefined && Number.isFinite(options.opacity)
+      ? Math.max(0, Math.min(1, options.opacity))
+      : 1;
   let neckPivotY = 0;
 
-  let staticMaterials: ThreeDisposableLike[] = [];
-  let faceMaterials: ThreeDisposableLike[] = [];
+  let staticMaterials: ThreeMaterialLike[] = [];
+  let faceMaterials: ThreeMaterialLike[] = [];
+
+  interface MaterialTransparencyState {
+    transparent?: boolean;
+    opacity?: number;
+    depthWrite?: boolean;
+  }
+
+  const applyOpacityToMaterial = (
+    mat: ThreeMaterialLike,
+    opacity: number
+  ): void => {
+    const nextTransparent = opacity < 0.999;
+    const transparentChanged = Boolean(mat.transparent) !== nextTransparent;
+    mat.transparent = nextTransparent;
+    mat.opacity = opacity;
+    // Keep depthWrite enabled while fading so transparent scene surfaces behind
+    // the avatar (such as water) do not slice through the avatar and inner
+    // hidden geometry (such as the neck inside the torso) stays occluded.
+    mat.depthWrite = true;
+    if (transparentChanged) {
+      mat.needsUpdate = true;
+    }
+  };
 
   const createMeshForPart = (
     part: AvatarMeshPart,
     yOffset: number,
-    materialBucket: ThreeDisposableLike[]
+    materialBucket: ThreeMaterialLike[],
+    inheritedTransparency?: MaterialTransparencyState
   ): ThreeMeshLike => {
     const geo = getUnitGeometry(THREE, part.shape);
     const useLambert =
       options.lowPowerMaterial || !THREE.MeshStandardMaterial;
+    const fadeParams: MaterialTransparencyState = opacityControlled
+      ? currentOpacity < 0.999
+        ? { transparent: true, opacity: currentOpacity, depthWrite: true }
+        : {}
+      : inheritedTransparency ?? {};
     const mat =
       useLambert && THREE.MeshLambertMaterial
         ? new THREE.MeshLambertMaterial({
@@ -319,6 +372,7 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
             ...(part.emissive
               ? { emissive: part.color, emissiveIntensity: part.emissive }
               : {}),
+            ...fadeParams,
           })
         : new THREE.MeshStandardMaterial!({
             color: part.color,
@@ -327,7 +381,17 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
             ...(part.emissive
               ? { emissive: part.color, emissiveIntensity: part.emissive }
               : {}),
+            ...fadeParams,
           });
+    if (fadeParams.transparent !== undefined) {
+      mat.transparent = fadeParams.transparent;
+    }
+    if (fadeParams.opacity !== undefined) {
+      mat.opacity = fadeParams.opacity;
+    }
+    if (fadeParams.depthWrite !== undefined) {
+      mat.depthWrite = fadeParams.depthWrite;
+    }
     materialBucket.push(mat);
     const mesh = new THREE.Mesh(geo, mat);
     mesh.name = part.id;
@@ -363,6 +427,19 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
     return mesh;
   };
 
+  const snapshotExternalTransparency = ():
+    | MaterialTransparencyState
+    | undefined => {
+    if (opacityControlled) return undefined;
+    const sample = faceMaterials[0] ?? staticMaterials[0];
+    if (!sample) return undefined;
+    const state: MaterialTransparencyState = {};
+    if (sample.transparent !== undefined) state.transparent = sample.transparent;
+    if (sample.opacity !== undefined) state.opacity = sample.opacity;
+    if (sample.depthWrite !== undefined) state.depthWrite = sample.depthWrite;
+    return Object.keys(state).length > 0 ? state : undefined;
+  };
+
   const clearFace = () => {
     for (const child of [...faceGroup.children]) {
       faceGroup.remove(child);
@@ -389,17 +466,25 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
   };
 
   const rebuildFaceOnly = () => {
+    const inherited = snapshotExternalTransparency();
     clearFace();
     const parts = buildAvatarParts(currentAvatar, currentColor, currentExpr);
-    for (const part of parts) {
+    // Iterate in reverse (outermost -> innermost) so Three.js's transparent sort
+    // (`reversePainterSortStable`, which breaks equal-Z ties via `b.id - a.id`,
+    // drawing higher IDs first) renders inner layers before outer layers.
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const part = parts[i];
       const grp = part.group ?? classifyAvatarPartGroup(part.id);
       if (grp === 'face') {
-        faceGroup.add(createMeshForPart(part, neckPivotY, faceMaterials));
+        faceGroup.add(
+          createMeshForPart(part, neckPivotY, faceMaterials, inherited)
+        );
       }
     }
   };
 
   const rebuildAll = () => {
+    const inherited = snapshotExternalTransparency();
     clearStatic();
     clearFace();
     const resolved = resolveAvatar(currentAvatar, currentColor);
@@ -407,14 +492,26 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
     headGroup.position.set(0, neckPivotY, 0);
 
     const parts = buildAvatarParts(currentAvatar, currentColor, currentExpr);
-    for (const part of parts) {
+    // Create outer layers (hat, glasses, haircap, beard, front facial features)
+    // BEFORE inner core layers (head-main, neck). In Three.js's transparent
+    // render list (`reversePainterSortStable`), equal-Z meshes such as
+    // `head-main` and `hair-cap` break ties via `b.id - a.id` (higher Object3D
+    // id draws first, lower id draws on top). Giving outer shells lower IDs
+    // guarantees `hair-cap` and `beard` always render over `head-main` when
+    // transparent, and also draws outer shells first for early-Z when opaque.
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const part = parts[i];
       const grp = part.group ?? classifyAvatarPartGroup(part.id);
       if (grp === 'body') {
-        bodyGroup.add(createMeshForPart(part, 0, staticMaterials));
+        bodyGroup.add(createMeshForPart(part, 0, staticMaterials, inherited));
       } else if (grp === 'face') {
-        faceGroup.add(createMeshForPart(part, neckPivotY, faceMaterials));
+        faceGroup.add(
+          createMeshForPart(part, neckPivotY, faceMaterials, inherited)
+        );
       } else {
-        headGroup.add(createMeshForPart(part, neckPivotY, staticMaterials));
+        headGroup.add(
+          createMeshForPart(part, neckPivotY, staticMaterials, inherited)
+        );
       }
     }
   };
@@ -446,6 +543,23 @@ export function createThreeAvatar<TGroup extends ThreeObject3DLike = ThreeObject
       }
       currentExpr = { ...currentExpr, mouthOpen: clamped };
       rebuildFaceOnly();
+    },
+    setOpacity(opacity) {
+      const clamped = Math.max(
+        0,
+        Math.min(1, Number.isFinite(opacity) ? opacity : 1)
+      );
+      opacityControlled = true;
+      if (Math.abs(currentOpacity - clamped) < 0.001) {
+        return;
+      }
+      currentOpacity = clamped;
+      for (const mat of staticMaterials) {
+        applyOpacityToMaterial(mat, currentOpacity);
+      }
+      for (const mat of faceMaterials) {
+        applyOpacityToMaterial(mat, currentOpacity);
+      }
     },
     dispose() {
       clearFace();
