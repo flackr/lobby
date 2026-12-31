@@ -44,6 +44,17 @@ import {
 
 // Default backlog size for http server listen calls.
 const BACKLOG = 511;
+const SPA_ROUTES = new Set([
+  '/',
+  '/login',
+  '/register',
+  '/guest',
+  '/profile',
+  '/sessions',
+  '/avatar',
+  '/friends',
+  '/authorize',
+]);
 
 type MailOptions = {
   from: string;
@@ -1867,9 +1878,16 @@ export class Server {
       res.writeHead(404, headers);
       res.end();
     } else if (res instanceof http.ServerResponse) {
-      // If the request doesn't match any dynamic URL,
-      // serve the public folder.
+      // If the request doesn't match any dynamic URL, serve static files from dist/.
+      // Known SPA full-path routes serve /index.html directly (200 OK, no trailing-slash redirect).
       // Note this only works with the real server, not the mock interface.
+      const normalizedPath =
+        reqPath.length > 1 && reqPath.endsWith('/')
+          ? reqPath.slice(0, -1)
+          : reqPath;
+      if (req.method === 'GET' && SPA_ROUTES.has(normalizedPath)) {
+        req.url = '/index.html';
+      }
       this.#serve(req, res, finalhandler(req, res));
     } else {
       res.writeHead(404, headers);

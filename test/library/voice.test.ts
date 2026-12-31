@@ -229,7 +229,7 @@ async function authenticateUser(
     scopes: ['profile', 'rooms'],
   });
   const params = new URL(
-    authReq.url.replace('/#authorize?', '/authorize?')
+    authReq.url
   ).searchParams;
   const approve = await uiClient.fetch(`${address}/api/auth/authorize`, {
     method: 'POST',

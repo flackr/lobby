@@ -108,11 +108,11 @@ describe('SDK convenience auth helpers & chat example schema', () => {
         navigatedUrl = url;
       },
     });
-    expect(navigatedUrl).toContain('/#authorize?');
+    expect(navigatedUrl).toContain('/authorize?');
 
     // Simulate user approving on Lobby UI.
     const authParams = new URL(
-      navigatedUrl.replace('/#authorize?', '/authorize?')
+      navigatedUrl
     ).searchParams;
     expect(authParams.get('redirect_uri')).toBe(redirectUri);
     const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
@@ -198,7 +198,7 @@ describe('SDK convenience auth helpers & chat example schema', () => {
     expect(popupUrl).toContain('mode=popup');
 
     const authParams = new URL(
-      popupUrl.replace('/#authorize?', '/authorize?')
+      popupUrl
     ).searchParams;
     const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
@@ -283,7 +283,7 @@ describe('SDK convenience auth helpers & chat example schema', () => {
         },
       });
       const params = new URL(
-        navUrl.replace('/#authorize?', '/authorize?')
+        navUrl
       ).searchParams;
       const approveResp = await ui.fetch(`${address}/api/auth/authorize`, {
         method: 'POST',
@@ -414,7 +414,7 @@ describe('SDK convenience auth helpers & chat example schema', () => {
       },
     });
     const params = new URL(
-      authUrl.replace('/#authorize?', '/authorize?')
+      authUrl
     ).searchParams;
     const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
@@ -519,7 +519,7 @@ describe('SDK convenience auth helpers & chat example schema', () => {
         },
       });
       const params = new URL(
-        authUrl.replace('/#authorize?', '/authorize?')
+        authUrl
       ).searchParams;
       const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
         method: 'POST',
@@ -636,7 +636,7 @@ describe('SDK convenience auth helpers & chat example schema', () => {
       },
     });
     const params = new URL(
-      authUrl.replace('/#authorize?', '/authorize?')
+      authUrl
     ).searchParams;
     const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',

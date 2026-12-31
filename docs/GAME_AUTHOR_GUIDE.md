@@ -280,7 +280,7 @@ room.voice.disconnect();
 
 ## 6. Player Preferred Colour & Avatars (2D & 3D)
 
-Players can configure a **preferred colour** (validated `#rrggbb` hex) and a lightweight **parametric avatar** on their Lobby profile page (`#profile` -> **Edit Avatar**). Lobby automatically delivers both `preferredColor` and `avatar` to games for the local player and all room members:
+Players can configure a **preferred colour** (validated `#rrggbb` hex) and a lightweight **parametric avatar** on their Lobby profile page (`/profile` -> **Edit Avatar**). Lobby automatically delivers both `preferredColor` and `avatar` to games for the local player and all room members:
 
 ```js
 // Local player (after login / restoreSession):

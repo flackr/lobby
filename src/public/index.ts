@@ -56,11 +56,58 @@ let sessionFilter: 'all' | 'apps' | 'lobby' = 'all';
 let avatarEditorInstance: AvatarEditorInstance | null = null;
 let profileColorSaveTimer: number | null = null;
 
+type SpaRoute =
+  | 'login'
+  | 'register'
+  | 'guest'
+  | 'profile'
+  | 'sessions'
+  | 'avatar'
+  | 'friends'
+  | 'authorize';
+
+const SPA_ROUTES: ReadonlySet<string> = new Set<SpaRoute>([
+  'login',
+  'register',
+  'guest',
+  'profile',
+  'sessions',
+  'avatar',
+  'friends',
+  'authorize',
+]);
+
+const AUTH_FLOW_ROUTES: ReadonlySet<SpaRoute> = new Set<SpaRoute>([
+  'login',
+  'register',
+  'guest',
+  'authorize',
+]);
+
+function serializeAuthParams(req: PendingAuthRequest): string {
+  const params = new URLSearchParams({
+    redirect_uri: req.redirectUri,
+    scope: req.scope,
+    mode: req.mode,
+  });
+  if (req.baseUrl) params.set('base_url', req.baseUrl);
+  if (req.state) params.set('state', req.state);
+  if (req.codeChallenge) params.set('code_challenge', req.codeChallenge);
+  if (req.codeChallengeMethod) {
+    params.set('code_challenge_method', req.codeChallengeMethod);
+  }
+  return `?${params.toString()}`;
+}
+
 function parseAuthParams(): PendingAuthRequest | null {
   const hashParts = window.location.hash.split('?');
-  const params = new URLSearchParams(
-    hashParts.length > 1 ? hashParts[1] : window.location.search
-  );
+  const rawQuery =
+    window.location.search && window.location.search.length > 1
+      ? window.location.search
+      : hashParts.length > 1
+        ? hashParts[1]
+        : '';
+  const params = new URLSearchParams(rawQuery);
   const redirectUri = params.get('redirect_uri');
   if (!redirectUri) {
     return null;
@@ -74,6 +121,54 @@ function parseAuthParams(): PendingAuthRequest | null {
     codeChallengeMethod: params.get('code_challenge_method'),
     mode: params.get('mode') === 'popup' ? 'popup' : 'redirect',
   };
+}
+
+/**
+ * Upgrades legacy `/#route` or `/#authorize?params` hash URLs into clean full
+ * path URLs using `history.replaceState` so old bookmarks and cached SDKs keep working.
+ */
+function upgradeLegacyHashUrl(): boolean {
+  const rawHash = window.location.hash.replace(/^#\/?/, '');
+  if (!rawHash) return false;
+  const [routePart, hashQuery] = rawHash.split('?');
+  if (!SPA_ROUTES.has(routePart)) return false;
+  const search = hashQuery
+    ? `?${hashQuery}`
+    : window.location.search || '';
+  window.history.replaceState(null, '', `/${routePart}${search}`);
+  return true;
+}
+
+function getCurrentRoute(): SpaRoute {
+  const segment = window.location.pathname
+    .replace(/^\/+|\/+$/g, '')
+    .split('/')[0];
+  if (segment && SPA_ROUTES.has(segment)) {
+    return segment as SpaRoute;
+  }
+  return 'login';
+}
+
+function navigate(
+  route: SpaRoute,
+  options: { replace?: boolean; search?: string } = {}
+): void {
+  const search =
+    options.search !== undefined
+      ? options.search
+      : AUTH_FLOW_ROUTES.has(route) && pendingAuthRequest
+        ? serializeAuthParams(pendingAuthRequest)
+        : '';
+  const nextUrl = `/${route}${search}`;
+  const currentUrl = `${window.location.pathname}${window.location.search}`;
+  if (currentUrl !== nextUrl || window.location.hash) {
+    if (options.replace) {
+      window.history.replaceState(null, '', nextUrl);
+    } else {
+      window.history.pushState(null, '', nextUrl);
+    }
+  }
+  routeChangeHandler();
 }
 
 /**
@@ -256,7 +351,7 @@ function initProfileColorPicker() {
 async function renderProfileScreen() {
   const userInfo = await fetchCurrentUser();
   if (!userInfo) {
-    window.location.hash = '#login';
+    navigate('login', { replace: true });
     return;
   }
   const displayHeading = document.getElementById('profile-display-heading');
@@ -341,7 +436,7 @@ async function renderProfileScreen() {
 async function renderSessionsScreen() {
   const userInfo = await fetchCurrentUser();
   if (!userInfo) {
-    window.location.hash = '#login';
+    navigate('login', { replace: true });
     return;
   }
   const totalEl = document.getElementById('sessions-total-label');
@@ -391,7 +486,7 @@ async function renderAvatarScreen() {
   if (!isPreview) {
     const userInfo = await fetchCurrentUser();
     if (!userInfo) {
-      window.location.hash = '#login';
+      navigate('login', { replace: true });
       return;
     }
     avatar = userInfo.user.avatar ?? null;
@@ -414,7 +509,7 @@ async function renderAvatarScreen() {
     onCancel: standaloneMode
       ? undefined
       : () => {
-          window.location.hash = '#profile';
+          navigate('profile');
         },
     onSave: async (next: AvatarEditorState) => {
       if (standaloneMode) {
@@ -432,7 +527,7 @@ async function renderAvatarScreen() {
       if (!resp.ok) {
         throw new Error(await readErrorMessage(resp, 'Failed to save avatar.'));
       }
-      window.location.hash = '#profile';
+      navigate('profile');
     },
   });
 }
@@ -568,7 +663,7 @@ function renderSessionList(
       });
       if (resp.ok) {
         if (isCurrent) {
-          window.location.hash = '#login';
+          navigate('login', { replace: true });
         } else {
           await onRevoked();
         }
@@ -586,7 +681,7 @@ async function approvePendingAuthRequest(
   messageEl: HTMLElement | null
 ): Promise<boolean> {
   if (!pendingAuthRequest) {
-    window.location.hash = '#profile';
+    navigate('profile');
     return true;
   }
   const req = pendingAuthRequest;
@@ -657,7 +752,7 @@ async function renderAuthorizeScreen() {
   }
   const userInfo = await fetchCurrentUser();
   if (!userInfo) {
-    window.location.hash = '#login';
+    navigate('login', { replace: true });
     return;
   }
   const titleEl = document.getElementById('authorize-app-title');
@@ -721,20 +816,24 @@ function deliverAuthResult(
 
 function navigateAfterAuth() {
   if (pendingAuthRequest) {
-    window.location.hash = '#authorize';
+    navigate('authorize');
   } else {
-    window.location.hash = '#profile';
+    navigate('profile');
   }
 }
 
-function hashChangeHandler() {
-  const rawHash = window.location.hash.substring(1);
-  const hash = rawHash.split('?')[0];
-  if (hash !== 'avatar' && avatarEditorInstance) {
+function routeChangeHandler() {
+  upgradeLegacyHashUrl();
+  const parsedAuth = parseAuthParams();
+  if (parsedAuth) {
+    pendingAuthRequest = parsedAuth;
+  }
+  const route = getCurrentRoute();
+  if (route !== 'avatar' && avatarEditorInstance) {
     avatarEditorInstance.destroy();
     avatarEditorInstance = null;
   }
-  switch (hash) {
+  switch (route) {
     case 'register':
       showView('register-screen');
       break;
@@ -792,13 +891,46 @@ function initializeUI() {
 
   initProfileColorPicker();
 
+  upgradeLegacyHashUrl();
   const initialAuth = parseAuthParams();
   if (initialAuth) {
     pendingAuthRequest = initialAuth;
   }
 
-  hashChangeHandler();
-  window.addEventListener('hashchange', hashChangeHandler);
+  routeChangeHandler();
+  window.addEventListener('popstate', routeChangeHandler);
+  window.addEventListener('hashchange', routeChangeHandler);
+
+  // Intercept internal SPA `<a href="/...">` clicks so navigation uses History API
+  // without a full page reload while still supporting new-tab / modified clicks.
+  document.addEventListener('click', (event) => {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    const target = event.target as Element | null;
+    const anchor = target?.closest('a[href]') as HTMLAnchorElement | null;
+    if (!anchor || anchor.target === '_blank' || anchor.id === 'switch-account-link') {
+      return;
+    }
+    if (anchor.origin !== window.location.origin) {
+      return;
+    }
+    const seg = anchor.pathname.replace(/^\/+|\/+$/g, '');
+    if (!SPA_ROUTES.has(seg)) {
+      return;
+    }
+    event.preventDefault();
+    navigate(seg as SpaRoute, {
+      ...(anchor.search ? { search: anchor.search } : {}),
+    });
+  });
 
   const loginForm = document.querySelector(
     '#login-form'
@@ -889,7 +1021,7 @@ function initializeUI() {
         if (pendingAuthRequest) {
           await approvePendingAuthRequest(messageElement);
         } else {
-          window.location.hash = '#profile';
+          navigate('profile');
         }
       } finally {
         guestForm.classList.remove('loading');
@@ -900,39 +1032,39 @@ function initializeUI() {
 
   document.querySelector('#show-profile')?.addEventListener('click', (event) => {
     event.preventDefault();
-    window.location.hash = '#profile';
+    navigate('profile');
   });
   document.querySelector('#show-friends')?.addEventListener('click', (event) => {
     event.preventDefault();
-    window.location.hash = '#friends';
+    navigate('friends');
   });
   document.querySelector('#show-sessions')?.addEventListener('click', (event) => {
     event.preventDefault();
-    window.location.hash = '#sessions';
+    navigate('sessions');
   });
   document
     .querySelector('#manage-sessions-btn')
     ?.addEventListener('click', (event) => {
       event.preventDefault();
-      window.location.hash = '#sessions';
+      navigate('sessions');
     });
   document
     .querySelector('#sessions-back-btn')
     ?.addEventListener('click', (event) => {
       event.preventDefault();
-      window.location.hash = '#profile';
+      navigate('profile');
     });
   document
     .querySelector('#edit-avatar-btn')
     ?.addEventListener('click', (event) => {
       event.preventDefault();
-      window.location.hash = '#avatar';
+      navigate('avatar');
     });
   document
     .querySelector('#avatar-back-btn')
     ?.addEventListener('click', (event) => {
       event.preventDefault();
-      window.location.hash = '#profile';
+      navigate('profile');
     });
   document.querySelectorAll('.sessions-filter-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
@@ -992,14 +1124,14 @@ function initializeUI() {
     .querySelector('#authorize-test')
     ?.addEventListener('click', (event) => {
       event.preventDefault();
-      window.location.hash = '#authorize';
+      navigate('authorize');
     });
   document
     .querySelector('#logout-button')
     ?.addEventListener('click', async (event) => {
       event.preventDefault();
       await fetch('/api/logout', { method: 'POST' });
-      window.location.hash = '#login';
+      navigate('login');
     });
   document
     .querySelector('#authorize-button')
@@ -1013,12 +1145,12 @@ function initializeUI() {
     ?.addEventListener('click', async (event) => {
       event.preventDefault();
       await fetch('/api/logout', { method: 'POST' });
-      window.location.hash = '#login';
+      navigate('login');
     });
   document.querySelector('#deny-button')?.addEventListener('click', (event) => {
     event.preventDefault();
     if (!pendingAuthRequest) {
-      window.location.hash = '#profile';
+      navigate('profile');
       return;
     }
     const req = pendingAuthRequest;
@@ -1173,7 +1305,7 @@ async function loadAndRenderFriends() {
   const response = await fetch('/api/friends');
   if (!response.ok) {
     if (response.status === 401) {
-      window.location.hash = '#login';
+      navigate('login', { replace: true });
     }
     return;
   }

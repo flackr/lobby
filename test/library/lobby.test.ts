@@ -79,7 +79,7 @@ async function createAuthenticatedSdkPlayer(
     baseUrl,
     scopes: ['profile', 'rooms'],
   });
-  const parsedAuthUrl = new URL(url.replace('/#authorize?', '/authorize?'));
+  const parsedAuthUrl = new URL(url);
 
   const authResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
     method: 'POST',

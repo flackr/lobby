@@ -764,7 +764,7 @@ describe('scheduled maintenance cleanup & daily statistics', () => {
         scopes: ['profile', 'rooms'],
       });
       const params = new URL(
-        authReq.url.replace('/#authorize?', '/authorize?')
+        authReq.url
       ).searchParams;
       const approveResp = await activeGuestClient.fetch(
         `${address}/api/auth/authorize`,

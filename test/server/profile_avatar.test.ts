@@ -51,8 +51,8 @@ async function authorizeGameClient(
     scopes: ['profile', 'rooms'],
   });
   const parsed = new URL(url);
-  const hashQuery = parsed.hash.split('?')[1] || '';
-  const params = new URLSearchParams(hashQuery);
+  expect(parsed.pathname).toBe('/authorize');
+  const params = parsed.searchParams;
 
   const authResp = await browserClient.fetch(`${address}/api/auth/authorize`, {
     method: 'POST',

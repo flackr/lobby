@@ -65,7 +65,7 @@ Enable third-party games to authenticate players via redirect or popup without s
    - Accept `Authorization: Bearer <token>` in addition to `sessionid` cookie, enforcing scope & `base_url` restrictions on every endpoint.
    - Support guest sign-in directly inside the authorization flow.
 3. **Web UI wiring (`src/public/`):**
-   - Wire login, guest sign-in, session list & revoke, and the `#authorize` consent screen to support both redirect (`redirect_uri?code=...&state=...`) and popup (`window.opener.postMessage`).
+   - Wire login, guest sign-in, session list & revoke, and the `/authorize` consent screen to support both redirect (`redirect_uri?code=...&state=...`) and popup (`window.opener.postMessage`).
 
 ### Deterministic Test Targets
 - Full auth-code exchange flow (valid exchange, expired code via `clock.advanceBy(...)`, replay rejection, mismatched `redirect_uri` or PKCE verifier).
@@ -86,7 +86,7 @@ Implement unidirectional friendships, operator-configured `base_url` approval ti
    - Add `defaultBaseUrlApproval` (`'denied' | 'p2p_only' | 'persisted'`) to `ServerConfig` and `.env.template`.
 2. **Friends API (`src/server/friends.ts`):**
    - `GET /api/friends`, `POST /api/friends` (add friend by user ID/username), `DELETE /api/friends/:userId`.
-   - Wire the `#friends` UI screen in `src/public/index.ts`.
+   - Wire the `/friends` UI screen in `src/public/index.ts`.
 3. **Rooms API (`src/server/rooms.ts`):**
    - `POST /api/rooms`: resolve effective approval level for the token's `base_url` (explicit policy row or `defaultBaseUrlApproval`):
      - Reject with `403` if `'denied'`.

@@ -119,7 +119,7 @@ function el<K extends keyof HTMLElementTagNameMap>(
 
 /**
  * Mounts the interactive 3D + 2D parametric avatar editor into `container`.
- * Used both inside the Lobby `#avatar` screen and standalone `avatar-editor.html`.
+ * Used both inside the Lobby `/avatar` screen and standalone `avatar-editor.html`.
  */
 export function mountAvatarEditor(
   container: HTMLElement,

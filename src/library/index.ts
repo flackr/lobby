@@ -4794,7 +4794,7 @@ export class LobbyClient {
     }
 
     return {
-      url: `${this.#serverUrl}/#authorize?${params.toString()}`,
+      url: `${this.#serverUrl}/authorize?${params.toString()}`,
       redirectUri,
       codeVerifier,
       state,

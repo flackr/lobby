@@ -160,7 +160,7 @@ async function createPlayer(
     scopes: ['profile', 'rooms'],
   });
   const params = new URL(
-    authReq.url.replace('/#authorize?', '/authorize?')
+    authReq.url
   ).searchParams;
   const approveResp = await uiClient.fetch(`${address}/api/auth/authorize`, {
     method: 'POST',
@@ -798,7 +798,7 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
       scopes: ['profile', 'rooms'],
     });
     const params = new URL(
-      authReq.url.replace('/#authorize?', '/authorize?')
+      authReq.url
     ).searchParams;
     const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
@@ -982,7 +982,7 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
       scopes: ['profile', 'rooms'],
     });
     const params = new URL(
-      authReq.url.replace('/#authorize?', '/authorize?')
+      authReq.url
     ).searchParams;
     const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
@@ -1138,7 +1138,7 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
       scopes: ['profile', 'rooms'],
     });
     const params = new URL(
-      authReq.url.replace('/#authorize?', '/authorize?')
+      authReq.url
     ).searchParams;
     const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
@@ -1258,7 +1258,7 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
       scopes: ['profile', 'rooms'],
     });
     const aliceParams = new URL(
-      aliceAuth.url.replace('/#authorize?', '/authorize?')
+      aliceAuth.url
     ).searchParams;
     const aliceApprove = await uiAlice.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',
@@ -2900,7 +2900,7 @@ describe('Broadcaster WebRTC failure recovery, change caching & reconnect events
       scopes: ['profile', 'rooms'],
     });
     const params = new URL(
-      authReq.url.replace('/#authorize?', '/authorize?')
+      authReq.url
     ).searchParams;
     const approveResp = await uiBob.fetch(`${address}/api/auth/authorize`, {
       method: 'POST',

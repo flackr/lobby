@@ -60,7 +60,7 @@ Lobby separates **first-party account sessions** (on the Lobby web UI origin) fr
 Games hosted on external origins authenticate players without ever seeing the user's Lobby cookie or password:
 
 1. **Authorization Request:**
-   - **Primary flow (Redirect):** The game redirects the player to Lobby's authorization endpoint (`/#authorize` / `/oauth/authorize`) with `redirect_uri`, `scope`, `state`, and optional PKCE (`code_challenge`, `code_challenge_method=S256`).
+   - **Primary flow (Redirect):** The game redirects the player to Lobby's authorization endpoint (`/authorize`) with `redirect_uri`, `scope`, `state`, and optional PKCE (`code_challenge`, `code_challenge_method=S256`). (Legacy `/#authorize?...` URLs are automatically upgraded via `history.replaceState`.)
    - **Alternate flow (Popup + `postMessage`):** Games that want to avoid a full page reload can open the same authorization URL in a popup window; upon approval, Lobby sends the authorization code back to `window.opener` via `postMessage` targeting the validated `redirect_uri` origin.
 2. **Consent & Auth Code Issuance:**
    - The user approves the requested scopes (or signs in as a guest).
@@ -78,7 +78,7 @@ sequenceDiagram
     participant LobbyUI as Lobby UI (Redirect or Popup)
     participant API as Lobby Server
 
-    Game->>LobbyUI: Open /#authorize?redirect_uri=...&scope=profile+rooms&state=...
+    Game->>LobbyUI: Open /authorize?redirect_uri=...&scope=profile+rooms&state=...
     LobbyUI->>API: User logs in / consents (First-party cookie)
     API-->>LobbyUI: Issue short-lived auth_code (bound to user, base_url, scope)
     LobbyUI-->>Game: Redirect ?code=...&state=... (or window.opener.postMessage)

@@ -6,8 +6,8 @@
   <meta name="color-scheme" content="dark light">
   <title>Lobby</title>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="css/style.css" />
-  <script src="bundle.min.js" defer></script>
+  <link rel="stylesheet" href="/css/style.css" />
+  <script src="/bundle.min.js" defer></script>
   </head>
   <body class="min-h-screen flex items-center justify-center p-4">
 
@@ -63,7 +63,7 @@
                 </button>
               </form>
               <p class="text-center text-sm text-gray-400" style="margin-top: 1.5rem;">
-                Don't have an account? <a href="#register" class="font-medium">Sign Up</a>
+                Don't have an account? <a href="/register" class="font-medium">Sign Up</a>
               </p>
               <p id="login-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
             </div>
@@ -104,7 +104,7 @@
             </button>
           </form>
           <p class="text-center text-sm text-gray-400" style="margin-top: 1.5rem;">
-            Already have an account? <a href="#login" class="font-medium">Sign In</a>
+            Already have an account? <a href="/login" class="font-medium">Sign In</a>
           </p>
           <p id="register-message" class="text-center text-sm message" style="margin-top: 1rem;"></p>
         </div>
@@ -371,10 +371,10 @@
           </div>
 
           <p class="text-center text-sm text-gray-400" style="margin-top: 1.25rem; margin-bottom: 0;">
-            <a href="#login" id="switch-account-link">Use a different account</a>
+            <a href="/login" id="switch-account-link">Use a different account</a>
           </p>
           <p id="authorize-guest-upgrade-note" class="text-center text-xs text-gray-400 hidden" style="margin-top: 0.75rem; margin-bottom: 0;">
-            Signed in as a guest on this browser only. <a href="#profile" id="upgrade-account-link">Upgrade account</a> to use it on other devices.
+            Signed in as a guest on this browser only. <a href="/profile" id="upgrade-account-link">Upgrade account</a> to use it on other devices.
           </p>
         </div>
       </section>
