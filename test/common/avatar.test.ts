@@ -341,6 +341,30 @@ describe('parametric avatar model and builders', () => {
     );
     expect(spikyParts.find((p) => p.id === 'hair-spiky-shell')?.shape).toBe('hair_spiky');
 
+    // Spiky hair scales length, thickness, and inverse density with hairLength
+    const spikyShort = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'spiky', hairLength: 0 },
+      '#f6d7c3'
+    ).find((p) => p.id === 'hair-spiky-shell')!;
+    const spikyLong = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'spiky', hairLength: 1 },
+      '#f6d7c3'
+    ).find((p) => p.id === 'hair-spiky-shell')!;
+    expect(spikyShort.geometry).toBeDefined();
+    expect(spikyLong.geometry).toBeDefined();
+    // Shorter spikes are much more frequent (more triangles), longer spikes extend higher above crown
+    expect(spikyShort.geometry!.indices.length).toBeGreaterThan(
+      spikyLong.geometry!.indices.length
+    );
+    const maxY = (pos: Float32Array) => {
+      let m = -Infinity;
+      for (let i = 1; i < pos.length; i += 3) if (pos[i] > m) m = pos[i];
+      return m;
+    };
+    expect(maxY(spikyLong.geometry!.positions)).toBeGreaterThan(
+      maxY(spikyShort.geometry!.positions) + 0.15
+    );
+
     // Spiky hair with bangs extends spikes across the bangs zone, and spiky bangs merges cleanly
     const spikyWithStraightBangs = buildAvatarParts(
       { ...createDefaultAvatar(), hair: 'spiky', bangs: 'straight' },
@@ -354,15 +378,20 @@ describe('parametric avatar model and builders', () => {
     expect(spikyWithSpikyBangs.geometry).toBeDefined();
     expect(spikyWithSpikyBangs.geometry!.indices.length).toBeGreaterThan(0);
 
-    // Mohawk stays high on the forehead and sweeps back toward the nape
+    // Mohawk stays high on the forehead, sweeps back toward the nape, and scales height with hairLength
+    const mohawkShort = buildAvatarParts(
+      { ...createDefaultAvatar(), hair: 'mohawk', hairLength: 0, hairColor: '#ef4444' },
+      '#f6d7c3'
+    ).filter((p) => p.id.startsWith('hair-mohawk-'));
     const mohawkParts = buildAvatarParts(
-      { ...createDefaultAvatar(), hair: 'mohawk', hairColor: '#ef4444' },
+      { ...createDefaultAvatar(), hair: 'mohawk', hairLength: 1, hairColor: '#ef4444' },
       '#f6d7c3'
     );
     const mohawkSegments = mohawkParts.filter((p) =>
       p.id.startsWith('hair-mohawk-')
     );
     expect(mohawkSegments.length).toBeGreaterThan(4);
+    expect(mohawkSegments[0].scale[1]).toBeGreaterThan(mohawkShort[0].scale[1] * 2);
     // Frontmost segment must stay well above eye level (y > 0.55)
     expect(mohawkSegments[0].position[1]).toBeGreaterThan(0.55);
     // Backmost segment extends behind the head (z < -0.3)

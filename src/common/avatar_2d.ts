@@ -412,18 +412,21 @@ export function renderAvatar2D(
       ctx.fill();
     }
   } else if (r.hair === 'spiky') {
-    // Dense back layer of overlapping spikes: tallest on top, tapering neatly smaller on sides
+    // Dense back layer of overlapping spikes scaling with hairLength:
+    // shorter = more frequent/finer/shorter; longer = fewer/thicker/taller!
     ctx.fillStyle = hairDark;
-    const backCount = 19;
+    const backCount = Math.round(25 - hairLen * 13); // 25 (short) -> 19 (med) -> 12 (long)
+    const wMul = 0.72 + hairLen * 0.68;
+    const lMul = 0.6 + hairLen * 0.88;
     for (let i = 0; i < backCount; i++) {
-      const u = i / (backCount - 1);
+      const u = i / Math.max(1, backCount - 1);
       const ang = Math.PI * (0.98 - u * 0.96);
       const topBias = Math.pow(Math.max(0, Math.sin(ang)), 1.3);
       const sx = Math.cos(ang) * rx * 1.02;
       const sy = headCy - Math.sin(ang) * ry * 1.0;
       const rot = Math.PI / 2 - ang + ((i % 2) * 2 - 1) * 0.06;
-      const baseW = s * (0.024 + topBias * 0.014);
-      const len = s * (0.04 + topBias * 0.058 + (i % 3) * 0.006 * topBias);
+      const baseW = s * (0.022 + topBias * 0.013) * wMul;
+      const len = s * (0.038 + topBias * 0.056 + (i % 3) * 0.006 * topBias) * lMul;
       ctx.save();
       ctx.translate(cx + sx, sy);
       ctx.rotate(rot);
@@ -580,22 +583,22 @@ export function renderAvatar2D(
       stubGrad.addColorStop(1, mixHexColors(r.headColor, fhColor, 0.44));
       ctx.fillStyle = stubGrad;
       ctx.beginPath();
-      ctx.moveTo(cx - rx * 1.05, headCy + ry * 0.02);
+      ctx.moveTo(cx - rx * 1.05, headCy + ry * 0.04);
       ctx.bezierCurveTo(
         cx - rx * 0.86,
-        headCy + ry * 0.46,
+        headCy + ry * 0.49,
         cx - rx * 0.42,
-        headCy + ry * 0.52,
+        headCy + ry * 0.56,
         cx,
-        headCy + ry * 0.52
+        headCy + ry * 0.56
       );
       ctx.bezierCurveTo(
         cx + rx * 0.42,
-        headCy + ry * 0.52,
+        headCy + ry * 0.56,
         cx + rx * 0.86,
-        headCy + ry * 0.46,
+        headCy + ry * 0.49,
         cx + rx * 1.05,
-        headCy + ry * 0.02
+        headCy + ry * 0.04
       );
       ctx.lineTo(cx + rx * 1.1, headCy + ry * 1.2);
       ctx.lineTo(cx - rx * 1.1, headCy + ry * 1.2);
@@ -607,9 +610,9 @@ export function renderAvatar2D(
       ctx.beginPath();
       ctx.ellipse(
         cx,
-        headCy + ry * 0.8,
-        rx * 0.34,
-        ry * 0.27,
+        headCy + ry * 0.83,
+        rx * 0.33,
+        ry * 0.24,
         0,
         0,
         Math.PI * 2
@@ -618,7 +621,7 @@ export function renderAvatar2D(
     } else if (r.beard === 'short') {
       ctx.fillStyle = fhColor;
       ctx.beginPath();
-      ctx.moveTo(cx - rx * 0.99, headCy + ry * 0.02);
+      ctx.moveTo(cx - rx * 0.99, headCy + ry * 0.04);
       ctx.bezierCurveTo(
         cx - rx * 1.02,
         headCy + ry * 0.92,
@@ -633,24 +636,24 @@ export function renderAvatar2D(
         cx + rx * 1.02,
         headCy + ry * 0.92,
         cx + rx * 0.99,
-        headCy + ry * 0.02
+        headCy + ry * 0.04
       );
       // Contoured cheek line dipping neatly from sideburns down below the mouth
       ctx.bezierCurveTo(
         cx + rx * 0.82,
-        headCy + ry * 0.52,
+        headCy + ry * 0.55,
         cx + rx * 0.44,
-        headCy + ry * 0.62,
+        headCy + ry * 0.66,
         cx,
-        headCy + ry * 0.62
+        headCy + ry * 0.66
       );
       ctx.bezierCurveTo(
         cx - rx * 0.44,
-        headCy + ry * 0.62,
+        headCy + ry * 0.66,
         cx - rx * 0.82,
-        headCy + ry * 0.52,
+        headCy + ry * 0.55,
         cx - rx * 0.99,
-        headCy + ry * 0.02
+        headCy + ry * 0.04
       );
       ctx.closePath();
       ctx.fill();
@@ -692,17 +695,17 @@ export function renderAvatar2D(
       );
       ctx.bezierCurveTo(
         cx + rx * 0.82,
-        headCy + ry * 0.48,
+        headCy + ry * 0.52,
         cx + rx * 0.44,
-        headCy + ry * 0.6,
+        headCy + ry * 0.65,
         cx,
-        headCy + ry * 0.6
+        headCy + ry * 0.65
       );
       ctx.bezierCurveTo(
         cx - rx * 0.44,
-        headCy + ry * 0.6,
+        headCy + ry * 0.65,
         cx - rx * 0.82,
-        headCy + ry * 0.48,
+        headCy + ry * 0.52,
         cx - rx * 1.03,
         headCy + ry * 0.0
       );
@@ -896,7 +899,7 @@ export function renderAvatar2D(
 
   // Mouth (ALWAYS black; animatable for talking head!)
   if (r.mouth !== 'none') {
-    const mouthY = headCy + ry * 0.35;
+    const mouthY = headCy + ry * 0.41;
     ctx.strokeStyle = MOUTH_BLACK_COLOR;
     ctx.fillStyle = MOUTH_BLACK_COLOR;
     ctx.lineCap = 'round';
@@ -976,7 +979,7 @@ export function renderAvatar2D(
       mouthOpen * s * 0.02 + (r.mouth === 'open' && mouthOpen <= 0.06 ? s * 0.008 : 0);
     const smileLift = r.mouth === 'smile' && mouthOpen < 0.2 ? s * 0.012 : 0;
     const spread = 1 + mouthOpen * 0.1;
-    const stacheY = headCy + ry * 0.19 - lipLift;
+    const stacheY = headCy + ry * 0.25 - lipLift;
     const fhColor = r.facialHairColor;
     ctx.strokeStyle = fhColor;
     ctx.fillStyle = fhColor;
@@ -1017,7 +1020,7 @@ export function renderAvatar2D(
       // Thick moustache sweeping down around both sides of the mouth to connect into the beard!
       ctx.lineWidth = Math.max(4, s * 0.048);
       ctx.beginPath();
-      ctx.moveTo(cx - s * 0.104 * spread, headCy + ry * 0.68);
+      ctx.moveTo(cx - s * 0.104 * spread, headCy + ry * 0.73);
       ctx.quadraticCurveTo(
         cx - s * 0.112 * spread,
         stacheY + s * 0.01,
@@ -1028,7 +1031,7 @@ export function renderAvatar2D(
         cx + s * 0.112 * spread,
         stacheY + s * 0.01,
         cx + s * 0.104 * spread,
-        headCy + ry * 0.68
+        headCy + ry * 0.73
       );
       ctx.stroke();
     } else if (r.moustache === 'handlebar') {
@@ -1418,12 +1421,14 @@ export function renderAvatar2D(
         headShape: r.headShape,
       });
     } else if (r.hair === 'mohawk') {
+      const finH = s * (0.085 + hairLen * 0.125);
+      const finW = s * (0.078 + hairLen * 0.018);
       drawRoundedRectPath(
         ctx,
-        cx - s * 0.042,
-        topY - s * 0.09,
-        s * 0.084,
-        s * 0.15,
+        cx - finW * 0.5,
+        topY - finH + s * 0.06,
+        finW,
+        finH,
         s * 0.028
       );
       ctx.fill();
@@ -1438,7 +1443,7 @@ export function renderAvatar2D(
       ctx.arc(cx, topY - s * 0.06, s * 0.086, 0, Math.PI * 2);
       ctx.fill();
     } else if (r.hair === 'spiky') {
-      // Fitted scalp band + dense edge-to-edge spikes: boldest on top, shorter on sides!
+      // Fitted scalp band + variable-length spikes (short = frequent/fine; long = thicker/bolder/fewer!)
       drawFittedScalpHair(ctx, cx, headCy, rx, ry, r.hairColor, {
         foreheadYRatio: 0.48,
         templeDropRatio: 0.14,
@@ -1446,7 +1451,9 @@ export function renderAvatar2D(
         headShape: r.headShape,
       });
       ctx.fillStyle = r.hairColor;
-      const frontCount = 18;
+      const frontCount = Math.round(24 - hairLen * 13); // 24 (short) -> 18 (med) -> 11 (long)
+      const wMul = 0.72 + hairLen * 0.68;
+      const lMul = 0.6 + hairLen * 0.88;
       for (let i = 0; i < frontCount; i++) {
         const u = (i + 0.5) / frontCount;
         const ang = Math.PI * (0.96 - u * 0.92);
@@ -1458,8 +1465,8 @@ export function renderAvatar2D(
         const sx = Math.cos(ang) * rx * 1.0 * cornerPush;
         const sy = headCy - Math.sin(ang) * ry * 0.99 * cornerPush;
         const rot = Math.PI / 2 - ang;
-        const baseW = s * (0.022 + topBias * 0.014);
-        const len = s * (0.036 + topBias * 0.058 + (i % 2) * 0.008 * topBias);
+        const baseW = s * (0.02 + topBias * 0.013) * wMul;
+        const len = s * (0.034 + topBias * 0.056 + (i % 2) * 0.008 * topBias) * lMul;
         ctx.save();
         ctx.translate(cx + sx, sy);
         ctx.rotate(rot);

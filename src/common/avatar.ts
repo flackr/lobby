@@ -1,6 +1,7 @@
 import {
   createCurlyHairMesh,
   createLongHairShellMesh,
+  createSpikyHairMesh,
   getCachedPrimitiveMesh,
   mergeHairWithBangs,
   type MeshGeometryData,
@@ -199,6 +200,8 @@ export const HAIR_STYLES_WITH_LENGTH: readonly AvatarHairStyle[] = [
   'wavy',
   'curly',
   'ponytail',
+  'mohawk',
+  'spiky',
 ];
 export const VALID_AVATAR_GLASSES_STYLES: readonly AvatarGlassesStyle[] = [
   'none',
@@ -1098,7 +1101,7 @@ export function buildAvatarParts(
 
   // 3. Mouth (ALWAYS black! Snug against the face; smooth continuous arcs!)
   if (r.mouth !== 'none') {
-    const mouthYRel = -ry * 0.34;
+    const mouthYRel = -ry * 0.4;
     const mouthY = centerY + mouthYRel;
     const beardMouthPush =
       r.beard === 'full' ? 0.036 : r.beard === 'short' ? 0.018 : 0;
@@ -1188,7 +1191,7 @@ export function buildAvatarParts(
 
   // 3b. Moustache & Beard (thicker moustaches that move/curve with the mouth; anatomically shaped front-only beards!)
   {
-    const mouthYRel = -ry * 0.34;
+    const mouthYRel = -ry * 0.4;
     const mouthY = centerY + mouthYRel;
     const fhColor = r.facialHairColor;
 
@@ -1339,22 +1342,22 @@ export function buildAvatarParts(
         });
       } else if (r.beard === 'goatee') {
         // Neat contoured chin beard directly below the lower lip
-        const chinZ = headFrontZ(0, -ry * 0.68, rx, ry, rz, r.headShape);
+        const chinZ = headFrontZ(0, -ry * 0.72, rx, ry, rz, r.headShape);
         parts.push({
           id: 'beard-goatee-main',
           shape: 'sphere',
-          position: [0, mouthY - 0.155, chinZ + 0.022],
+          position: [0, mouthY - 0.15, chinZ + 0.024],
           rotation: [0, 0, 0],
-          scale: [0.155, 0.135, 0.105],
+          scale: [0.152, 0.13, 0.105],
           color: fhColor,
           roughness: 0.85,
         });
         parts.push({
           id: 'beard-goatee-chin',
           shape: 'sphere',
-          position: [0, mouthY - 0.22, chinZ - 0.02],
+          position: [0, mouthY - 0.21, chinZ - 0.02],
           rotation: [0, 0, 0],
-          scale: [0.13, 0.095, 0.115],
+          scale: [0.128, 0.092, 0.115],
           color: fhColor,
           roughness: 0.85,
         });
@@ -1762,20 +1765,25 @@ export function buildAvatarParts(
         roughness: 0.74,
       });
     } else if (r.hair === 'mohawk') {
-      // Swept center crest starting at the upper forehead (+0.38 rad) and flowing BACKWARD to the nape (-1.45 rad)
+      // Swept center crest starting at upper forehead (+0.38 rad) and flowing BACKWARD to nape (-1.45 rad),
+      // scaling height smoothly with hairLength (0 = short faux-hawk -> 0.5 = classic -> 1.0 = tall punk crest!)
+      const crestHeightMul = 0.55 + len * 1.25;
+      const radialLift = 0.015 + len * 0.13;
+      const crestWidth = 0.072 + len * 0.012;
       for (let i = 0; i < 8; i++) {
         const angle = 0.38 - i * 0.26;
         const heightProfile = 1 - Math.abs(i - 2.2) * 0.07;
+        const lift = radialLift * heightProfile;
         parts.push({
           id: `hair-mohawk-${i}`,
           shape: 'capsule',
           position: [
             0,
-            centerY + Math.cos(angle) * (ry + 0.04 * heightProfile),
-            Math.sin(angle) * (rz + 0.04 * heightProfile),
+            crownY + Math.cos(angle) * (crownRy + lift),
+            Math.sin(angle) * (crownRz + lift),
           ],
           rotation: [angle + 0.12, 0, 0],
-          scale: [0.078, 0.19 * heightProfile, 0.145],
+          scale: [crestWidth, 0.18 * crestHeightMul * heightProfile, 0.145],
           color: r.hairColor,
           roughness: 0.76,
         });
@@ -1802,11 +1810,13 @@ export function buildAvatarParts(
         roughness: 0.76,
       });
     } else if (r.hair === 'spiky') {
-      // Single merged mesh: haircap + ~38 evenly distributed Fibonacci spikes (1 draw call!)
+      // Single merged mesh: haircap + variable-length Fibonacci spikes (shorter = denser/finer,
+      // longer = thicker/bolder/fewer, always tallest on top & shorter on sides; 1 draw call!)
       const capMul = 1.05;
       const part: AvatarMeshPart = {
         id: 'hair-spiky-shell',
         shape: 'hair_spiky',
+        geometry: createSpikyHairMesh(len),
         position: [0, crownY, 0],
         rotation: [0, 0, 0],
         scale: [crownRx * capMul, crownRy * capMul, crownRz * capMul],
@@ -1819,7 +1829,7 @@ export function buildAvatarParts(
 
     // Configurable forehead bangs: merged directly into the primary hair shell mesh (1 draw call!)
     // for all crown hairstyles, falling back to a standalone part only for tuft/mohawk.
-    // On 'spiky' hair, spikes automatically extend across the bangs area for seamless coverage!
+    // On 'spiky' hair, spikes automatically extend across the bangs area matching hairLength!
     if (r.bangs !== 'none') {
       const targetPart = mainHairPart as AvatarMeshPart | null;
       if (targetPart) {
@@ -1830,7 +1840,8 @@ export function buildAvatarParts(
           baseGeo,
           r.bangs,
           bangsRadScale,
-          r.hair === 'spiky'
+          r.hair === 'spiky',
+          r.hair === 'spiky' ? len : 0.5
         );
       } else {
         const bangsScale = 1.06;
